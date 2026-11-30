@@ -658,7 +658,7 @@ A queue sync is a normal sync up whose target is `QueueSyncUpTarget` and whose s
 
 ```swift
 let target = QueueSyncUpTarget()               // optionally: target.externalIdFieldName = "ExtId__c"
-let options = SyncOptions.newSyncOptions(forSyncUp: [], mergeMode: .overwrite)   // fieldlist and merge mode are ignored
+let options = SyncOptions.newSyncOptions(forSyncUp: [], mergeMode: .overwrite)   // fieldlist and merge mode are ignored (so are `createFieldlist` and `updateFieldlist`: a `QueueSyncUpTarget` never keeps them, even when restored from a dict that has them, and does not persist them)
 try syncManager.syncUp(target: target, options: options, soupName: SyncQueue.soupName, syncName: "queueSync") { sync in ... }
 ```
 

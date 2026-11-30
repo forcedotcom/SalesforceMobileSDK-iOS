@@ -1975,6 +1975,46 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(entries.first?["attempts"] as? Int, 1)
         XCTAssertTrue(String(describing: entries.first?["lastError"] ?? "").contains("precision cannot be preserved"))
     }
+
+    // MARK: round 12: inherited field lists are never used
+
+    private func targetWithFieldlists(externalId: String? = nil) -> QueueSyncUpTarget {
+        var dict: [AnyHashable: Any] = ["createFieldlist": ["Name"], "updateFieldlist": ["Name"]]
+        if let externalId = externalId { dict["externalIdFieldName"] = externalId }
+        return RecordingQueueTarget(dict: dict)
+    }
+
+    func test_givenTargetRestoredWithFieldlists_whenReplayed_thenAllChangedFieldsSentAndEntryRemovedOnlyAfter() throws {
+        let created = try createAccount("a", extra: ["Phone": "1", "AnnualRevenue": 5])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("u", extra: ["Phone": "2", "ExtId__c": "e1"]))
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001A", type: "Account", fields: ["Name": "n"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001A", changes: ["Phone": "3", "AnnualRevenue": 7])
+        XCTAssertFalse(created.isEmpty)
+        let target = targetWithFieldlists(externalId: "ExtId__c")
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        let sent = RecordingQueueTarget.calls
+        XCTAssertEqual(sent.map { $0.label }, ["POST Account", "UPSERT Contact", "PATCH Account/001A"])
+        XCTAssertEqual(Set(sent[0].fields.allKeys.compactMap { $0 as? String }).intersection(["Name", "Phone", "AnnualRevenue"]), ["Name", "Phone", "AnnualRevenue"])
+        XCTAssertNotNil(sent[1].fields["Phone"])
+        XCTAssertEqual(Set(sent[2].fields.allKeys.compactMap { $0 as? String }).intersection(["Phone", "AnnualRevenue"]), ["Phone", "AnnualRevenue"])
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenTargetWithFieldlists_whenSerialized_thenListsAreNotKeptNorResurrected() throws {
+        let target = targetWithFieldlists(externalId: "ExtId__c")
+        let dict = target.asDict()
+        XCTAssertNil(dict["createFieldlist"])
+        XCTAssertNil(dict["updateFieldlist"])
+        XCTAssertNil(target.value(forKey: "createFieldlist"))
+        XCTAssertNil(target.value(forKey: "updateFieldlist"))
+        XCTAssertEqual(dict["externalIdFieldName"] as? String, "ExtId__c")
+        let restored = QueueSyncUpTarget(dict: dict as? [AnyHashable: Any] ?? [:])
+        XCTAssertNil(restored.value(forKey: "createFieldlist"))
+        XCTAssertNil(restored.value(forKey: "updateFieldlist"))
+    }
 }
 
 
@@ -2280,5 +2320,22 @@ class QueueSyncUpRequestTests: XCTestCase {
             XCTAssertEqual(result.requests.map { $0.method }, [.PATCH], "\(changes)")
             XCTAssertEqual(result.requests.first?.body?.keys.sorted(), changes.keys.sorted(), "\(changes)")
         }
+    }
+
+    func test_givenTargetRestoredWithFieldlists_whenSynced_thenRequestBodiesHaveAllChangedFields() throws {
+        try seedServerRecord("001A")
+        _ = try syncManager.createLocal(soupName: QueueSyncUpRequestTests.accounts, record: ["attributes": ["type": "Account"], "Name": "new", "Phone": "1", "AnnualRevenue": 5])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpRequestTests.accounts, record: ["attributes": ["type": "Account"], "Name": "up", "Phone": "2", "ExtId__c": "e1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpRequestTests.accounts, id: "001A", changes: ["Phone": "3", "AnnualRevenue": 7])
+        answer = { _ in (["id": "001N", "success": true], nil) }
+        let target = QueueSyncUpTarget(dict: ["createFieldlist": ["Name"], "updateFieldlist": ["Name"], "externalIdFieldName": "ExtId__c"])
+
+        let sync = try run(target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests.map { $0.method }, [.POST, .PATCH, .PATCH])
+        XCTAssertEqual(requests[0].body?.keys.sorted(), ["AnnualRevenue", "Name", "Phone"])
+        XCTAssertEqual(requests[1].body?.keys.sorted(), ["Name", "Phone"], "upsert: the external id is in the path")
+        XCTAssertEqual(requests[2].body?.keys.sorted(), ["AnnualRevenue", "Phone"])
     }
 }

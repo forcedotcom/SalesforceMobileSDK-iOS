@@ -88,6 +88,18 @@ public class QueueSyncUpTarget: SyncUpTarget {
     /// Construct the target from json.
     override required public init(dict: [AnyHashable: Any]) {
         super.init(dict: dict)
+        // The inherited lists would replace the fieldlist of every request (and cut the changes of an entry): the queue
+        // never keeps them, whatever the dict says. The properties are read-only, hence KVC.
+        setValue(nil, forKey: "createFieldlist")
+        setValue(nil, forKey: "updateFieldlist")
+    }
+
+    /// The queue target has no field lists (see `init(dict:)`): they are not persisted either.
+    override public func asDict() -> NSMutableDictionary {
+        let dict = super.asDict()
+        dict.removeObject(forKey: "createFieldlist")
+        dict.removeObject(forKey: "updateFieldlist")
+        return dict
     }
 
     /// The queue replaces the dirty-flag selection: this target never touches flagged records without entries.
