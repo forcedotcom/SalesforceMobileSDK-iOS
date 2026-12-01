@@ -827,6 +827,67 @@ typedef NS_ENUM(NSInteger, SFSyncUpChange) {
 }
 
 /**
+ * Create account and contact on server, sync down
+ * Update contact locally (associating it with the account) and delete it on server (it will be recreated, which triggers a re-run)
+ * Create another contact locally for the same account (processed after the first one)
+ * Run sync up
+ * Check that the locally created contact was created exactly once on the server and is no longer dirty
+ */
+- (void) testSyncUpWithLocallyUpdatedRemotelyDeletedChildFollowedByLocallyCreatedChild {
+
+    // Create account and contact on server
+    NSDictionary* accountIdToName = [self createRecordsOnServer:1 objectType:ACCOUNT_TYPE];
+    NSString* accountId = [accountIdToName allKeys][0];
+    NSDictionary* contactIdToName = [self createRecordsOnServer:1 objectType:CONTACT_TYPE];
+    NSString* remotelyDeletedContactId = [contactIdToName allKeys][0];
+
+    // Sync down account and contact
+    NSString *accountSoql = [NSString stringWithFormat:@"SELECT Id, Name, LastModifiedDate FROM Account WHERE Id = '%@'", accountId];
+    [self trySyncDown:SFSyncStateMergeModeOverwrite target:[SFSoqlSyncDownTarget newSyncTarget:accountSoql] soupName:ACCOUNTS_SOUP totalSize:1 numberFetches:1];
+    NSString *contactSoql = [NSString stringWithFormat:@"SELECT Id, LastName, LastModifiedDate FROM Contact WHERE Id = '%@'", remotelyDeletedContactId];
+    [self trySyncDown:SFSyncStateMergeModeOverwrite target:[SFSoqlSyncDownTarget newSyncTarget:contactSoql] soupName:CONTACTS_SOUP totalSize:1 numberFetches:1];
+
+    // Update contact locally to be a child of the account
+    NSString* updatedContactName = [NSString stringWithFormat:@"%@_locally_updated", contactIdToName[remotelyDeletedContactId]];
+    [self updateRecordsLocally:@{remotelyDeletedContactId: @{LAST_NAME: updatedContactName, ACCOUNT_ID: accountId}} soupName:CONTACTS_SOUP];
+
+    // Delete that contact on the server
+    [self deleteRecordsOnServer:@[remotelyDeletedContactId] objectType:CONTACT_TYPE];
+
+    // Create another contact locally for the same account (higher soup entry id)
+    NSDictionary* createdContacts = [self createContactsForAccountLocally:1 accountIds:@[accountId]];
+    NSString* createdContactName = ((NSDictionary*)[createdContacts[accountId] firstObject])[LAST_NAME];
+
+    // Sync up
+    SFParentChildrenSyncUpTarget * target = [self getAccountContactsSyncUpTarget];
+    [self trySyncUp:1 target:target mergeMode:SFSyncStateMergeModeOverwrite];
+
+    // Check that created contact has a server id and is no longer dirty
+    NSDictionary* createdIdToFields = [self getIdToFieldsByName:CONTACTS_SOUP fieldNames:@[LAST_NAME, ACCOUNT_ID] nameField:LAST_NAME names:@[createdContactName]];
+    XCTAssertEqual(1, createdIdToFields.count);
+    XCTAssertFalse([SFSyncTarget isLocalId:[createdIdToFields allKeys][0]], @"Created contact should have a server id");
+    [self checkDbStateFlags:[createdIdToFields allKeys] soupName:CONTACTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
+
+    // Check that updated / remotely deleted contact was recreated and is no longer dirty
+    NSDictionary* updatedIdToFields = [self getIdToFieldsByName:CONTACTS_SOUP fieldNames:@[LAST_NAME, ACCOUNT_ID] nameField:LAST_NAME names:@[updatedContactName]];
+    XCTAssertEqual(1, updatedIdToFields.count);
+    [self checkDbStateFlags:[updatedIdToFields allKeys] soupName:CONTACTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
+
+    // Check server: exactly one contact with each name
+    NSString* soql = [NSString stringWithFormat:@"SELECT Id, LastName FROM Contact WHERE LastName IN %@", [self buildInClause:@[createdContactName, updatedContactName]]];
+    NSArray* serverRecords = [self sendSyncRequest:[[SFRestAPI sharedInstance] requestForQuery:soql apiVersion:kSFRestDefaultAPIVersion]][RECORDS];
+    XCTAssertEqual(2, serverRecords.count, @"Each contact should exist exactly once on the server");
+    [self checkServer:createdIdToFields objectType:CONTACT_TYPE];
+    [self checkServer:updatedIdToFields objectType:CONTACT_TYPE];
+
+    // Cleanup
+    [self deleteRecordsOnServer:@[accountId] objectType:ACCOUNT_TYPE];
+    for (NSDictionary* record in serverRecords) {
+        [self deleteRecordsOnServer:@[record[ID]] objectType:CONTACT_TYPE];
+    }
+}
+
+/**
  * Create accounts on server, sync down
  * Create contacts locally, associates them with the accounts and run sync up
  * Check smartstore and server afterwards

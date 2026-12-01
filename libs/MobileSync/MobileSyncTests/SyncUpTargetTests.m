@@ -461,6 +461,53 @@
 }
 
 /**
+ * Sync down the test accounts, update one account locally and delete it on the server (it will need to be recreated, which triggers a re-run),
+ * create another account locally (processed after the first one in the same batch), sync up, check smartstore and server afterwards.
+ * The locally created account must be created exactly once on the server (no duplicate created by the re-run) and must no longer be dirty.
+ */
+-(void) testSyncUpWithLocallyUpdatedRemotelyDeletedRecordFollowedByLocallyCreatedRecord
+{
+    // Create test data
+    [self createTestData];
+
+    // First sync down
+    [self trySyncDown:SFSyncStateMergeModeOverwrite];
+
+    // Update an account locally and delete it on the server
+    NSString* remotelyDeletedId = [idToFields allKeys][0];
+    NSString* updatedName = [NSString stringWithFormat:@"%@_locally_updated", idToFields[remotelyDeletedId][NAME]];
+    [self updateRecordsLocally:@{remotelyDeletedId: @{NAME: updatedName, DESCRIPTION: [self createDescription:updatedName]}} soupName:ACCOUNTS_SOUP];
+    [self deleteAccountsOnServer:@[remotelyDeletedId]];
+
+    // Create another account locally (higher soup entry id, so it is synced up after the remotely deleted one)
+    NSString* createdName = [self createAccountName];
+    [self createAccountsLocally:@[createdName]];
+
+    // Sync up
+    [self trySyncUp:2 mergeMode:SFSyncStateMergeModeOverwrite];
+
+    // Check that the locally created account got a server id and is not dirty anymore
+    NSDictionary* idToFieldsCreated = [self getIdToFieldsByName:ACCOUNTS_SOUP fieldNames:@[NAME, DESCRIPTION] nameField:NAME names:@[createdName]];
+    XCTAssertEqual(1, idToFieldsCreated.count);
+    NSString* createdId = [idToFieldsCreated allKeys][0];
+    XCTAssertFalse([SFSyncTarget isLocalId:createdId], @"Created account should have a server id");
+    [self checkDbStateFlags:@[createdId] soupName:ACCOUNTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
+
+    // Check that the locally updated / remotely deleted account got recreated and is not dirty anymore
+    NSDictionary* idToFieldsUpdated = [self getIdToFieldsByName:ACCOUNTS_SOUP fieldNames:@[NAME, DESCRIPTION] nameField:NAME names:@[updatedName]];
+    XCTAssertEqual(1, idToFieldsUpdated.count);
+    [self checkDbStateFlags:[idToFieldsUpdated allKeys] soupName:ACCOUNTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
+
+    // Check server - exactly one account for each name (checkServer:byNames: expects one record per name)
+    NSMutableDictionary* idToFieldsExpectedOnServer = [NSMutableDictionary dictionaryWithDictionary:idToFieldsCreated];
+    [idToFieldsExpectedOnServer addEntriesFromDictionary:idToFieldsUpdated];
+    [self checkServer:idToFieldsExpectedOnServer byNames:@[createdName, updatedName]];
+
+    // Adding to idToFields so that they get deleted in tearDown
+    [idToFields addEntriesFromDictionary:idToFieldsExpectedOnServer];
+}
+
+/**
  * Sync down the test accounts, delete account on server, update same account locally, sync up with merge mode LEAVE_IF_CHANGED, check smartstore and server afterwards
  */
 -(void) testSyncUpWithLocallyUpdatedRemotelyDeletedRecordsWithoutOverwrite
