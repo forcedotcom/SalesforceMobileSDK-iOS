@@ -319,9 +319,12 @@ either terminal result. `boundKeyMissing` and `boundKeyInvalid` complete with an
 invalid credentials and routes to re-auth. `boundKeyUnavailable` completes with the transient
 `kSFOAuthErrorRefreshFailed`, preserving the current session; the SDK does not retry that refresh
 immediately, but a later caller-initiated refresh can retry after Keychain access is restored. A
-non-key decoration error (e.g. a proof-build failure) preserves the legacy "log and proceed without
-a proof" behavior. Viewing the dev-info screen shows "Unavailable" for a missing/indeterminate key
-and never mints one as a display side effect.
+non-key decoration error (e.g. signing or proof encoding failure) also aborts the request, retaining
+the bound key and credentials. Token-endpoint callers receive `kSFOAuthErrorRefreshFailed` with
+the original error under `NSUnderlyingErrorKey`; JWT and REST callers receive the original error.
+Neither the initial request nor a nonce retry is sent without its required proof. Generic proof
+failures do not trigger automatic re-authentication or logout. Viewing the dev-info screen shows
+"Unavailable" for a missing/indeterminate key and never mints one as a display side effect.
 
 The load-only change prevents new replacement keys, but an SDK version with the earlier mint-on-miss
 behavior may already have persisted one. iOS has a bounded compatibility recovery for the observed

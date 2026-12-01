@@ -268,7 +268,14 @@ static BOOL SFSDKIsServerDPoPBoundKeyMismatch(NSString *errorType, NSString *err
 @implementation SFSDKOAuth2
 
 - (void)accessTokenForApprovalCode:(SFSDKOAuthTokenEndpointRequest *)endpointReq completion:(void (^)(SFSDKOAuthTokenEndpointResponse *)) completionBlock {
-    NSMutableURLRequest *request = [self prepareBasicRequest:endpointReq];
+    NSError *dpopError = nil;
+    NSMutableURLRequest *request = [self prepareBasicRequest:endpointReq dpopFailure:NULL decorationError:&dpopError];
+    if (dpopError) {
+        if (completionBlock) {
+            completionBlock([[SFSDKOAuthTokenEndpointResponse alloc] initWithError:[self errorForDPoPDecorationError:dpopError]]);
+        }
+        return;
+    }
     NSMutableString *params = [[NSMutableString alloc] initWithFormat:@"%@=%@&%@=%@&%@=%@&%@=%@",
                                kSFOAuthFormat, @"json",
                                kSFOAuthRedirectUri, endpointReq.redirectURI,
@@ -332,17 +339,11 @@ static BOOL SFSDKIsServerDPoPBoundKeyMismatch(NSString *errorType, NSString *err
         }
         return;
     }
-    SFSDKDPoPDecorationFailure dpopFailure = SFSDKDPoPDecorationFailureOther;
-    NSMutableURLRequest *request = [self prepareBasicRequest:endpointReq dpopFailure:&dpopFailure];
-
-    // Never send a refresh without the bound DPoP key. Confirmed absence or a structurally
-    // invalid result requires re-auth; an indeterminate Keychain read is transient.
-    if (dpopFailure == SFSDKDPoPDecorationFailureBoundKeyMissing ||
-        dpopFailure == SFSDKDPoPDecorationFailureBoundKeyUnavailable ||
-        dpopFailure == SFSDKDPoPDecorationFailureBoundKeyInvalid) {
-        [SFSDKCoreLogger e:[self class] format:@"%@: aborting refresh — DPoP bound key unusable (failure=%ld).", NSStringFromSelector(_cmd), (long)dpopFailure];
+    NSError *dpopError = nil;
+    NSMutableURLRequest *request = [self prepareBasicRequest:endpointReq dpopFailure:NULL decorationError:&dpopError];
+    if (dpopError) {
         if (completionBlock) {
-            completionBlock([[SFSDKOAuthTokenEndpointResponse alloc] initWithError:[self errorForDPoPDecorationFailure:dpopFailure]]);
+            completionBlock([[SFSDKOAuthTokenEndpointResponse alloc] initWithError:[self errorForDPoPDecorationError:dpopError]]);
         }
         return;
     }
@@ -434,6 +435,12 @@ static BOOL SFSDKIsServerDPoPBoundKeyMismatch(NSString *errorType, NSString *err
 
 - (NSMutableURLRequest *)prepareBasicRequest:(SFSDKOAuthTokenEndpointRequest *)endpointReq
                                  dpopFailure:(SFSDKDPoPDecorationFailure *)outFailure {
+    return [self prepareBasicRequest:endpointReq dpopFailure:outFailure decorationError:NULL];
+}
+
+- (NSMutableURLRequest *)prepareBasicRequest:(SFSDKOAuthTokenEndpointRequest *)endpointReq
+                                 dpopFailure:(SFSDKDPoPDecorationFailure *)outFailure
+                             decorationError:(NSError **)outError {
     NSString *protocolHost = endpointReq.serverURL.absoluteString;
     NSMutableString *url = [[NSMutableString alloc] initWithFormat:@"%@%@", protocolHost, kSFOAuthEndPointToken];
     if (![url hasPrefix:@"http"]) {
@@ -448,7 +455,8 @@ static BOOL SFSDKIsServerDPoPBoundKeyMismatch(NSString *errorType, NSString *err
         [request setValue:endpointReq.userAgent forHTTPHeaderField:@"User-Agent"];
     }
     [request setHTTPShouldHandleCookies:NO];
-    [self attachDPoPHeaderIfNeeded:request scope:endpointReq.credentialsIdentifier tokenType:endpointReq.tokenType failure:outFailure];
+    NSError *error = [self attachDPoPHeaderIfNeeded:request scope:endpointReq.credentialsIdentifier tokenType:endpointReq.tokenType failure:outFailure];
+    if (outError) { *outError = error; }
     return request;
 }
 
@@ -470,18 +478,28 @@ static BOOL SFSDKIsServerDPoPBoundKeyMismatch(NSString *errorType, NSString *err
                            userInfo:@{NSLocalizedDescriptionKey: @"DPoP bound key is temporarily unavailable for refresh; retry after Keychain access is restored."}];
 }
 
-// Classifies a DPoP decoration failure so the refresh path can fail fast instead of silently
-// sending a refresh with no proof (or a proof signed by a freshly-minted, server-unacceptable key).
-// On `boundKeyMissing` or `boundKeyInvalid` the bound key cannot be used → the caller must fail
-// the refresh as invalid_grant and route to re-auth. On `boundKeyUnavailable` (e.g. device locked)
-// the key may still exist → do not send a mis-signed request, but treat as transient. For
-// any other (non-key) decoration error, preserve the legacy "log and proceed without a proof".
-- (void)attachDPoPHeaderIfNeeded:(NSMutableURLRequest *)request
+- (NSError *)errorForDPoPDecorationError:(NSError *)error {
+    SFSDKDPoPDecorationFailure failure = [SFSDKDPoPRequestDecorator classifyDecorationError:error];
+    if (failure != SFSDKDPoPDecorationFailureOther) {
+        return [self errorForDPoPDecorationFailure:failure];
+    }
+    return [NSError errorWithDomain:kSFOAuthErrorDomain
+                               code:kSFOAuthErrorRefreshFailed
+                           userInfo:@{NSLocalizedDescriptionKey: @"Unable to create the required DPoP proof; request not sent.",
+                                      NSUnderlyingErrorKey: error}];
+}
+
+/*
+ * Every decoration error aborts the request. Only confirmed missing or invalid
+ * bound keys require re-authentication; other proof failures remain retryable
+ * and preserve the original error without changing credentials or key material.
+ */
+- (NSError *)attachDPoPHeaderIfNeeded:(NSMutableURLRequest *)request
                            scope:(NSString *)scope
                        tokenType:(nullable NSString *)tokenType
                          failure:(SFSDKDPoPDecorationFailure *)outFailure {
     if (outFailure) { *outFailure = SFSDKDPoPDecorationFailureOther; }
-    if (scope.length == 0) return;
+    if (scope.length == 0) return nil;
     NSError *err = nil;
     [SFSDKDPoPRequestDecorator decorateRequest:request scope:scope tokenType:tokenType accessToken:nil error:&err];
     if (err) {
@@ -499,11 +517,12 @@ static BOOL SFSDKIsServerDPoPBoundKeyMismatch(NSString *errorType, NSString *err
                 break;
             case SFSDKDPoPDecorationFailureOther:
             default:
-                [SFSDKCoreLogger e:[self class] format:@"DPoP attach failed (code=%ld); proceeding without DPoP header.", (long)err.code];
+                [SFSDKCoreLogger e:[self class] format:@"DPoP proof creation failed (code=%ld); request not sent.", (long)err.code];
                 break;
         }
-        return;
+        return err;
     }
+    return nil;
 }
 
 // The same public JKT emitted at /authorize lets support correlate the credential scope used for
@@ -584,15 +603,12 @@ static BOOL SFSDKIsServerDPoPBoundKeyMismatch(NSString *errorType, NSString *err
                     ? [(NSHTTPURLResponse *)urlResponse valueForHTTPHeaderField:@"DPoP-Nonce"]
                     : nil;
                 [request setValue:nil forHTTPHeaderField:kHttpHeaderDPoP];
-                SFSDKDPoPDecorationFailure dpopFailure = SFSDKDPoPDecorationFailureOther;
-                [strongSelf attachDPoPHeaderIfNeeded:request
+                NSError *dpopError = [strongSelf attachDPoPHeaderIfNeeded:request
                                                  scope:endpointReq.credentialsIdentifier
                                              tokenType:endpointReq.tokenType
-                                               failure:&dpopFailure];
-                if (dpopFailure == SFSDKDPoPDecorationFailureBoundKeyMissing ||
-                    dpopFailure == SFSDKDPoPDecorationFailureBoundKeyUnavailable ||
-                    dpopFailure == SFSDKDPoPDecorationFailureBoundKeyInvalid) {
-                    block(nil, nil, [strongSelf errorForDPoPDecorationFailure:dpopFailure]);
+                                               failure:NULL];
+                if (dpopError) {
+                    block(nil, nil, [strongSelf errorForDPoPDecorationError:dpopError]);
                     return;
                 }
                 NSString *retryProof = [request valueForHTTPHeaderField:kHttpHeaderDPoP];

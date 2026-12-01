@@ -1756,6 +1756,180 @@ class SFSDKDPoPTests: XCTestCase {
                      "REST preparation must not send DPoP authorization without a proof when Keychain access is indeterminate")
     }
 
+    private func withSigningFailure(onRetry: Bool,
+                                    body: (String, () -> Void) throws -> Void) throws {
+        let store = DPoPKeyStore.shared
+        let scope = "signing-failure-\(UUID().uuidString)"
+        let originalReader = store.ecKeyReader
+        let pair = try store.keyPair(forScope: scope)
+        let thumbprint = try DPoPProofBuilder.jwkThumbprint(publicKey: pair.publicKey)
+        let identifier = "signing-transport-\(UUID().uuidString)"
+        let networkIdentifiers = Set(Network.sharedInstanceIdentifiers()?.compactMap { $0 as? String } ?? [])
+        let factory = try XCTUnwrap(class_getClassMethod(Network.self, NSSelectorFromString("sharedEphemeralInstanceWithIdentifier:")))
+        let scriptedFactory = try XCTUnwrap(class_getClassMethod(Network.self, #selector(Network.signingTestNetwork(_:))))
+        method_exchangeImplementations(factory, scriptedFactory)
+        let failSigning = {
+            store.clearInMemoryCache()
+            store.ecKeyReader = { _ in pair.publicKey }
+        }
+        ScriptedURLProtocol.installScripts([
+            .init(statusCode: onRetry ? 400 : 200,
+                  headers: onRetry ? ["DPoP-Nonce": "signing-retry-nonce"] : nil,
+                  body: Data((onRetry ? "{\"error\":\"use_dpop_nonce\"}" : "{}").utf8),
+                  beforeResponse: onRetry ? failSigning : nil),
+            .init(statusCode: 200, headers: nil, body: Data("{}".utf8))
+        ], identifier: identifier)
+        defer {
+            method_exchangeImplementations(factory, scriptedFactory)
+            Set(Network.sharedInstanceIdentifiers()?.compactMap { $0 as? String } ?? [])
+                .subtracting(networkIdentifiers)
+                .forEach { Network.removeSharedInstance(forIdentifier: $0) }
+            ScriptedURLProtocol.removeScripts(identifier: identifier)
+            store.ecKeyReader = originalReader
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+            DPoPNonceCache.shared.clear(forScope: scope)
+        }
+        if !onRetry { failSigning() }
+        try body(scope, {
+            XCTAssertEqual(ScriptedURLProtocol.requestCount(identifier: identifier), onRetry ? 1 : 0,
+                           "A failed proof must not create an unsigned initial request or retry")
+            for request in ScriptedURLProtocol.capturedRequests(identifier: identifier) {
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "DPoP"))
+            }
+        })
+        store.ecKeyReader = originalReader
+        store.clearInMemoryCache()
+        guard case .found(let retained) = store.existingKeyPair(forScope: scope) else {
+            return XCTFail("A signing failure must retain the original bound key")
+        }
+        XCTAssertEqual(try DPoPProofBuilder.jwkThumbprint(publicKey: retained.publicKey), thumbprint)
+    }
+
+    private func assertSigningFailure(_ error: NSError?, file: StaticString = #filePath, line: UInt = #line) {
+        let expected = DPoPProofBuilderError.signingFailed as NSError
+        let original = error?.userInfo[NSUnderlyingErrorKey] as? NSError ?? error
+        XCTAssertEqual(original?.domain, expected.domain, file: file, line: line)
+        XCTAssertEqual(original?.code, expected.code, file: file, line: line)
+    }
+
+    func test_givenSigningFailure_whenTokenRequestStartsOrRetries_thenNoUnsignedRequestOrKeyReplacement() throws {
+        for approvalCode in [false, true] {
+            for onRetry in [false, true] {
+                try withSigningFailure(onRetry: onRetry) { scope, assertTransport in
+                    let request = SFSDKOAuthTokenEndpointRequest()
+                    request.clientID = "signing-test-client"
+                    request.redirectURI = "signing-test://callback"
+                    request.serverURL = try XCTUnwrap(URL(string: "https://signing.example.invalid"))
+                    request.refreshToken = "signing-test-refresh"
+                    request.approvalCode = "signing-test-code"
+                    request.credentialsIdentifier = scope
+                    request.tokenType = "DPoP"
+                    let completed = expectation(description: "Token proof failure")
+                    var receivedError: NSError?
+                    let completion: (SFSDKOAuthTokenEndpointResponse?) -> Void = { response in
+                        receivedError = response?.error?.error as NSError?
+                        completed.fulfill()
+                    }
+                    let client = SFSDKOAuth2()
+                    if approvalCode {
+                        client.accessToken(forApprovalCode: request, completion: completion)
+                    } else {
+                        client.accessToken(forRefresh: request, completion: completion)
+                    }
+                    withExtendedLifetime(client) { wait(for: [completed], timeout: 2) }
+                    assertSigningFailure(receivedError)
+                    XCTAssertEqual(receivedError?.domain, kSFOAuthErrorDomain)
+                    XCTAssertEqual(receivedError?.code, kSFOAuthErrorRefreshFailed)
+                    assertTransport()
+                    XCTAssertEqual(request.refreshToken, "signing-test-refresh")
+                }
+            }
+        }
+    }
+
+    func test_givenSigningFailure_whenJWTStartsOrRetries_thenNoUnsignedRequestOrKeyReplacement() throws {
+        for onRetry in [false, true] {
+            try withSigningFailure(onRetry: onRetry) { scope, assertTransport in
+                let credentials = try XCTUnwrap(OAuthCredentials(identifier: scope, clientId: "signing-test", encrypted: false))
+                credentials.domain = "signing.example.invalid"
+                credentials.tokenType = "DPoP"
+                credentials.jwt = "signing-test-jwt"
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [ScriptedURLProtocol.self]
+                let session = URLSession(configuration: configuration)
+                defer { session.invalidateAndCancel() }
+                let coordinator = SigningFailureOAuthCoordinator(credentials: credentials)
+                coordinator.testSession = session
+                let completed = expectation(description: "JWT proof failure")
+                var receivedError: NSError?
+                coordinator.swapJWT { _, _, error in
+                    receivedError = error as NSError?
+                    completed.fulfill()
+                }
+                wait(for: [completed], timeout: 2)
+                assertSigningFailure(receivedError)
+                assertTransport()
+            }
+        }
+    }
+
+    func test_givenSigningFailure_whenRESTStartsOrRetries_thenNoUnsignedRequestOrAccountLogout() throws {
+        let logout = try XCTUnwrap(class_getInstanceMethod(UserAccountManager.self, NSSelectorFromString("logoutUser:reason:")))
+        let observeLogout = try XCTUnwrap(class_getInstanceMethod(UserAccountManager.self, #selector(UserAccountManager.signingTestLogoutUser(_:reason:))))
+        method_exchangeImplementations(logout, observeLogout)
+        defer { method_exchangeImplementations(logout, observeLogout) }
+        for onRetry in [false, true] {
+            SigningFailureLogout.attempts = 0
+            try withSigningFailure(onRetry: onRetry) { scope, assertTransport in
+                let credentials = try XCTUnwrap(OAuthCredentials(identifier: scope, clientId: "signing-test", encrypted: false))
+                credentials.accessToken = "signing-test-access"
+                credentials.refreshToken = "signing-test-refresh"
+                credentials.tokenType = "DPoP"
+                credentials.instanceUrl = URL(string: "https://signing.example.invalid")
+                credentials.userId = scope
+                credentials.organizationId = "signing-org"
+                let account = UserAccount(credentials: credentials)
+                let manager = UserAccountManager.shared
+                let originalUser = manager.currentUserAccount
+                try manager.upsert(account)
+                manager.currentUserAccount = account
+                let api = try XCTUnwrap(RestClient.restClient(for: account))
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [ScriptedURLProtocol.self]
+                Network.setSessionConfiguration(configuration, identifier: NetworkEphemeralInstanceIdentifier)
+                defer {
+                    api.cancelAllRequests()
+                    RestClient.removeSharedInstance(withUser: account)
+                    Network.removeSharedEphemeralInstance()
+                    XCTAssertNoThrow(try manager.delete(account))
+                    manager.currentUserAccount = originalUser
+                }
+                let request = RestRequest(method: .GET, path: "/services/data/v66.0", queryParams: nil)
+                let completed = expectation(description: "REST proof failure")
+                var receivedError: NSError?
+                api.sendRequest(request, failureBlock: { _, error, _ in
+                    receivedError = error as NSError?
+                    completed.fulfill()
+                }, successBlock: { _, _ in
+                    XCTFail("An unsigned request must not succeed")
+                    completed.fulfill()
+                })
+                wait(for: [completed], timeout: 2)
+                let drained = expectation(description: "Queued logout decision drained")
+                DispatchQueue.main.async { DispatchQueue.main.async { drained.fulfill() } }
+                wait(for: [drained], timeout: 2)
+                assertSigningFailure(receivedError)
+                assertTransport()
+                XCTAssertTrue(manager.currentUserAccount === account)
+                XCTAssertTrue(manager.userAccounts()?.contains { $0 === account } == true)
+                XCTAssertEqual(SigningFailureLogout.attempts, 0)
+                XCTAssertEqual(credentials.accessToken, "signing-test-access")
+                XCTAssertEqual(credentials.refreshToken, "signing-test-refresh")
+            }
+        }
+    }
+
     /// Binding is unaffected: the generating API still mints on first use at `/authorize` and
     /// native login. Guards against over-restricting the fix.
     func test_givenBindingPath_whenKeyPairForScope_thenGeneratesKey() throws {
@@ -1765,6 +1939,30 @@ class SFSDKDPoPTests: XCTestCase {
         _ = try DPoPKeyStore.shared.keyPair(forScope: scope)
         XCTAssertTrue(DPoPKeyStore.shared.hasKeyPair(forScope: scope),
                       "binding path must still mint on first use")
+    }
+}
+
+private final class SigningFailureOAuthCoordinator: SFOAuthCoordinator {
+    var testSession: URLSession?
+    override var session: URLSession? { testSession }
+}
+
+private enum SigningFailureLogout {
+    static var attempts = 0
+}
+
+private extension UserAccountManager {
+    @objc func signingTestLogoutUser(_ user: UserAccount, reason: SFLogoutReason) {
+        SigningFailureLogout.attempts += 1
+    }
+}
+
+private extension Network {
+    @objc class func signingTestNetwork(_ identifier: String) -> Network {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ScriptedURLProtocol.self]
+        Network.setSessionConfiguration(configuration, identifier: identifier)
+        return signingTestNetwork(identifier)
     }
 }
 
@@ -1822,6 +2020,7 @@ final class ScriptedURLProtocol: URLProtocol {
         let statusCode: Int
         let headers: [String: String]?
         let body: Data?
+        var beforeResponse: (() -> Void)? = nil
     }
 
     private static let lock = NSLock()
@@ -1902,6 +2101,7 @@ final class ScriptedURLProtocol: URLProtocol {
                                                           userInfo: [NSLocalizedDescriptionKey: "ran out of scripted responses"]))
             return
         }
+        resp.beforeResponse?()
 
         let url = req.url ?? URL(string: "https://example.invalid")!
         let httpResponse = HTTPURLResponse(url: url,

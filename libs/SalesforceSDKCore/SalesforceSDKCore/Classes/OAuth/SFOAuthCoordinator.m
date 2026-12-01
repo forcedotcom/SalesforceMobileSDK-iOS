@@ -732,14 +732,8 @@
                                    accessToken:nil
                                          error:&err];
     if (err) {
-        SFSDKDPoPDecorationFailure failure = [SFSDKDPoPRequestDecorator classifyDecorationError:err];
-        if (failure == SFSDKDPoPDecorationFailureBoundKeyMissing ||
-            failure == SFSDKDPoPDecorationFailureBoundKeyUnavailable ||
-            failure == SFSDKDPoPDecorationFailureBoundKeyInvalid) {
-            [SFSDKCoreLogger e:[self class] format:@"DPoP attach failed on JWT swap (failure=%ld); refusing to send without the bound proof.", (long)failure];
-            return err;
-        }
-        [SFSDKCoreLogger e:[self class] format:@"DPoP attach failed on JWT swap (code=%ld); proceeding without DPoP header.", (long)err.code];
+        [SFSDKCoreLogger e:[self class] format:@"DPoP attach failed on JWT swap (code=%ld); refusing to send without the required proof.", (long)err.code];
+        return err;
     }
     return nil;
 }

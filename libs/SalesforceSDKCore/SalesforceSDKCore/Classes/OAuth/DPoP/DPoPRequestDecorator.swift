@@ -33,14 +33,14 @@ public final class DPoPRequestDecorator: NSObject {
     @objc public static let dpopNonceHeaderName = "DPoP-Nonce"
     @objc public static let nonceErrorCode = "use_dpop_nonce"
 
-    /// Classification of a `decorate(...)` failure for callers (notably the Objective-C token
-    /// endpoint in `SFSDKOAuth2`) that must choose between **fail-fast → re-auth**, **retry**, and
-    /// **proceed without a proof**. Keeps the `DPoPKeyStoreError` mapping in Swift, where the typed
-    /// error lives, instead of matching NSError domain/code strings from Objective-C.
+    /// Classifies decoration failures for callers such as `SFSDKOAuth2`.
+    /// Every error aborts the request; only terminal bound-key errors require
+    /// re-authentication. Keep the typed mapping in Swift rather than matching
+    /// NSError domain/code strings in Objective-C.
     @objc(SFSDKDPoPDecorationFailure)
     public enum DPoPDecorationFailure: Int {
-        /// Not a DPoP key-binding failure (e.g. proof-build/encoding error). Preserve the legacy
-        /// behavior: log and proceed without a proof.
+        /// A proof-build or encoding failure. Fail the request without
+        /// invalidating credentials or generating a replacement key.
         case other = 0
         /// The bound key is confirmed gone (`boundKeyMissing`). The refresh must fail fast with an
         /// `invalid_grant`-class error so the app's existing re-auth routing takes over.
