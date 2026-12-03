@@ -114,14 +114,20 @@ class LoginOptionsPageObject {
         tap(importConfigButton(useStaticConfiguration: isStaticConfiguration))
 
         // Wait for alert and enter JSON (text field is automatically focused)
+        // TEMPORARY CI INVESTIGATION: validate the import-alert handoff.
         let alert = app.alerts["Import Configuration"]
-        _ = alert.waitForExistence(timeout: UITestTimeouts.long)
+        XCTAssertTrue(alert.waitForExistence(timeout: UITestTimeouts.long),
+                      "Import Configuration alert did not appear")
 
         let textField = alert.textFields.firstMatch
         textField.typeText(jsonString)
 
         // Tap Import button in alert
         alert.buttons["Import"].tap()
+
+        // Wait for dismissal before the next editor can trigger an interruption.
+        XCTAssertTrue(alert.waitForNonExistence(timeout: UITestTimeouts.long),
+                      "Import Configuration alert did not close")
     }
 
     private func importDiscoveryResult(_ jsonString: String) {

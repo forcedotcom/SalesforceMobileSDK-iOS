@@ -473,13 +473,11 @@ class AuthFlowTesterMainPageObject {
             forceAdvancedAuthentication: forceAdvancedAuthentication
         )
 
-        // Build JSON config and import it
+        // TEMPORARY CI INVESTIGATION: omit duplicate submit and its unused helper.
+        // Import applies the configuration and starts migration through
+        // onConfigChanged; submitting again races with dismissal of the sheet.
         let configJSON = buildConfigJSON(consumerKey: appConfig.consumerKey, redirectUri: appConfig.redirectUri, scopes: scopesToRequest)
         importConfig(configJSON)
-
-        // Tap the migrate button (now below the "Upgrade to DPoP" section in a ScrollView —
-        // scroll it into a hittable region first).
-        tapScrollingIntoView(migrateRefreshTokenButton())
 
         // Handle the approve screen if it shows up, and wait for the sheet to close or an error.
         return awaitMigrationOutcome(sheetClosedWhenGone: migrateRefreshTokenButton())
@@ -728,22 +726,6 @@ class AuthFlowTesterMainPageObject {
         let exists = element.waitForExistence(timeout: timeout)
         XCTAssertTrue(exists, "Element \(element.debugDescription) did not appear within \(timeout)s", file: file, line: line)
         element.tap()
-    }
-
-    /// Taps a custom-styled SwiftUI `Button` (Text + background + cornerRadius) that exists and is
-    /// on-screen but whose hit-test returns `{-1, -1}`, so a plain `.tap()` fails with "Not hittable".
-    /// This happens for the "Migrate refresh token" button once it's pushed down by the "Upgrade to
-    /// DPoP" section (frame near the bottom of the sheet). The content fits, so there is nothing to
-    /// scroll — swiping is a no-op (or scrolls the sheet away). The reliable fix is a coordinate tap
-    /// on the element's frame center, which bypasses the hittability heuristic.
-    private func tapScrollingIntoView(_ element: XCUIElement, timeout: TimeInterval = UITestTimeouts.long, file: StaticString = #file, line: UInt = #line) {
-        let exists = element.waitForExistence(timeout: timeout)
-        XCTAssertTrue(exists, "Element \(element.debugDescription) did not appear within \(timeout)s", file: file, line: line)
-        if element.isHittable {
-            element.tap()
-        } else {
-            element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        }
     }
 
     /// Waits for a migration started from the "Change Key" sheet to finish. The sheet closes on

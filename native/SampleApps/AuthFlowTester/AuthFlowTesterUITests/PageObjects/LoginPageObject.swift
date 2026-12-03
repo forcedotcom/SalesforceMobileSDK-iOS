@@ -87,24 +87,38 @@ class LoginPageObject {
     ///   is the surface currently showing. Defaults to `true` since advanced auth is forced on by
     ///   default. Callers that have imported `forceAdvancedAuthentication = false` pass `false`.
     func returnToHostList(expectingBrowser: Bool = true) -> Void {
-        if (changeServerNavigationBar().waitForExistence(timeout: UITestTimeouts.short)) {
+        // TEMPORARY CI INVESTIGATION: validate delayed browser navigation.
+        let hostList = changeServerNavigationBar()
+        let deadline = Date().addingTimeInterval(UITestTimeouts.short + 2 * UITestTimeouts.network)
+        // Keep watching both surfaces so a delayed browser can still be cancelled.
+        let surfaceReady = NSPredicate { [weak self] _, _ in
+            guard let self else { return false }
+            return hostList.exists || (expectingBrowser
+                ? self.advancedAuthCloseButton().exists
+                : self.loginNavigationBar().exists)
+        }
+        let expectation = XCTNSPredicateExpectation(predicate: surfaceReady, object: app)
+        guard XCTWaiter.wait(for: [expectation], timeout: max(0, deadline.timeIntervalSinceNow)) == .completed else {
+            XCTFail("Neither the login host list nor the expected login surface appeared")
+            return
+        }
+        if hostList.exists {
             return
         }
 
         if (expectingBrowser) {
             // Forced advanced auth: cancelling the browser lands on the host list.
-            if (advancedAuthCloseButton().waitForExistence(timeout: UITestTimeouts.network)) {
-                tap(advancedAuthCloseButton())
-            }
+            tap(advancedAuthCloseButton())
         } else {
             // Legacy WebView (flag OFF): reach the host list via the Settings gear.
-            if (loginNavigationBar().waitForExistence(timeout: UITestTimeouts.network)) {
-                tap(settingsButton())
-                tap(changeServerButton())
-            }
+            tap(settingsButton())
+            tap(changeServerButton())
         }
 
-        _ = changeServerNavigationBar().waitForExistence(timeout: UITestTimeouts.network)
+        XCTAssertTrue(
+            hostList.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)),
+            "Login host list did not appear after leaving the login surface"
+        )
     }
 
     /// Selects (or adds) the given login host. Assumes the host list ("Change Server") is already
