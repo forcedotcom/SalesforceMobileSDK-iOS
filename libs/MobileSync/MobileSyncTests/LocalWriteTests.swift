@@ -222,6 +222,7 @@ class LocalWriteTests: XCTestCase {
 
     func test_givenRecordWithoutObjectType_whenCreateLocal_thenFailsWithInvalidRecord() throws {
         try assertFails(code: .invalidRecord) { try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: ["Name": "A"]) }
+        try assertFails(code: .invalidRecord) { try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: ["Name": "A", "attributes": ["type": ""]]) }
     }
 
     func test_givenRecordWithSoupKey_whenCreateLocal_thenFailsWithInvalidRecord() throws {
@@ -299,12 +300,28 @@ class LocalWriteTests: XCTestCase {
         XCTAssertTrue((try queueEntries().last?["changes"] as? [String: Any])?["Phone"] is NSNull)
     }
 
-    func test_givenRecordWithoutObjectType_whenUpdateLocal_thenEntrySobjectTypeIsAbsent() throws {
+    func test_givenStoredRecordWithoutValidObjectType_whenUpdateLocalOrDeleteLocal_thenFailsAtomically() throws {
+        let rows: [[String: Any]] = [
+            ["Id": "001", "Name": "NoAttributes"],
+            ["Id": "002", "Name": "EmptyType", "attributes": ["type": ""]],
+            ["Id": "003", "Name": "NoType", "attributes": [String: Any]()],
+            ["Id": "004", "Name": "AttributesNotDict", "attributes": "Account"],
+            ["Id": "005", "Name": "TypeNotString", "attributes": ["type": 5]]
+        ]
+        _ = store.upsert(entries: rows, forSoupNamed: LocalWriteTests.accounts)
+        for id in ["001", "002", "003", "004", "005"] {
+            try assertFails(code: .invalidRecord) { try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "Edited"]) }
+            try assertFails(code: .invalidRecord) { try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: id) }
+        }
+        XCTAssertEqual(try queueEntries().count, 0)
+        XCTAssertEqual(try allRecords(LocalWriteTests.accounts).filter { $0[kSyncTargetLocal] != nil }.count, 0, "rows keep no dirty flag")
+    }
+
+    func test_givenStoredRecordWithoutObjectType_whenUpdateLocal_thenErrorMentionsObjectType() throws {
         _ = store.upsert(entries: [["Id": "001", "Name": "Server"]], forSoupNamed: LocalWriteTests.accounts)
-
-        _ = try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: "001", changes: ["Name": "Edited"])
-
-        XCTAssertNil(try queueEntries().first?["sobjectType"])
+        XCTAssertThrowsError(try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: "001", changes: ["Name": "Edited"])) { error in
+            XCTAssertTrue(error.localizedDescription.contains("attributes.type"), error.localizedDescription)
+        }
     }
 
     // MARK: updateLocal errors

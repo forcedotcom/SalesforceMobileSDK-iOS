@@ -185,7 +185,7 @@ extension SyncManager {
     ///   - changes: the fields to change and their new values.
     /// - Returns: the saved (merged) record.
     /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` (codes 905 and up) if the call is invalid (e.g. the
-    ///   record does not exist or is already flagged deleted), or the SmartStore error that made the transaction
+    ///   record does not exist, is already flagged deleted, or has no `attributes.type`), or the SmartStore error that made the transaction
     ///   fail. Nothing is written in that case.
     @objc(updateLocalInSoup:id:changes:error:)
     @discardableResult
@@ -204,13 +204,14 @@ extension SyncManager {
             if isFlagSet(record, kSyncTargetLocallyDeleted) {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
             }
+            let sobjectType = try Self.requiredSobjectType(of: record, id: id, soupName: soupName)
             for (field, value) in changes {
                 record[field] = value
             }
             record[kSyncTargetLocal] = true
             record[kSyncTargetLocallyUpdated] = true
             let saved = try Self.save(transaction, soupName, record)
-            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: Self.sobjectType(of: record), kind: .update, changes: changes)
+            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, kind: .update, changes: changes)
             return saved
         }
     }
@@ -229,7 +230,7 @@ extension SyncManager {
     ///   - id: the `Id` of the record to delete.
     /// - Returns: the saved (flagged) record.
     /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` (codes 905 and up) if the call is invalid (e.g. the
-    ///   record does not exist or is already flagged deleted), or the SmartStore error that made the transaction
+    ///   record does not exist, is already flagged deleted, or has no `attributes.type`), or the SmartStore error that made the transaction
     ///   fail. Nothing is written in that case.
     @objc(deleteLocalInSoup:id:error:)
     @discardableResult
@@ -239,10 +240,11 @@ extension SyncManager {
             if isFlagSet(record, kSyncTargetLocallyDeleted) {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
             }
+            let sobjectType = try Self.requiredSobjectType(of: record, id: id, soupName: soupName)
             record[kSyncTargetLocal] = true
             record[kSyncTargetLocallyDeleted] = true
             let saved = try Self.save(transaction, soupName, record)
-            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: Self.sobjectType(of: record), kind: .delete, changes: nil)
+            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, kind: .delete, changes: nil)
             return saved
         }
     }
@@ -321,6 +323,14 @@ extension SyncManager {
             throw LocalWriteError.recordNotFound.error("No record with \(idField) \(id) in \(soupName)")
         }
         return record
+    }
+
+    /// The object type of a stored record, required to write its queue entry: the replay rejects an entry without one.
+    private static func requiredSobjectType(of record: [String: Any], id: String, soupName: String) throws -> String {
+        guard let type = sobjectType(of: record), !type.isEmpty else {
+            throw LocalWriteError.invalidRecord.error("The record \(id) in \(soupName) has no object type in \(attributesField).\(typeField): it cannot be written to the queue")
+        }
+        return type
     }
 
     private static func sobjectType(of record: [String: Any]) -> String? {
