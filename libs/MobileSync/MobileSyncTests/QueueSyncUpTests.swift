@@ -148,6 +148,8 @@ class QueueSyncUpTests: XCTestCase {
 
     override func setUpWithError() throws {
         RecordingQueueTarget.reset()
+        // a previous run that crashed leaves its store behind
+        SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
         store = try XCTUnwrap(SmartStore.sharedGlobal(withName: QueueSyncUpTests.storeName))
         try registerRecordSoup(QueueSyncUpTests.accounts)
         try registerRecordSoup(QueueSyncUpTests.contacts)
@@ -2014,6 +2016,81 @@ class QueueSyncUpTests: XCTestCase {
         let restored = QueueSyncUpTarget(dict: dict as? [AnyHashable: Any] ?? [:])
         XCTAssertNil(restored.value(forKey: "createFieldlist"))
         XCTAssertNil(restored.value(forKey: "updateFieldlist"))
+    }
+
+    // MARK: round 13: stop during a lookup, deep synchronous queues, many references to one local id, key spellings
+
+    func test_givenStopRequestedWhileDestinationLookupInFlight_whenLookupAnswers_thenNoWriteIsSent() throws {
+        _ = try createAccount("rejected")
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("u", extra: ["ExtId__c": "e1"]))
+        RecordingQueueTarget.responder = { call in call.objectType == "Account" ? .failure(self.restError(400)) : .success(nil) }
+        RecordingQueueTarget.lookupResponder = { _ in
+            self.syncManager.stop()
+            return .failure(self.restError(404))
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .stopped)
+        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact"], "the upsert is not sent after the stop")
+        XCTAssertEqual(try queueEntries().count, 2)
+    }
+
+    func test_givenFiveThousandEntriesAndSynchronousTarget_whenReplayed_thenAllSentInOrder() throws {
+        let count = 5000
+        var records: [[String: Any]] = []
+        var entries: [[String: Any]] = []
+        for i in 0..<count {
+            records.append(["Id": "acc\(i)", "attributes": ["type": "Account"], "Name": "a",
+                            kSyncTargetLocal: false, kSyncTargetLocallyCreated: false, kSyncTargetLocallyUpdated: true, kSyncTargetLocallyDeleted: false])
+            entries.append(SyncQueue.buildEntry(sequence: i + 1, soupName: QueueSyncUpTests.accounts, recordId: "acc\(i)", sobjectType: "Account", kind: .update, changes: ["Name": "x"]))
+        }
+        _ = store.upsert(entries: records, forSoupNamed: QueueSyncUpTests.accounts)
+        SyncQueue.setupQueueSoupIfNeeded(store)
+        _ = store.upsert(entries: entries, forSoupNamed: SyncQueue.soupName)
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.map { $0.objectId }, (0..<count).map { "acc\($0)" })
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenMoreThanOnePageOfEntriesReferencingOneLocalId_whenCreateReplayed_thenAllReferencesRemapped() throws {
+        let localId = try createAccount("parent")
+        let count = 2300
+        var records: [[String: Any]] = []
+        var entries: [[String: Any]] = []
+        for i in 0..<count {
+            let id = "local_c\(i)"
+            records.append(["Id": id, "attributes": ["type": "Contact"], "LastName": "c", "AccountId": localId,
+                            kSyncTargetLocal: true, kSyncTargetLocallyCreated: true, kSyncTargetLocallyUpdated: false, kSyncTargetLocallyDeleted: false])
+            entries.append(SyncQueue.buildEntry(sequence: 100 + i, soupName: QueueSyncUpTests.contacts, recordId: id, sobjectType: "Contact", kind: .create, changes: ["LastName": "c", "AccountId": localId]))
+        }
+        _ = store.upsert(entries: records, forSoupNamed: QueueSyncUpTests.contacts)
+        _ = store.upsert(entries: entries, forSoupNamed: SyncQueue.soupName)
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        let contactCalls = RecordingQueueTarget.calls.filter { $0.objectType == "Contact" }
+        XCTAssertEqual(contactCalls.count, count)
+        XCTAssertEqual(Set(contactCalls.compactMap { $0.fields["AccountId"] as? String }), ["srv_1"], "every reference was remapped")
+    }
+
+    func test_givenRejectedUpsertWithNumberKey_whenLaterUpsertsUseSameAndOtherSpellings_thenOnlyTheSameKeyDeferred() throws {
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("u1", extra: ["ExtId__c": 1000]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("u2", extra: ["ExtId__c": "1e3"]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("u3", extra: ["ExtId__c": "1000"]))
+        RecordingQueueTarget.responder = { call in call.externalId == "1000" ? .failure(self.restError(400)) : .success(nil) }
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.map { "\($0.method) \($0.externalId ?? "-")" },
+                       ["UPSERT 1000", "LOOKUP 1000", "LOOKUP 1e3", "UPSERT 1e3"], "1e3 is a distinct key: sent; \"1000\" is the same key as 1000: deferred")
+        XCTAssertEqual(try queueEntries().count, 2)
     }
 }
 

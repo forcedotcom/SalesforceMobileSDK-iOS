@@ -103,6 +103,11 @@ public class QueueSyncUpTask: SFSyncTask {
         }
     }
 
+    private let replayLock = NSLock()
+    /// Whether a thread is inside the replay loop, and where the continuation that arrived meanwhile goes on
+    private var replaying = false
+    private var resumeFrom: Int?
+
     fileprivate func start() {
         if shouldStop() {
             return
@@ -124,6 +129,33 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Replays the entries from `start`. Entries that complete without a server call are handled in the loop;
     /// after a request, the callback calls this method again for the next entry.
     private func replay(from start: Int) {
+        // A target may complete synchronously: the continuation then runs inside the call that sent the request. It
+        // only records where to go on, and the loop below picks it up, so the stack does not grow with the queue.
+        replayLock.lock()
+        if replaying {
+            resumeFrom = start
+            replayLock.unlock()
+            return
+        }
+        replaying = true
+        replayLock.unlock()
+        var next = start
+        while true {
+            replayEntries(from: next)
+            replayLock.lock()
+            if let resume = resumeFrom {
+                resumeFrom = nil
+                next = resume
+                replayLock.unlock()
+                continue
+            }
+            replaying = false
+            replayLock.unlock()
+            return
+        }
+    }
+
+    private func replayEntries(from start: Int) {
         guard let target = queueTarget else { return }
         var index = start
         while true {
@@ -237,6 +269,8 @@ public class QueueSyncUpTask: SFSyncTask {
     /// the destination is a blocked record (or if the answer is inconclusive), sends it otherwise.
     private func resolveUpsertDestination(_ entry: QueueEntry, type: String, next: Int) {
         lookupDestination(entry, bump: true) { [self] destination in
+            // The lookup answered after a stop or a cancellation: no new request
+            if shouldStop() { return }
             switch destination {
             case .found(let id) where blockedServerIds[type]?.contains(id) == true:
                 block(entry)
