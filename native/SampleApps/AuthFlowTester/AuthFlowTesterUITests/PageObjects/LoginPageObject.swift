@@ -87,24 +87,37 @@ class LoginPageObject {
     ///   is the surface currently showing. Defaults to `true` since advanced auth is forced on by
     ///   default. Callers that have imported `forceAdvancedAuthentication = false` pass `false`.
     func returnToHostList(expectingBrowser: Bool = true) -> Void {
-        if (changeServerNavigationBar().waitForExistence(timeout: UITestTimeouts.short)) {
+        let hostList = changeServerNavigationBar()
+        let deadline = Date().addingTimeInterval(UITestTimeouts.short + 2 * UITestTimeouts.network)
+        // Keep watching both surfaces so a delayed browser can still be cancelled.
+        let surfaceReady = NSPredicate { [weak self] _, _ in
+            guard let self else { return false }
+            return hostList.exists || (expectingBrowser
+                ? self.advancedAuthCloseButton().exists
+                : self.loginNavigationBar().exists)
+        }
+        let expectation = XCTNSPredicateExpectation(predicate: surfaceReady, object: app)
+        guard XCTWaiter.wait(for: [expectation], timeout: max(0, deadline.timeIntervalSinceNow)) == .completed else {
+            XCTFail("Neither the login host list nor the expected login surface appeared")
+            return
+        }
+        if hostList.exists {
             return
         }
 
         if (expectingBrowser) {
             // Forced advanced auth: cancelling the browser lands on the host list.
-            if (advancedAuthCloseButton().waitForExistence(timeout: UITestTimeouts.network)) {
-                tap(advancedAuthCloseButton())
-            }
+            tap(advancedAuthCloseButton())
         } else {
             // Legacy WebView (flag OFF): reach the host list via the Settings gear.
-            if (loginNavigationBar().waitForExistence(timeout: UITestTimeouts.network)) {
-                tap(settingsButton())
-                tap(changeServerButton())
-            }
+            tap(settingsButton())
+            tap(changeServerButton())
         }
 
-        _ = changeServerNavigationBar().waitForExistence(timeout: UITestTimeouts.network)
+        XCTAssertTrue(
+            hostList.waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)),
+            "Login host list did not appear after leaving the login surface"
+        )
     }
 
     /// Selects (or adds) the given login host. Assumes the host list ("Change Server") is already
@@ -175,9 +188,10 @@ class LoginPageObject {
             }
         }
         // Some login hosts (e.g. a community/Experience Cloud site) add an extra SSO redirect
-        // hop before the "Allow Access?" consent screen renders, so give it more room than the
-        // network timeout allows for the common single-hop case.
-        tapIfPresent(allowButton(), timeout: UITestTimeouts.network * 2)
+        // hop before the "Allow Access?" consent screen renders, so keep waiting for it up to the
+        // network timeout — but stop as soon as the app's main screen is back, since the consent
+        // screen is skipped when the user has already approved the app.
+        tapAllowIfShown(timeout: UITestTimeouts.network)
     }
 
     /// Performs login via the "Login for Admin" flow.
@@ -203,7 +217,7 @@ class LoginPageObject {
             dismissKeyboardAfterTyping()
             tap(loginButton(), timeout: UITestTimeouts.network)
         }
-        tapIfPresent(allowButton(), timeout: UITestTimeouts.network)
+        tapAllowIfShown(timeout: UITestTimeouts.network)
     }
     
     func configureLoginOptions(
@@ -218,7 +232,26 @@ class LoginPageObject {
         discoveryUsername: String,
         useDPoP: Bool = false
     ) -> Void {
-        tap(settingsButton())
+        // Options are available on both login surfaces. Keep the legacy WebView
+        // out of its host picker when an added account retains legacy mode.
+        let deadline = Date().addingTimeInterval(UITestTimeouts.short + 2 * UITestTimeouts.network)
+        let optionsAccessible = NSPredicate { [weak self] _, _ in
+            guard let self else { return false }
+            return self.advancedAuthCloseButton().exists || self.settingsButton().isHittable
+        }
+        let expectation = XCTNSPredicateExpectation(predicate: optionsAccessible, object: app)
+        guard XCTWaiter.wait(for: [expectation], timeout: max(0, deadline.timeIntervalSinceNow)) == .completed else {
+            XCTFail("Login settings or browser did not appear")
+            return
+        }
+        if advancedAuthCloseButton().exists {
+            tap(advancedAuthCloseButton(), timeout: max(0, deadline.timeIntervalSinceNow))
+            XCTAssertTrue(
+                changeServerNavigationBar().waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)),
+                "Login host list did not appear after cancelling browser authentication"
+            )
+        }
+        tap(settingsButton(), timeout: max(0, deadline.timeIntervalSinceNow))
         tap(loginOptionsButton())
         let loginOptionsPage = LoginOptionsPageObject(testApp: app)
         loginOptionsPage.configure(
@@ -439,6 +472,31 @@ class LoginPageObject {
         return buttons.matching(predicate).firstMatch
     }
     
+    /// Taps the "Allow Access?" button if it appears. Returns early once the login has finished
+    /// (consent skipped), instead of waiting out the full timeout. Login is finished when the
+    /// app's main screen is in the foreground and no login web view or browser is showing; the
+    /// main screen's navigation bar alone is not enough, since an add-user login keeps the previous
+    /// user's screen in the hierarchy behind the login. The condition has to hold on two
+    /// consecutive polls, so a pause between two redirects is not mistaken for the end.
+    private func tapAllowIfShown(timeout: TimeInterval) {
+        let allow = allowButton()
+        let mainScreen = app.navigationBars["AuthFlowTester"]
+        let loginSurfaces = [app.webViews.firstMatch, app.otherElements["TopBrowserBar"]]
+        let deadline = Date().addingTimeInterval(timeout)
+        var finishedPolls = 0
+        while Date() < deadline {
+            if allow.waitForExistence(timeout: 1) {
+                allow.tap()
+                return
+            }
+            let finished = mainScreen.isHittable && !loginSurfaces.contains { $0.exists }
+            finishedPolls = finished ? finishedPolls + 1 : 0
+            if finishedPolls >= 2 {
+                return
+            }
+        }
+    }
+
     private func allowButton() -> XCUIElement {
         let buttons = app.webViews.webViews.webViews.buttons
         let predicate = NSPredicate(format: "label CONTAINS[c] 'Allow'")

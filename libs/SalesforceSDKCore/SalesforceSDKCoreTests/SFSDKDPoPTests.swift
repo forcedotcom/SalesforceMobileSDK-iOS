@@ -94,31 +94,6 @@ class SFSDKDPoPTests: XCTestCase {
         XCTAssertEqual(payload["htu"] as? String, "https://login.salesforce.com/services/oauth2/token")
     }
 
-    // WORKAROUND (W-24564590): remove the internal site path tests below once the server bug is fixed.
-    func test_givenInternalSitePath_whenBuildProof_thenHtuUsesPublicSitePath() throws {
-        let pair = try DPoPKeyStore.shared.keyPair(forScope: testScope)
-        let url = URL(string: "https://example.my.site.com/headlessvforcesite/services/oauth2/token?q=1")!
-        let proof = try DPoPProofBuilder.buildProof(httpMethod: "POST",
-                                                         htu: url,
-                                                         nonce: nil,
-                                                         keyPair: pair)
-        let payload = try decodeBase64UrlJSON(String(proof.split(separator: ".")[1]))
-        XCTAssertEqual(payload["htu"] as? String, "https://example.my.site.com/headless/services/oauth2/token")
-    }
-
-    func test_givenInternalSitePathOnly_whenHtu_thenPublicSitePathUsed() {
-        XCTAssertEqual(DPoPURL.htu(URL(string: "https://example.my.site.com/headlessvforcesite")!),
-                       "https://example.my.site.com/headless")
-    }
-
-    func test_givenVforcesiteOutsideFirstSegmentOrBare_whenHtu_thenUnchanged() {
-        for string in ["https://example.my.site.com/vforcesite/services/data/v66.0/",
-                       "https://example.my.site.com/headless/services/apexrest/vforcesite",
-                       "https://example.my.site.com/headlessvforcesitex/services/oauth2/token"] {
-            XCTAssertEqual(DPoPURL.htu(URL(string: string)!), string)
-        }
-    }
-
     func test_givenAccessTokenProvided_whenBuildProof_thenPayloadIncludesAth() throws {
         let pair = try DPoPKeyStore.shared.keyPair(forScope: testScope)
         let accessToken = "00DXX0000000000!ARQAQGyAccessTokenLiteralValue"
@@ -697,6 +672,9 @@ class SFSDKDPoPTests: XCTestCase {
         let prior = SalesforceManager.shared.usesDPoP
         SalesforceManager.shared.usesDPoP = false
         defer { SalesforceManager.shared.usesDPoP = prior }
+        // A DPoP-bound credential always has its key minted at login; seed it so the load-only
+        // decorate path finds a bound key instead of failing fast.
+        _ = try DPoPKeyStore.shared.keyPair(forScope: testScope)
         let req = NSMutableURLRequest(url: tokenURL)
         req.httpMethod = "POST"
         try DPoPRequestDecorator.decorate(req, scope: testScope, tokenType: "DPoP", accessToken: nil)
@@ -739,6 +717,9 @@ class SFSDKDPoPTests: XCTestCase {
         SalesforceManager.shared.usesDPoP = true
         defer { SalesforceManager.shared.usesDPoP = prior }
 
+        // Seed the bound key — a DPoP credential's key is minted at login; the load-only
+        // applyAuthHeaders path requires it present.
+        _ = try DPoPKeyStore.shared.keyPair(forScope: testScope)
         let req = NSMutableURLRequest(url: URL(string: "https://example.salesforce.com/services/data/v60.0/sobjects/Account")!)
         req.httpMethod = "GET"
         let token = "00DXX0000000000!ARQAQGyAccessTokenLiteralValue"
@@ -1061,6 +1042,8 @@ class SFSDKDPoPTests: XCTestCase {
         let scope = "sc3-\(UUID().uuidString)"
         let token = "00DXX0000000000!ARQAQGyAccessTokenLiteralValue"
         defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        // Bound credential: seed the key the load-only path requires.
+        _ = try DPoPKeyStore.shared.keyPair(forScope: scope)
 
         let identityURL = URL(string: "https://login.salesforce.com/id/00D000000000000/005000000000000")!
         let req = NSMutableURLRequest(url: identityURL)
@@ -1087,6 +1070,8 @@ class SFSDKDPoPTests: XCTestCase {
         let prior = SalesforceManager.shared.usesDPoP
         SalesforceManager.shared.usesDPoP = false
         defer { SalesforceManager.shared.usesDPoP = prior }
+        // Bound credential: seed the key the load-only path requires.
+        _ = try DPoPKeyStore.shared.keyPair(forScope: testScope)
 
         let req = NSMutableURLRequest(url: tokenURL)
         req.httpMethod = "GET"
@@ -1117,6 +1102,8 @@ class SFSDKDPoPTests: XCTestCase {
         creds.userId = "USERID"
         creds.organizationId = "ORGID"
         defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        // Bound credential: seed the key the load-only REST path requires.
+        _ = try DPoPKeyStore.shared.keyPair(forScope: scope)
 
         let account = UserAccount(credentials: creds)
         let request = RestRequest(method: .GET,
@@ -1175,6 +1162,8 @@ class SFSDKDPoPTests: XCTestCase {
         creds.userId = "USERID"
         creds.organizationId = "ORGID"
         defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        // Bound credential: seed the key the load-only REST path requires.
+        _ = try DPoPKeyStore.shared.keyPair(forScope: scope)
 
         let account = UserAccount(credentials: creds)
         let request = RestRequest(method: .GET,
@@ -1249,6 +1238,8 @@ class SFSDKDPoPTests: XCTestCase {
         let scope = "redaction-\(UUID().uuidString)"
         let token = "00DXX0000000000!ARQ.redactionTestSecret.AccessTokenLiteralValue"
         defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        // Bound credential: seed the key the load-only paths require.
+        _ = try DPoPKeyStore.shared.keyPair(forScope: scope)
 
         // Site 1 — REST (SFRestRequest.prepare)
         let creds = OAuthCredentials(identifier: scope, clientId: "CLIENT_ID", encrypted: false)!
@@ -1484,6 +1475,495 @@ class SFSDKDPoPTests: XCTestCase {
         while v > 0 { bytes.insert(UInt8(v & 0xff), at: 0); v >>= 8 }
         return [UInt8(0x80 | bytes.count)] + bytes
     }
+
+    // MARK: - Load-only key lookup (no silent mint-on-miss for bound credentials)
+
+    /// Load-only lookup for a never-minted scope must report **confirmed absent** and must NOT
+    /// generate a key as a side effect (the core of the fix: a bound credential whose key is gone
+    /// must fail fast, not get a fresh server-unacceptable key).
+    func test_givenNoKeyForScope_whenExistingKeyPair_thenAbsentAndDoesNotGenerate() throws {
+        let scope = "loadonly-absent-\(UUID().uuidString)"
+        defer { DPoPKeyStore.shared.delete(forScope: scope) }
+
+        guard case .absent = DPoPKeyStore.shared.existingKeyPair(forScope: scope) else {
+            return XCTFail("expected .absent for a never-minted scope")
+        }
+        // Prove no key was minted as a side effect of the lookup.
+        XCTAssertFalse(DPoPKeyStore.shared.hasKeyPair(forScope: scope),
+                       "load-only lookup must never mint a key on a miss")
+    }
+
+    /// Empty scope is treated as confirmed-absent (an empty identifier must never resolve a key).
+    func test_givenEmptyScope_whenExistingKeyPair_thenAbsent() {
+        guard case .absent = DPoPKeyStore.shared.existingKeyPair(forScope: "") else {
+            return XCTFail("empty scope must be .absent")
+        }
+    }
+
+    /// When a key is present (bound at login), the load-only lookup returns it — happy path
+    /// unchanged — and resolves to the same persistent key the generating API returns.
+    func test_givenKeyForScope_whenExistingKeyPair_thenFoundAndMatchesPersistentKey() throws {
+        let scope = "loadonly-found-\(UUID().uuidString)"
+        defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        let minted = try DPoPKeyStore.shared.keyPair(forScope: scope)
+
+        guard case let .found(loaded) = DPoPKeyStore.shared.existingKeyPair(forScope: scope) else {
+            return XCTFail("expected .found after a key was minted")
+        }
+        // Sign with the minted private key, verify with the loaded public key — same pair.
+        let payload = "load-only".data(using: .utf8)!
+        let sig = try Encryptor.signES256(payload, with: minted.privateKey)
+        let der = try derEncodeRawECSignature(sig)
+        var error: Unmanaged<CFError>?
+        let ok = SecKeyVerifySignature(loaded.publicKey,
+                                       .ecdsaSignatureMessageX962SHA256,
+                                       payload as CFData,
+                                       der as CFData,
+                                       &error)
+        XCTAssertTrue(ok, "load-only lookup must return the same persistent key that was bound")
+    }
+
+    /// A Keychain read that fails for a reason other than confirmed absence (e.g. device locked)
+    /// must resolve to **indeterminate**, NOT absent — so the caller retries instead of destroying
+    /// a potentially-valid session. Uses the test-only `ecKeyReader` seam to simulate the
+    /// device-locked `OSStatus` that cannot be produced on a simulator.
+    func test_givenKeychainReadThrows_whenExistingKeyPair_thenUnavailableNotAbsent() {
+        let scope = "loadonly-indeterminate-\(UUID().uuidString)"
+        let store = DPoPKeyStore.shared
+        let prior = store.ecKeyReader
+        defer {
+            store.ecKeyReader = prior
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+        }
+        // errSecInteractionNotAllowed (-25308) is the canonical device-locked status.
+        struct LockedError: Error {}
+        store.ecKeyReader = { _ in throw LockedError() }
+        store.clearInMemoryCache() // force the cold path so the reader is consulted
+
+        guard case .unavailable = store.existingKeyPair(forScope: scope) else {
+            return XCTFail("a thrown Keychain error must map to .unavailable, never .absent")
+        }
+    }
+
+    func test_givenRepeatedUnavailableLookup_whenExistingKeyPair_thenUsesShortLivedNegativeCache() {
+        let scope = "loadonly-unavailable-cache-\(UUID().uuidString)"
+        let store = DPoPKeyStore.shared
+        let prior = store.ecKeyReader
+        let priorClock = store.unavailableCacheClock
+        defer {
+            store.ecKeyReader = prior
+            store.unavailableCacheClock = priorClock
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+        }
+        struct LockedError: Error {}
+        var readCount = 0
+        var uptime: TimeInterval = 0
+        store.unavailableCacheClock = { uptime }
+        store.ecKeyReader = { _ in
+            readCount += 1
+            throw LockedError()
+        }
+        store.clearInMemoryCache()
+
+        guard case .unavailable = store.existingKeyPair(forScope: scope) else {
+            return XCTFail("the first read should report unavailable")
+        }
+        guard case .unavailable = store.existingKeyPair(forScope: scope) else {
+            return XCTFail("a recent unavailable read should remain retryable")
+        }
+        XCTAssertEqual(readCount, 1, "the short-lived unavailable cache should avoid repeated Keychain I/O")
+
+        uptime += 1.1
+        guard case .unavailable = store.existingKeyPair(forScope: scope) else {
+            return XCTFail("an expired unavailable cache entry should retry the Keychain read")
+        }
+        XCTAssertEqual(readCount, 2, "the cache must expire using monotonic uptime")
+    }
+
+    func test_givenStructurallyInvalidKeychainResult_whenExistingKeyPair_thenInvalidNotUnavailable() {
+        let scope = "loadonly-invalid-\(UUID().uuidString)"
+        let store = DPoPKeyStore.shared
+        let prior = store.ecKeyReader
+        defer {
+            store.ecKeyReader = prior
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+        }
+        store.ecKeyReader = { _ in throw KeyGenerator.KeyGeneratorError.invalidQueryResult }
+        store.clearInMemoryCache()
+
+        guard case .invalid = store.existingKeyPair(forScope: scope) else {
+            return XCTFail("a structurally invalid Keychain result must not be treated as retryable")
+        }
+    }
+
+    /// The Objective-C nullable wrapper (used by the dev-info display) returns the key when present
+    /// and nil when absent — and, like the Swift form, never mints.
+    func test_givenNoKey_whenExistingKeyPairObjc_thenNilAndDoesNotGenerate() throws {
+        let scope = "loadonly-objc-\(UUID().uuidString)"
+        defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        XCTAssertNil(DPoPKeyStore.shared.existingKeyPairObjc(forScope: scope),
+                     "dev-info load-only lookup must return nil when no key is bound")
+        XCTAssertFalse(DPoPKeyStore.shared.hasKeyPair(forScope: scope),
+                       "dev-info load-only lookup must not mint a key")
+
+        _ = try DPoPKeyStore.shared.keyPair(forScope: scope)
+        XCTAssertNotNil(DPoPKeyStore.shared.existingKeyPairObjc(forScope: scope),
+                        "dev-info load-only lookup must return the key once bound")
+    }
+
+    // MARK: - Decorate must be load-only for bound credentials (no silent mint-on-miss)
+
+    /// The bug, locked in: a DPoP-bound credential (`tokenType == "DPoP"`) whose key is gone must
+    /// make `decorate` **fail fast** with `boundKeyMissing` and must NOT mint a replacement key.
+    /// Pre-fix, `decorate` called the generating `keyPair(forScope:)` and silently minted a
+    /// server-unacceptable key (→ `DPoPCnfJkt miss match`).
+    func test_givenDPoPBoundCredentialWithMissingKey_whenDecorate_thenThrowsBoundKeyMissingAndDoesNotMint() {
+        let scope = "decorate-boundmissing-\(UUID().uuidString)"
+        defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        // No key minted for this scope, but the credential is explicitly DPoP-bound.
+        let req = NSMutableURLRequest(url: tokenURL)
+        req.httpMethod = "POST"
+
+        XCTAssertThrowsError(try DPoPRequestDecorator.decorate(req, scope: scope, tokenType: "DPoP", accessToken: nil)) { error in
+            XCTAssertEqual(error as? DPoPKeyStoreError, .boundKeyMissing,
+                           "a bound credential with a confirmed-absent key must surface boundKeyMissing")
+        }
+        XCTAssertNil(req.value(forHTTPHeaderField: "DPoP"),
+                     "no proof may be attached when the bound key is missing")
+        XCTAssertFalse(DPoPKeyStore.shared.hasKeyPair(forScope: scope),
+                       "decorate must NOT mint a key for a bound credential on a miss")
+    }
+
+    func test_givenDPoPBoundCredentialWithUnavailableKey_whenRefresh_thenCompletesTransientError() {
+        let scope = "refresh-boundunavailable-\(UUID().uuidString)"
+        let store = DPoPKeyStore.shared
+        let priorReader = store.ecKeyReader
+        defer {
+            store.ecKeyReader = priorReader
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+        }
+        struct LockedError: Error {}
+        store.ecKeyReader = { _ in throw LockedError() }
+        store.clearInMemoryCache()
+
+        let endpointRequest = SFSDKOAuthTokenEndpointRequest()
+        endpointRequest.clientID = "test-client-id"
+        endpointRequest.refreshToken = "test-refresh-token"
+        endpointRequest.redirectURI = "test://callback"
+        endpointRequest.serverURL = tokenURL.deletingLastPathComponent().deletingLastPathComponent()
+        endpointRequest.credentialsIdentifier = scope
+        endpointRequest.tokenType = "DPoP"
+
+        let completion = expectation(description: "transient refresh error")
+        var refreshError: NSError?
+        SFSDKOAuth2().accessToken(forRefresh: endpointRequest) { response in
+            refreshError = response.error?.error as NSError?
+            completion.fulfill()
+        }
+        wait(for: [completion], timeout: 2)
+
+        guard let error = refreshError else {
+            return XCTFail("refresh must complete with a transient error")
+        }
+        XCTAssertEqual(error.domain, kSFOAuthErrorDomain)
+        XCTAssertEqual(error.code, kSFOAuthErrorRefreshFailed,
+                       "An indeterminate Keychain read must remain a transient refresh failure")
+    }
+
+    func test_givenDPoPBoundCredentialWithStructurallyInvalidKey_whenRefresh_thenCompletesInvalidGrant() {
+        let scope = "refresh-boundinvalid-\(UUID().uuidString)"
+        let store = DPoPKeyStore.shared
+        let priorReader = store.ecKeyReader
+        let transportIdentifier = "refresh-boundinvalid-transport-\(UUID().uuidString)"
+        defer {
+            store.ecKeyReader = priorReader
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+            URLProtocol.unregisterClass(ScriptedURLProtocol.self)
+            ScriptedURLProtocol.removeScripts(identifier: transportIdentifier)
+        }
+        store.ecKeyReader = { _ in throw KeyGenerator.KeyGeneratorError.invalidQueryResult }
+        store.clearInMemoryCache()
+        ScriptedURLProtocol.installScripts([], identifier: transportIdentifier)
+        XCTAssertTrue(URLProtocol.registerClass(ScriptedURLProtocol.self))
+
+        let endpointRequest = SFSDKOAuthTokenEndpointRequest()
+        endpointRequest.clientID = "test-client-id"
+        endpointRequest.refreshToken = "test-refresh-token"
+        endpointRequest.redirectURI = "test://callback"
+        endpointRequest.serverURL = tokenURL.deletingLastPathComponent().deletingLastPathComponent()
+        endpointRequest.credentialsIdentifier = scope
+        endpointRequest.tokenType = "DPoP"
+
+        let completion = expectation(description: "terminal refresh error")
+        var refreshError: NSError?
+        SFSDKOAuth2().accessToken(forRefresh: endpointRequest) { response in
+            refreshError = response.error?.error as NSError?
+            completion.fulfill()
+        }
+        wait(for: [completion], timeout: 2)
+
+        guard let error = refreshError else {
+            return XCTFail("refresh must complete with an invalid-credentials error")
+        }
+        XCTAssertEqual(error.domain, kSFOAuthErrorDomain)
+        XCTAssertEqual(error.code, kSFOAuthErrorInvalidGrant,
+                        "A structurally invalid bound key must route through re-auth, not retry forever")
+        XCTAssertEqual(ScriptedURLProtocol.requestCount(identifier: transportIdentifier), 0,
+                       "A structurally invalid bound key must fail before creating a token request")
+    }
+
+    func test_givenDPoPBoundCredentialWithMissingKey_whenPrepareRestRequest_thenFailsLocally() {
+        let scope = "rest-boundmissing-\(UUID().uuidString)"
+        defer { DPoPKeyStore.shared.delete(forScope: scope) }
+
+        let credentials = OAuthCredentials(identifier: scope, clientId: "CLIENT_ID", encrypted: false)!
+        credentials.accessToken = "dpop-access-token"
+        credentials.tokenType = "DPoP"
+        credentials.instanceUrl = URL(string: "https://example.salesforce.com")
+        let account = UserAccount(credentials: credentials)
+        let request = RestRequest(method: .GET, path: "/services/data/v60.0/sobjects/Account", queryParams: nil)
+
+        XCTAssertNil(request.prepare(forSend: account),
+                     "REST preparation must fail locally when the bound key is confirmed absent")
+    }
+
+    func test_givenDPoPBoundCredentialWithUnavailableKey_whenPrepareRestRequest_thenFailsLocally() {
+        let scope = "rest-boundunavailable-\(UUID().uuidString)"
+        let store = DPoPKeyStore.shared
+        let priorReader = store.ecKeyReader
+        defer {
+            store.ecKeyReader = priorReader
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+        }
+        struct LockedError: Error {}
+        store.ecKeyReader = { _ in throw LockedError() }
+        store.clearInMemoryCache()
+
+        let credentials = OAuthCredentials(identifier: scope, clientId: "CLIENT_ID", encrypted: false)!
+        credentials.accessToken = "dpop-access-token"
+        credentials.tokenType = "DPoP"
+        credentials.instanceUrl = URL(string: "https://example.salesforce.com")
+        let account = UserAccount(credentials: credentials)
+        let request = RestRequest(method: .GET, path: "/services/data/v60.0/sobjects/Account", queryParams: nil)
+
+        XCTAssertNil(request.prepare(forSend: account),
+                     "REST preparation must not send DPoP authorization without a proof when Keychain access is indeterminate")
+    }
+
+    private func withSigningFailure(onRetry: Bool,
+                                    body: (String, () -> Void) throws -> Void) throws {
+        let store = DPoPKeyStore.shared
+        let scope = "signing-failure-\(UUID().uuidString)"
+        let originalReader = store.ecKeyReader
+        let pair = try store.keyPair(forScope: scope)
+        let thumbprint = try DPoPProofBuilder.jwkThumbprint(publicKey: pair.publicKey)
+        let identifier = "signing-transport-\(UUID().uuidString)"
+        let networkIdentifiers = Set(Network.sharedInstanceIdentifiers()?.compactMap { $0 as? String } ?? [])
+        let factory = try XCTUnwrap(class_getClassMethod(Network.self, NSSelectorFromString("sharedEphemeralInstanceWithIdentifier:")))
+        let scriptedFactory = try XCTUnwrap(class_getClassMethod(Network.self, #selector(Network.signingTestNetwork(_:))))
+        method_exchangeImplementations(factory, scriptedFactory)
+        let failSigning = {
+            store.clearInMemoryCache()
+            store.ecKeyReader = { _ in pair.publicKey }
+        }
+        ScriptedURLProtocol.installScripts([
+            .init(statusCode: onRetry ? 400 : 200,
+                  headers: onRetry ? ["DPoP-Nonce": "signing-retry-nonce"] : nil,
+                  body: Data((onRetry ? "{\"error\":\"use_dpop_nonce\"}" : "{}").utf8),
+                  beforeResponse: onRetry ? failSigning : nil),
+            .init(statusCode: 200, headers: nil, body: Data("{}".utf8))
+        ], identifier: identifier)
+        defer {
+            method_exchangeImplementations(factory, scriptedFactory)
+            Set(Network.sharedInstanceIdentifiers()?.compactMap { $0 as? String } ?? [])
+                .subtracting(networkIdentifiers)
+                .forEach { Network.removeSharedInstance(forIdentifier: $0) }
+            ScriptedURLProtocol.removeScripts(identifier: identifier)
+            store.ecKeyReader = originalReader
+            store.clearInMemoryCache()
+            store.delete(forScope: scope)
+            DPoPNonceCache.shared.clear(forScope: scope)
+        }
+        if !onRetry { failSigning() }
+        try body(scope, {
+            XCTAssertEqual(ScriptedURLProtocol.requestCount(identifier: identifier), onRetry ? 1 : 0,
+                           "A failed proof must not create an unsigned initial request or retry")
+            for request in ScriptedURLProtocol.capturedRequests(identifier: identifier) {
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "DPoP"))
+            }
+        })
+        store.ecKeyReader = originalReader
+        store.clearInMemoryCache()
+        guard case .found(let retained) = store.existingKeyPair(forScope: scope) else {
+            return XCTFail("A signing failure must retain the original bound key")
+        }
+        XCTAssertEqual(try DPoPProofBuilder.jwkThumbprint(publicKey: retained.publicKey), thumbprint)
+    }
+
+    private func assertSigningFailure(_ error: NSError?, file: StaticString = #filePath, line: UInt = #line) {
+        let expected = DPoPProofBuilderError.signingFailed as NSError
+        let original = error?.userInfo[NSUnderlyingErrorKey] as? NSError ?? error
+        XCTAssertEqual(original?.domain, expected.domain, file: file, line: line)
+        XCTAssertEqual(original?.code, expected.code, file: file, line: line)
+    }
+
+    func test_givenSigningFailure_whenTokenRequestStartsOrRetries_thenNoUnsignedRequestOrKeyReplacement() throws {
+        for approvalCode in [false, true] {
+            for onRetry in [false, true] {
+                try withSigningFailure(onRetry: onRetry) { scope, assertTransport in
+                    let request = SFSDKOAuthTokenEndpointRequest()
+                    request.clientID = "signing-test-client"
+                    request.redirectURI = "signing-test://callback"
+                    request.serverURL = try XCTUnwrap(URL(string: "https://signing.example.invalid"))
+                    request.refreshToken = "signing-test-refresh"
+                    request.approvalCode = "signing-test-code"
+                    request.credentialsIdentifier = scope
+                    request.tokenType = "DPoP"
+                    let completed = expectation(description: "Token proof failure")
+                    var receivedError: NSError?
+                    let completion: (SFSDKOAuthTokenEndpointResponse?) -> Void = { response in
+                        receivedError = response?.error?.error as NSError?
+                        completed.fulfill()
+                    }
+                    let client = SFSDKOAuth2()
+                    if approvalCode {
+                        client.accessToken(forApprovalCode: request, completion: completion)
+                    } else {
+                        client.accessToken(forRefresh: request, completion: completion)
+                    }
+                    withExtendedLifetime(client) { wait(for: [completed], timeout: 2) }
+                    assertSigningFailure(receivedError)
+                    XCTAssertEqual(receivedError?.domain, kSFOAuthErrorDomain)
+                    XCTAssertEqual(receivedError?.code, kSFOAuthErrorRefreshFailed)
+                    assertTransport()
+                    XCTAssertEqual(request.refreshToken, "signing-test-refresh")
+                }
+            }
+        }
+    }
+
+    func test_givenSigningFailure_whenJWTStartsOrRetries_thenNoUnsignedRequestOrKeyReplacement() throws {
+        for onRetry in [false, true] {
+            try withSigningFailure(onRetry: onRetry) { scope, assertTransport in
+                let credentials = try XCTUnwrap(OAuthCredentials(identifier: scope, clientId: "signing-test", encrypted: false))
+                credentials.domain = "signing.example.invalid"
+                credentials.tokenType = "DPoP"
+                credentials.jwt = "signing-test-jwt"
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [ScriptedURLProtocol.self]
+                let session = URLSession(configuration: configuration)
+                defer { session.invalidateAndCancel() }
+                let coordinator = SigningFailureOAuthCoordinator(credentials: credentials)
+                coordinator.testSession = session
+                let completed = expectation(description: "JWT proof failure")
+                var receivedError: NSError?
+                coordinator.swapJWT { _, _, error in
+                    receivedError = error as NSError?
+                    completed.fulfill()
+                }
+                wait(for: [completed], timeout: 2)
+                assertSigningFailure(receivedError)
+                assertTransport()
+            }
+        }
+    }
+
+    func test_givenSigningFailure_whenRESTStartsOrRetries_thenNoUnsignedRequestOrAccountLogout() throws {
+        let logout = try XCTUnwrap(class_getInstanceMethod(UserAccountManager.self, NSSelectorFromString("logoutUser:reason:")))
+        let observeLogout = try XCTUnwrap(class_getInstanceMethod(UserAccountManager.self, #selector(UserAccountManager.signingTestLogoutUser(_:reason:))))
+        method_exchangeImplementations(logout, observeLogout)
+        defer { method_exchangeImplementations(logout, observeLogout) }
+        for onRetry in [false, true] {
+            SigningFailureLogout.attempts = 0
+            try withSigningFailure(onRetry: onRetry) { scope, assertTransport in
+                let credentials = try XCTUnwrap(OAuthCredentials(identifier: scope, clientId: "signing-test", encrypted: false))
+                credentials.accessToken = "signing-test-access"
+                credentials.refreshToken = "signing-test-refresh"
+                credentials.tokenType = "DPoP"
+                credentials.instanceUrl = URL(string: "https://signing.example.invalid")
+                credentials.userId = scope
+                credentials.organizationId = "signing-org"
+                let account = UserAccount(credentials: credentials)
+                let manager = UserAccountManager.shared
+                let originalUser = manager.currentUserAccount
+                try manager.upsert(account)
+                manager.currentUserAccount = account
+                let api = try XCTUnwrap(RestClient.restClient(for: account))
+                let configuration = URLSessionConfiguration.ephemeral
+                configuration.protocolClasses = [ScriptedURLProtocol.self]
+                Network.setSessionConfiguration(configuration, identifier: NetworkEphemeralInstanceIdentifier)
+                defer {
+                    api.cancelAllRequests()
+                    RestClient.removeSharedInstance(withUser: account)
+                    Network.removeSharedEphemeralInstance()
+                    XCTAssertNoThrow(try manager.delete(account))
+                    manager.currentUserAccount = originalUser
+                }
+                let request = RestRequest(method: .GET, path: "/services/data/v66.0", queryParams: nil)
+                let completed = expectation(description: "REST proof failure")
+                var receivedError: NSError?
+                api.sendRequest(request, failureBlock: { _, error, _ in
+                    receivedError = error as NSError?
+                    completed.fulfill()
+                }, successBlock: { _, _ in
+                    XCTFail("An unsigned request must not succeed")
+                    completed.fulfill()
+                })
+                wait(for: [completed], timeout: 2)
+                let drained = expectation(description: "Queued logout decision drained")
+                DispatchQueue.main.async { DispatchQueue.main.async { drained.fulfill() } }
+                wait(for: [drained], timeout: 2)
+                assertSigningFailure(receivedError)
+                assertTransport()
+                XCTAssertTrue(manager.currentUserAccount === account)
+                XCTAssertTrue(manager.userAccounts()?.contains { $0 === account } == true)
+                XCTAssertEqual(SigningFailureLogout.attempts, 0)
+                XCTAssertEqual(credentials.accessToken, "signing-test-access")
+                XCTAssertEqual(credentials.refreshToken, "signing-test-refresh")
+            }
+        }
+    }
+
+    /// Binding is unaffected: the generating API still mints on first use at `/authorize` and
+    /// native login. Guards against over-restricting the fix.
+    func test_givenBindingPath_whenKeyPairForScope_thenGeneratesKey() throws {
+        let scope = "binding-still-mints-\(UUID().uuidString)"
+        defer { DPoPKeyStore.shared.delete(forScope: scope) }
+        XCTAssertFalse(DPoPKeyStore.shared.hasKeyPair(forScope: scope))
+        _ = try DPoPKeyStore.shared.keyPair(forScope: scope)
+        XCTAssertTrue(DPoPKeyStore.shared.hasKeyPair(forScope: scope),
+                      "binding path must still mint on first use")
+    }
+}
+
+private final class SigningFailureOAuthCoordinator: SFOAuthCoordinator {
+    var testSession: URLSession?
+    override var session: URLSession? { testSession }
+}
+
+private enum SigningFailureLogout {
+    static var attempts = 0
+}
+
+private extension UserAccountManager {
+    @objc func signingTestLogoutUser(_ user: UserAccount, reason: SFLogoutReason) {
+        SigningFailureLogout.attempts += 1
+    }
+}
+
+private extension Network {
+    @objc class func signingTestNetwork(_ identifier: String) -> Network {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ScriptedURLProtocol.self]
+        Network.setSessionConfiguration(configuration, identifier: identifier)
+        return signingTestNetwork(identifier)
+    }
 }
 
 // MARK: - Log capture support
@@ -1540,6 +2020,7 @@ final class ScriptedURLProtocol: URLProtocol {
         let statusCode: Int
         let headers: [String: String]?
         let body: Data?
+        var beforeResponse: (() -> Void)? = nil
     }
 
     private static let lock = NSLock()
@@ -1620,6 +2101,7 @@ final class ScriptedURLProtocol: URLProtocol {
                                                           userInfo: [NSLocalizedDescriptionKey: "ran out of scripted responses"]))
             return
         }
+        resp.beforeResponse?()
 
         let url = req.url ?? URL(string: "https://example.invalid")!
         let httpResponse = HTTPURLResponse(url: url,
