@@ -473,7 +473,6 @@ class AuthFlowTesterMainPageObject {
             forceAdvancedAuthentication: forceAdvancedAuthentication
         )
 
-        // TEMPORARY CI INVESTIGATION: omit duplicate submit and its unused helper.
         // Import applies the configuration and starts migration through
         // onConfigChanged; submitting again races with dismissal of the sheet.
         let configJSON = buildConfigJSON(consumerKey: appConfig.consumerKey, redirectUri: appConfig.redirectUri, scopes: scopesToRequest)

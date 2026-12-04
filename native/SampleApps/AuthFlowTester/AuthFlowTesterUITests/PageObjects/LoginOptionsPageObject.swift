@@ -114,7 +114,6 @@ class LoginOptionsPageObject {
         tap(importConfigButton(useStaticConfiguration: isStaticConfiguration))
 
         // Wait for alert and enter JSON (text field is automatically focused)
-        // TEMPORARY CI INVESTIGATION: validate the import-alert handoff.
         let alert = app.alerts["Import Configuration"]
         XCTAssertTrue(alert.waitForExistence(timeout: UITestTimeouts.long),
                       "Import Configuration alert did not appear")

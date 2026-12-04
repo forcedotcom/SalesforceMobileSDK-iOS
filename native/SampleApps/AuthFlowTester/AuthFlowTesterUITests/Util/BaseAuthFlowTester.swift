@@ -253,11 +253,8 @@ class BaseAuthFlowTester: XCTestCase {
         // is special-cased below: it always finishes in the browser regardless of this value.
         let usesBrowser = advancedAuthEnabled || loginHost == .advancedAuth
 
-        // A fresh login surface always starts under the process default (advanced auth on), so the
-        // external browser is showing. Cancel it to reach the host list, where login options and
-        // the login host are configured. (The flag re-defaults to on at every process launch.)
-        loginPage.returnToHostList(expectingBrowser: true)
-
+        // Adding an account retains the current auth mode. Configure options
+        // from that surface before applying this account's desired mode.
         loginPage.configureLoginOptions(
             staticAppConfig: staticAppConfig,
             staticScopes: staticScopes,

@@ -141,19 +141,6 @@ static NSString * const kSFConnectedAppVersionAuthErrorHandler = @"ConnectedAppV
 static NSString * const kSFNetworkFailureAuthErrorHandler = @"NetworkFailureErrorHandler";
 static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErrorHandler";
 
-#if DEBUG
-// TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-static BOOL SFSDKAuthUITestTracingEnabled(void) {
-    return [[NSProcessInfo processInfo].environment[@"IS_UI_TESTING"] isEqualToString:@"1"];
-}
-
-static void SFSDKTraceAuthUITestPhase(NSString *phase) {
-    if (SFSDKAuthUITestTracingEnabled()) {
-        [SFSDKCoreLogger i:[SFUserAccountManager class] format:@"AuthFlowUITest phase=%@", phase];
-    }
-}
-#endif
-
 @interface SFNotificationUserInfo()
 - (instancetype) initWithUser:(SFUserAccount *)user;
 @end
@@ -730,32 +717,16 @@ static void SFSDKTraceAuthUITestPhase(NSString *phase) {
     NSString *appConfigLoginHost = useLfaOverride ? request.loginAsAdminMyDomain : request.loginHost;
     NSString *sceneId = authSession.sceneId;
     self.authSessions[sceneId] = authSession;
-#if DEBUG
-    // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-    SFSDKTraceAuthUITestPhase(@"auth.prepared");
-#endif
 
     if (self.nativeLoginEnabled && !self.shouldFallbackToWebAuthentication) {
         authSession.oauthCoordinator.useNativeAuth = YES;
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
-#if DEBUG
-        // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-        SFSDKTraceAuthUITestPhase(@"cookies.begin");
-#endif
         [SFSDKWebViewStateManager removeSessionForcefullyWithCompletionHandler:^{
-#if DEBUG
-            // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-            SFSDKTraceAuthUITestPhase(@"cookies.end");
-#endif
             // Get app config for the login host. If appConfigRuntimeSelectorBlock is set,
             // it will be invoked to select the appropriate config. Otherwise, returns the default appConfig.
             [[SalesforceSDKManager sharedManager] appConfigForLoginHost:appConfigLoginHost callback:^(SFSDKAppConfig* appConfig) {
-#if DEBUG
-                // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-                SFSDKTraceAuthUITestPhase(@"config.ready");
-#endif
                 // Native requests use the manager's captured config, not the boot app config.
                 authSession.credentials.clientId = authSession.oauthCoordinator.useNativeAuth ? request.oauthClientId : appConfig.remoteAccessConsumerKey;
                 authSession.credentials.redirectUri = authSession.oauthCoordinator.useNativeAuth ? request.oauthCompletionUrl : appConfig.oauthRedirectURI;
@@ -832,19 +803,11 @@ static void SFSDKTraceAuthUITestPhase(NSString *phase) {
 }
 
 - (void)restartAuthentication:(SFSDKAuthSession *)session {
-#if DEBUG
-    // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-    SFSDKTraceAuthUITestPhase(@"restart.begin");
-#endif
     [session.oauthCoordinator stopAuthentication];
     __weak typeof(self) weakSelf = self;
     UIScene *scene = session.oauthRequest.scene;
     [self dismissAuthViewControllerIfPresentForScene:scene completion:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-#if DEBUG
-        // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-        SFSDKTraceAuthUITestPhase(@"restart.dismissed");
-#endif
         strongSelf.authSessions[scene.session.persistentIdentifier].isAuthenticating = NO;
         // LFA passes its hint via the request's loginAsAdminLoginHint override
         // (consulted in authenticateWithRequest:); other restart paths intentionally
@@ -1259,10 +1222,6 @@ static void SFSDKTraceAuthUITestPhase(NSString *phase) {
 }
 
 - (void)oauthCoordinator:(SFOAuthCoordinator *)coordinator didBeginAuthenticationWithSession:(ASWebAuthenticationSession *)session {
-#if DEBUG
-    // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-    SFSDKTraceAuthUITestPhase(@"browser.requested");
-#endif
     SFSDKAuthViewHolder *viewHolder = [SFSDKAuthViewHolder new];
     viewHolder.isAdvancedAuthFlow = YES;
     viewHolder.session = session;
@@ -1508,10 +1467,6 @@ static void SFSDKTraceAuthUITestPhase(NSString *phase) {
 }
 
 - (void)loginHostSelected:(SFSDKLoginHostListViewController *)hostListViewController {
-#if DEBUG
-    // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-    SFSDKTraceAuthUITestPhase(@"host.selected");
-#endif
     NSString *sceneId = hostListViewController.navigationController.visibleViewController.view.window.windowScene.session.persistentIdentifier;
     SFSDKAuthSession *session = [self.authSessions objectForKey:sceneId];
     [hostListViewController dismissViewControllerAnimated:YES completion:nil];
@@ -3218,20 +3173,12 @@ static void SFSDKTraceAuthUITestPhase(NSString *phase) {
             [[[SFSDKWindowManager sharedManager] authWindow:viewHandler.scene].viewController presentViewController:controllerToPresent animated:NO completion:^{ }];
         }
         else if (!viewHandler.isAdvancedAuthFlow) {
-#if DEBUG
-            // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-            SFSDKTraceAuthUITestPhase(@"webview.present.requested");
-#endif
             UIViewController *controllerToPresent = [[SFSDKNavigationController alloc] initWithRootViewController:viewHandler.loginController];
             if(!(self.nativeLoginEnabled && self.shouldFallbackToWebAuthentication)) {
                 controllerToPresent.modalPresentationStyle = UIModalPresentationFullScreen;
             }
             [[[SFSDKWindowManager sharedManager] authWindow:viewHandler.scene].viewController presentViewController:controllerToPresent animated:NO completion:^{
                 NSAssert((nil != [viewHandler.loginController.oauthView superview]), @"No superview for oauth web view invoke [super viewDidLayoutSubviews] in the SFLoginViewController subclass");
-#if DEBUG
-                // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-                SFSDKTraceAuthUITestPhase(@"webview.presented");
-#endif
             }];
         }
         else {
@@ -3239,21 +3186,7 @@ static void SFSDKTraceAuthUITestPhase(NSString *phase) {
             [[SFSDKWindowManager sharedManager] authWindow:viewHandler.scene].viewController = authRootController;
             authRootController.modalPresentationStyle = UIModalPresentationFullScreen;
             viewHandler.session.presentationContextProvider = (id<ASWebAuthenticationPresentationContextProviding>) [[SFSDKWindowManager sharedManager] authWindow:viewHandler.scene].viewController;
-#if DEBUG
-            // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-            if (SFSDKAuthUITestTracingEnabled()) {
-                UIView *rootView = authRootController.viewIfLoaded;
-                BOOL attached = rootView.window != nil;
-                BOOL hidden = rootView.window.hidden;
-                BOOL keyWindow = rootView.window.isKeyWindow;
-                BOOL started = [viewHandler.session start];
-                [SFSDKCoreLogger i:[self class] format:@"AuthFlowUITest phase=browser.start preLoaded=%d preAttached=%d preHidden=%d preKey=%d started=%d postAttached=%d",
-                 rootView != nil, attached, hidden, keyWindow, started, authRootController.viewIfLoaded.window != nil];
-            } else
-#endif
-            {
-                [viewHandler.session start];
-            }
+            [viewHandler.session start];
         }
     };
   
@@ -3261,13 +3194,6 @@ static void SFSDKTraceAuthUITestPhase(NSString *phase) {
         [[[SFSDKWindowManager sharedManager] authWindow:viewHandler.scene] presentWindow];
         //dismiss if already presented and then present
         UIViewController* presentedViewController = [[SFSDKWindowManager sharedManager] authWindow:viewHandler.scene].viewController.presentedViewController;
-#if DEBUG
-        // TEMPORARY CI INVESTIGATION: remove after CI diagnosis.
-        if (SFSDKAuthUITestTracingEnabled()) {
-            [SFSDKCoreLogger i:[self class] format:@"AuthFlowUITest phase=window.present presented=%d beingPresented=%d beingDismissed=%d",
-             presentedViewController != nil, presentedViewController.isBeingPresented, presentedViewController.isBeingDismissed];
-        }
-#endif
         if ([self isAlreadyPresentingLoginController:presentedViewController]) {
             [presentedViewController dismissViewControllerAnimated:NO completion:^{
                 presentViewBlock();

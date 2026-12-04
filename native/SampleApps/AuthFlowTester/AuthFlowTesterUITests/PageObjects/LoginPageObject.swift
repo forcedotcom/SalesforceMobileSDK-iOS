@@ -87,7 +87,6 @@ class LoginPageObject {
     ///   is the surface currently showing. Defaults to `true` since advanced auth is forced on by
     ///   default. Callers that have imported `forceAdvancedAuthentication = false` pass `false`.
     func returnToHostList(expectingBrowser: Bool = true) -> Void {
-        // TEMPORARY CI INVESTIGATION: validate delayed browser navigation.
         let hostList = changeServerNavigationBar()
         let deadline = Date().addingTimeInterval(UITestTimeouts.short + 2 * UITestTimeouts.network)
         // Keep watching both surfaces so a delayed browser can still be cancelled.
@@ -233,7 +232,26 @@ class LoginPageObject {
         discoveryUsername: String,
         useDPoP: Bool = false
     ) -> Void {
-        tap(settingsButton())
+        // Options are available on both login surfaces. Keep the legacy WebView
+        // out of its host picker when an added account retains legacy mode.
+        let deadline = Date().addingTimeInterval(UITestTimeouts.short + 2 * UITestTimeouts.network)
+        let optionsAccessible = NSPredicate { [weak self] _, _ in
+            guard let self else { return false }
+            return self.advancedAuthCloseButton().exists || self.settingsButton().isHittable
+        }
+        let expectation = XCTNSPredicateExpectation(predicate: optionsAccessible, object: app)
+        guard XCTWaiter.wait(for: [expectation], timeout: max(0, deadline.timeIntervalSinceNow)) == .completed else {
+            XCTFail("Login settings or browser did not appear")
+            return
+        }
+        if advancedAuthCloseButton().exists {
+            tap(advancedAuthCloseButton(), timeout: max(0, deadline.timeIntervalSinceNow))
+            XCTAssertTrue(
+                changeServerNavigationBar().waitForExistence(timeout: max(0, deadline.timeIntervalSinceNow)),
+                "Login host list did not appear after cancelling browser authentication"
+            )
+        }
+        tap(settingsButton(), timeout: max(0, deadline.timeIntervalSinceNow))
         tap(loginOptionsButton())
         let loginOptionsPage = LoginOptionsPageObject(testApp: app)
         loginOptionsPage.configure(
