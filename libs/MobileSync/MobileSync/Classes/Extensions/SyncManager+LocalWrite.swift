@@ -47,6 +47,11 @@ enum LocalWriteError: Int {
 }
 
 private let idField = "Id"
+
+/// Source of the generated local ids (replaceable by tests, to force collisions).
+enum LocalIdGenerator {
+    static var generate: () -> String = { SyncTarget.createLocalId() }
+}
 private let attributesField = "attributes"
 private let typeField = "type"
 private let displayField = "__display__"
@@ -80,12 +85,14 @@ extension SyncManager {
     /// both succeed or neither does.
     ///
     /// The soup must exist and index `Id`. The record must carry its object type in `attributes.type`.
-    /// Its `Id` is either absent (a new local id is generated) or a local id that is not in the soup yet.
+    /// Its `Id` is either absent (a new local id is generated) or a local id that is not used yet: not by a record of any soup
+    /// with an `Id` index and not by a queue entry of another soup (local ids are unique in the whole store, because
+    /// replaying a create rewrites the references to its local id store-wide).
     /// The entry's `changes` hold all the fields of the record except the internal ones (`Id`, `attributes`,
     /// `_soup*` keys, dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
     ///
     /// A record soup must use either this queue or flag-based sync up, never both: these calls set the dirty
-    /// flags that flag-based sync-up targets read, and nothing replays the queue yet.
+    /// flags that flag-based sync-up targets read; `QueueSyncUpTarget` replays the queue.
     ///
     /// This call is blocking: do not call it from the main thread for large volumes. The dictionary passed in
     /// is not modified.
@@ -99,6 +106,11 @@ extension SyncManager {
     @objc(createLocalInSoup:record:error:)
     @discardableResult
     public func createLocal(soupName: String, record: [String: Any]) throws -> [String: Any] {
+        // The soups that have an Id index: a caller-supplied local id must be unused in all of them.
+        // Read here, the store cannot be called from the transaction block.
+        let otherSoups = store.allSoupNames().filter { name in
+            name != soupName && name != SyncQueue.soupName && store.indices(forSoupNamed: name).contains(where: { $0.path == idField })
+        }
         return try performLocalWrite(soupName: soupName) { transaction in
             guard let sobjectType = Self.sobjectType(of: record), !sobjectType.isEmpty else {
                 throw LocalWriteError.invalidRecord.error("The record must have its object type in \(attributesField).\(typeField)")
@@ -114,10 +126,20 @@ extension SyncManager {
             var recordId: String
             let givenId = record[idField]
             if givenId == nil || givenId is NSNull {
-                recordId = SyncTarget.createLocalId()
-                while try Self.lookupEntryId(transaction, soupName, recordId) != nil {
-                    recordId = SyncTarget.createLocalId()
+                // Generated ids get the same store-wide check as the given ones; a collision generates another id
+                var generated: String?
+                for _ in 0..<100 {
+                    let candidate = LocalIdGenerator.generate()
+                    if try Self.lookupEntryId(transaction, soupName, candidate) == nil,
+                       !(try Self.isUsedInOtherSoups(transaction, candidate, soupName: soupName, otherSoups: otherSoups)) {
+                        generated = candidate
+                        break
+                    }
                 }
+                guard let unused = generated else {
+                    throw LocalWriteError.storeFailure.error("Could not generate an unused local id")
+                }
+                recordId = unused
             } else {
                 guard let id = givenId as? String, SyncTarget.isLocalId(id) else {
                     throw LocalWriteError.invalidId.error("\(idField) must be absent or a local id")
@@ -125,6 +147,7 @@ extension SyncManager {
                 if try Self.lookupEntryId(transaction, soupName, id) != nil {
                     throw LocalWriteError.recordAlreadyExists.error("A record with \(idField) \(id) already exists in \(soupName)")
                 }
+                try Self.checkUnusedInOtherSoups(transaction, id, soupName: soupName, otherSoups: otherSoups)
                 recordId = id
             }
 
@@ -152,7 +175,7 @@ extension SyncManager {
     /// The record can be a locally created record or one that came from sync down (its server id is accepted).
     ///
     /// A record soup must use either this queue or flag-based sync up, never both: these calls set the dirty
-    /// flags that flag-based sync-up targets read, and nothing replays the queue yet.
+    /// flags that flag-based sync-up targets read; `QueueSyncUpTarget` replays the queue.
     ///
     /// This call is blocking: do not call it from the main thread for large volumes.
     ///
@@ -162,7 +185,7 @@ extension SyncManager {
     ///   - changes: the fields to change and their new values.
     /// - Returns: the saved (merged) record.
     /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` (codes 905 and up) if the call is invalid (e.g. the
-    ///   record does not exist or is already flagged deleted), or the SmartStore error that made the transaction
+    ///   record does not exist, is already flagged deleted, or has no `attributes.type`), or the SmartStore error that made the transaction
     ///   fail. Nothing is written in that case.
     @objc(updateLocalInSoup:id:changes:error:)
     @discardableResult
@@ -181,13 +204,14 @@ extension SyncManager {
             if isFlagSet(record, kSyncTargetLocallyDeleted) {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
             }
+            let sobjectType = try Self.requiredSobjectType(of: record, id: id, soupName: soupName)
             for (field, value) in changes {
                 record[field] = value
             }
             record[kSyncTargetLocal] = true
             record[kSyncTargetLocallyUpdated] = true
             let saved = try Self.save(transaction, soupName, record)
-            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: Self.sobjectType(of: record), kind: .update, changes: changes)
+            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, kind: .update, changes: changes)
             return saved
         }
     }
@@ -197,7 +221,7 @@ extension SyncManager {
     /// transaction.
     ///
     /// A record soup must use either this queue or flag-based sync up, never both: these calls set the dirty
-    /// flags that flag-based sync-up targets read, and nothing replays the queue yet.
+    /// flags that flag-based sync-up targets read; `QueueSyncUpTarget` replays the queue.
     ///
     /// This call is blocking: do not call it from the main thread for large volumes.
     ///
@@ -206,7 +230,7 @@ extension SyncManager {
     ///   - id: the `Id` of the record to delete.
     /// - Returns: the saved (flagged) record.
     /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` (codes 905 and up) if the call is invalid (e.g. the
-    ///   record does not exist or is already flagged deleted), or the SmartStore error that made the transaction
+    ///   record does not exist, is already flagged deleted, or has no `attributes.type`), or the SmartStore error that made the transaction
     ///   fail. Nothing is written in that case.
     @objc(deleteLocalInSoup:id:error:)
     @discardableResult
@@ -216,10 +240,11 @@ extension SyncManager {
             if isFlagSet(record, kSyncTargetLocallyDeleted) {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
             }
+            let sobjectType = try Self.requiredSobjectType(of: record, id: id, soupName: soupName)
             record[kSyncTargetLocal] = true
             record[kSyncTargetLocallyDeleted] = true
             let saved = try Self.save(transaction, soupName, record)
-            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: Self.sobjectType(of: record), kind: .delete, changes: nil)
+            try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, kind: .delete, changes: nil)
             return saved
         }
     }
@@ -261,6 +286,35 @@ extension SyncManager {
         }
     }
 
+    /// Local ids used as references between records (a `parentRef`, a lookup in `changes`) are replaced store-wide when the
+    /// create is replayed, so a local id must be unique in the whole store, not only in its soup.
+    private static func checkUnusedInOtherSoups(_ transaction: SmartStore.Transaction, _ id: String, soupName: String, otherSoups: [String]) throws {
+        if let other = try usedInOtherSoups(transaction, id, soupName: soupName, otherSoups: otherSoups) {
+            throw LocalWriteError.recordAlreadyExists.error("The local id \(id) is already used \(other): local ids must be unique in the store")
+        }
+    }
+
+    private static func isUsedInOtherSoups(_ transaction: SmartStore.Transaction, _ id: String, soupName: String, otherSoups: [String]) throws -> Bool {
+        return try usedInOtherSoups(transaction, id, soupName: soupName, otherSoups: otherSoups) != nil
+    }
+
+    /// Where the id is used, if it is: by a record of another soup, or by a queue entry of another soup.
+    private static func usedInOtherSoups(_ transaction: SmartStore.Transaction, _ id: String, soupName: String, otherSoups: [String]) throws -> String? {
+        for other in otherSoups {
+            if (try? transaction.lookupSoupEntryId(soupNamed: other, fieldPath: idField, fieldValue: id)) != nil {
+                return "in \(other)"
+            }
+        }
+        let queue = SyncQueue.soupName
+        let smartSql = "SELECT COUNT(*) FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? AND {\(queue):\(SyncQueue.soupNameField)} != ?"
+        if let spec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1),
+           let rows = try? transaction.query(using: spec, startingFromPageIndex: 0, whereArgs: [id, soupName]) as? [[Any]],
+           let count = (rows.first?.first as? NSNumber)?.intValue, count > 0 {
+            return "by a queue entry of another soup"
+        }
+        return nil
+    }
+
     private static func existingRecord(_ transaction: SmartStore.Transaction, _ soupName: String, _ id: String) throws -> [String: Any] {
         guard let entryId = try lookupEntryId(transaction, soupName, id) else {
             throw LocalWriteError.recordNotFound.error("No record with \(idField) \(id) in \(soupName)")
@@ -269,6 +323,14 @@ extension SyncManager {
             throw LocalWriteError.recordNotFound.error("No record with \(idField) \(id) in \(soupName)")
         }
         return record
+    }
+
+    /// The object type of a stored record, required to write its queue entry: the replay rejects an entry without one.
+    private static func requiredSobjectType(of record: [String: Any], id: String, soupName: String) throws -> String {
+        guard let type = sobjectType(of: record), !type.isEmpty else {
+            throw LocalWriteError.invalidRecord.error("The record \(id) in \(soupName) has no object type in \(attributesField).\(typeField): it cannot be written to the queue")
+        }
+        return type
     }
 
     private static func sobjectType(of record: [String: Any]) -> String? {

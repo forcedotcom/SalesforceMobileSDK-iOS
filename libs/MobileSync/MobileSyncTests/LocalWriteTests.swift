@@ -45,6 +45,7 @@ class LocalWriteTests: XCTestCase {
     }
 
     override func tearDown() {
+        LocalIdGenerator.generate = { SyncTarget.createLocalId() }
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: LocalWriteTests.storeName)
         super.tearDown()
@@ -221,6 +222,7 @@ class LocalWriteTests: XCTestCase {
 
     func test_givenRecordWithoutObjectType_whenCreateLocal_thenFailsWithInvalidRecord() throws {
         try assertFails(code: .invalidRecord) { try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: ["Name": "A"]) }
+        try assertFails(code: .invalidRecord) { try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: ["Name": "A", "attributes": ["type": ""]]) }
     }
 
     func test_givenRecordWithSoupKey_whenCreateLocal_thenFailsWithInvalidRecord() throws {
@@ -298,12 +300,28 @@ class LocalWriteTests: XCTestCase {
         XCTAssertTrue((try queueEntries().last?["changes"] as? [String: Any])?["Phone"] is NSNull)
     }
 
-    func test_givenRecordWithoutObjectType_whenUpdateLocal_thenEntrySobjectTypeIsAbsent() throws {
+    func test_givenStoredRecordWithoutValidObjectType_whenUpdateLocalOrDeleteLocal_thenFailsAtomically() throws {
+        let rows: [[String: Any]] = [
+            ["Id": "001", "Name": "NoAttributes"],
+            ["Id": "002", "Name": "EmptyType", "attributes": ["type": ""]],
+            ["Id": "003", "Name": "NoType", "attributes": [String: Any]()],
+            ["Id": "004", "Name": "AttributesNotDict", "attributes": "Account"],
+            ["Id": "005", "Name": "TypeNotString", "attributes": ["type": 5]]
+        ]
+        _ = store.upsert(entries: rows, forSoupNamed: LocalWriteTests.accounts)
+        for id in ["001", "002", "003", "004", "005"] {
+            try assertFails(code: .invalidRecord) { try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "Edited"]) }
+            try assertFails(code: .invalidRecord) { try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: id) }
+        }
+        XCTAssertEqual(try queueEntries().count, 0)
+        XCTAssertEqual(try allRecords(LocalWriteTests.accounts).filter { $0[kSyncTargetLocal] != nil }.count, 0, "rows keep no dirty flag")
+    }
+
+    func test_givenStoredRecordWithoutObjectType_whenUpdateLocal_thenErrorMentionsObjectType() throws {
         _ = store.upsert(entries: [["Id": "001", "Name": "Server"]], forSoupNamed: LocalWriteTests.accounts)
-
-        _ = try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: "001", changes: ["Name": "Edited"])
-
-        XCTAssertNil(try queueEntries().first?["sobjectType"])
+        XCTAssertThrowsError(try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: "001", changes: ["Name": "Edited"])) { error in
+            XCTAssertTrue(error.localizedDescription.contains("attributes.type"), error.localizedDescription)
+        }
     }
 
     // MARK: updateLocal errors
@@ -494,5 +512,42 @@ class LocalWriteTests: XCTestCase {
         XCTAssertTrue(syncManager.responds(to: NSSelectorFromString("createLocalInSoup:record:error:")))
         XCTAssertTrue(syncManager.responds(to: NSSelectorFromString("updateLocalInSoup:id:changes:error:")))
         XCTAssertTrue(syncManager.responds(to: NSSelectorFromString("deleteLocalInSoup:id:error:")))
+    }
+
+    // MARK: generated local ids are unique store-wide
+
+    /// Makes the generator answer `ids` in order (then fresh ids).
+    private func generate(_ ids: [String]) {
+        var remaining = ids
+        LocalIdGenerator.generate = { remaining.isEmpty ? SyncTarget.createLocalId() : remaining.removeFirst() }
+    }
+
+    func test_givenGeneratedIdUsedByRecordOfAnotherSoup_whenCreateLocal_thenAnotherIdGenerated() throws {
+        _ = try XCTUnwrap(store.upsert(entries: [["Id": "local_taken", "attributes": ["type": "Contact"], "Name": "c"]], forSoupNamed: LocalWriteTests.contacts))
+        generate(["local_taken", "local_free"])
+
+        let saved = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("acme"))
+
+        XCTAssertEqual(saved["Id"] as? String, "local_free")
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["local_free"])
+    }
+
+    func test_givenGeneratedIdUsedByQueueEntryOfAnotherSoup_whenCreateLocal_thenAnotherIdGenerated() throws {
+        let foreign = SyncQueue.buildEntry(sequence: 1, soupName: LocalWriteTests.contacts, recordId: "local_taken", sobjectType: "Contact", kind: .update, changes: ["Name": "x"])
+        _ = try XCTUnwrap(store.upsert(entries: [foreign], forSoupNamed: SyncQueue.soupName))
+        generate(["local_taken", "local_taken", "local_free"])
+
+        let saved = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("acme"))
+
+        XCTAssertEqual(saved["Id"] as? String, "local_free")
+    }
+
+    func test_givenGeneratedIdUsedInSameSoup_whenCreateLocal_thenAnotherIdGenerated() throws {
+        try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("first", extra: ["Id": "local_taken"]))
+        generate(["local_taken", "local_free"])
+
+        let saved = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("second"))
+
+        XCTAssertEqual(saved["Id"] as? String, "local_free")
     }
 }
