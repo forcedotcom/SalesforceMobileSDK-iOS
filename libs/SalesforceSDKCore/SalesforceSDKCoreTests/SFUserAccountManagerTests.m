@@ -1217,6 +1217,91 @@ static NSString * const kOrgIdFormatString = @"00D000000000062EA%lu";
     [[NSNotificationCenter defaultCenter] removeObserver:observer];
 }
 
+- (void)test_givenNilAuthInfo_whenNotifyLoginCompletion_thenPostsUnknownLoginNotification {
+    SFUserAccount *testUser = [self createNewUserWithIndex:0];
+    __block NSUInteger loginNotificationCount = 0;
+    __block NSUInteger refreshNotificationCount = 0;
+    __block NSUInteger migrationNotificationCount = 0;
+    __block NSDictionary *receivedUserInfo = nil;
+
+    NSNotificationCenter *notificationCenter = [NSNotificationCenter defaultCenter];
+    id loginObserver = [notificationCenter addObserverForName:kSFNotificationUserDidLogIn
+                                                       object:self.uam
+                                                        queue:nil
+                                                   usingBlock:^(NSNotification *notification) {
+        loginNotificationCount += 1;
+        receivedUserInfo = notification.userInfo;
+    }];
+    id refreshObserver = [notificationCenter addObserverForName:kSFNotificationUserDidRefreshToken
+                                                         object:self.uam
+                                                          queue:nil
+                                                     usingBlock:^(NSNotification *notification) {
+        refreshNotificationCount += 1;
+    }];
+    id migrationObserver = [notificationCenter addObserverForName:kSFNotificationUserDidMigrateRefreshToken
+                                                           object:self.uam
+                                                            queue:nil
+                                                       usingBlock:^(NSNotification *notification) {
+        migrationNotificationCount += 1;
+    }];
+
+    XCTAssertNoThrow([self.uam notifyLoginCompletion:testUser authInfo:nil]);
+
+    XCTAssertEqual(loginNotificationCount, 1u);
+    XCTAssertEqual(refreshNotificationCount, 0u);
+    XCTAssertEqual(migrationNotificationCount, 0u);
+    XCTAssertEqual(receivedUserInfo[kSFNotificationUserInfoAccountKey], testUser);
+    SFOAuthInfo *receivedAuthInfo = receivedUserInfo[kSFNotificationUserInfoAuthTypeKey];
+    XCTAssertNotNil(receivedAuthInfo);
+    XCTAssertEqual(receivedAuthInfo.authType, SFOAuthTypeUnknown);
+
+    [notificationCenter removeObserver:loginObserver];
+    [notificationCenter removeObserver:refreshObserver];
+    [notificationCenter removeObserver:migrationObserver];
+}
+
+- (void)test_givenRefreshAuthInfo_whenNotifyLoginCompletion_thenPostsRefreshNotification {
+    SFUserAccount *testUser = [self createNewUserWithIndex:0];
+    SFOAuthInfo *authInfo = [[SFOAuthInfo alloc] initWithAuthType:SFOAuthTypeRefresh];
+    __block NSUInteger loginNotificationCount = 0;
+    __block NSUInteger refreshNotificationCount = 0;
+    __block NSUInteger migrationNotificationCount = 0;
+    __block NSDictionary *receivedUserInfo = nil;
+
+    NSNotificationCenter *notificationCenter = [NSNotificationCenter defaultCenter];
+    id loginObserver = [notificationCenter addObserverForName:kSFNotificationUserDidLogIn
+                                                       object:self.uam
+                                                        queue:nil
+                                                   usingBlock:^(NSNotification *notification) {
+        loginNotificationCount += 1;
+    }];
+    id refreshObserver = [notificationCenter addObserverForName:kSFNotificationUserDidRefreshToken
+                                                         object:self.uam
+                                                          queue:nil
+                                                     usingBlock:^(NSNotification *notification) {
+        refreshNotificationCount += 1;
+        receivedUserInfo = notification.userInfo;
+    }];
+    id migrationObserver = [notificationCenter addObserverForName:kSFNotificationUserDidMigrateRefreshToken
+                                                           object:self.uam
+                                                            queue:nil
+                                                       usingBlock:^(NSNotification *notification) {
+        migrationNotificationCount += 1;
+    }];
+
+    [self.uam notifyLoginCompletion:testUser authInfo:authInfo];
+
+    XCTAssertEqual(loginNotificationCount, 0u);
+    XCTAssertEqual(refreshNotificationCount, 1u);
+    XCTAssertEqual(migrationNotificationCount, 0u);
+    XCTAssertEqual(receivedUserInfo[kSFNotificationUserInfoAccountKey], testUser);
+    XCTAssertEqual(receivedUserInfo[kSFNotificationUserInfoAuthTypeKey], authInfo);
+
+    [notificationCenter removeObserver:loginObserver];
+    [notificationCenter removeObserver:refreshObserver];
+    [notificationCenter removeObserver:migrationObserver];
+}
+
 #pragma mark - Background-thread UIKit access regression tests
 
 // Seed an in-progress auth session for every connected scene so that

@@ -2938,9 +2938,11 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 }
 
 - (void)notifyLoginCompletion:(SFUserAccount *)userAccount authInfo:(SFOAuthInfo *)authInfo {
-     
-     NSDictionary *userInfo = @{kSFNotificationUserInfoAccountKey: userAccount,
-                                kSFNotificationUserInfoAuthTypeKey: authInfo};
+    if (!authInfo) {
+        authInfo = [[SFOAuthInfo alloc] initWithAuthType:SFOAuthTypeUnknown];
+    }
+    NSDictionary *userInfo = @{kSFNotificationUserInfoAccountKey: userAccount,
+                               kSFNotificationUserInfoAuthTypeKey: authInfo};
      if (authInfo.authType == SFOAuthTypeRefresh) {
          [[NSNotificationCenter defaultCenter] postNotificationName:kSFNotificationUserDidRefreshToken
                                                              object:self
