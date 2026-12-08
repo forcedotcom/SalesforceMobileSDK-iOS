@@ -481,6 +481,15 @@ typedef void (^SFFetchLastModifiedDatesCompleteBlock)(NSDictionary<NSString *, N
             // otherwise a re-run would send this record again as a create/update
             [record addEntriesFromDictionary:updatedRecord];
             [self cleanRecord:record];
+
+            // Likewise, plug the parent's server id in the in-memory children's parent id field:
+            // if a child needs a re-run, the parent request won't be part of it
+            // and the local id -> server id mapping would otherwise be lost
+            NSString *parentIdFieldName = self.childrenInfo.parentIdFieldName;
+            for (NSMutableDictionary *childRecord in children) {
+                NSDictionary *childWithServerParentId = [SFCompositeRequestHelper updateReferences:childRecord fieldWithRefId:parentIdFieldName refIdToServerId:refIdToServerId];
+                childRecord[parentIdFieldName] = childWithServerParentId[parentIdFieldName];
+            }
         }
         // Handling remotely deleted records
         else if (response.recordDoesNotExist) {
