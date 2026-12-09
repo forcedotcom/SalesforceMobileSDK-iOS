@@ -39,6 +39,8 @@
 #import "SFSDKTokenRefreshCoordinator.h"
 #import "SFSDKResourceUtils.h"
 #import "SFSDKOAuthConstants.h"
+#import "SFNetwork.h"
+#import "SFRestAPI+Internal.h"
 
 /// Expose the private designated initializer so tests can build a canned token-endpoint response.
 @interface SFSDKOAuthTokenEndpointResponse ()
@@ -146,6 +148,95 @@
 - (void)beginTokenEndpointFlow;
 @end
 
+@interface SFOAuthCoordinator (DPoPJWTTesting)
+- (void)swapJWTWithCompletionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler;
+@end
+
+@interface DPoPJWTNoSendURLProtocol : NSURLProtocol
++ (void)reset;
++ (NSUInteger)requestCount;
++ (void)setFirstRequestBlock:(nullable void (^)(void))block;
++ (void)setSendsNonceChallengeOnFirstRequest:(BOOL)sendsNonceChallenge;
+@end
+
+@implementation DPoPJWTNoSendURLProtocol
+
+static NSUInteger DPoPJWTNoSendRequestCount;
+static void (^DPoPJWTFirstRequestBlock)(void);
+static BOOL DPoPJWTSendsNonceChallengeOnFirstRequest;
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request { return YES; }
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
+
++ (void)reset {
+    @synchronized (self) {
+        DPoPJWTNoSendRequestCount = 0;
+        DPoPJWTFirstRequestBlock = nil;
+        DPoPJWTSendsNonceChallengeOnFirstRequest = NO;
+    }
+}
+
++ (NSUInteger)requestCount {
+    @synchronized (self) {
+        return DPoPJWTNoSendRequestCount;
+    }
+}
+
++ (void)setFirstRequestBlock:(void (^)(void))block {
+    @synchronized (self) {
+        DPoPJWTFirstRequestBlock = [block copy];
+    }
+}
+
++ (void)setSendsNonceChallengeOnFirstRequest:(BOOL)sendsNonceChallenge {
+    @synchronized (self) {
+        DPoPJWTSendsNonceChallengeOnFirstRequest = sendsNonceChallenge;
+    }
+}
+
+- (void)startLoading {
+    BOOL sendNonceChallenge = NO;
+    void (^firstRequestBlock)(void) = nil;
+    @synchronized ([self class]) {
+        DPoPJWTNoSendRequestCount++;
+        if (DPoPJWTNoSendRequestCount == 1) {
+            sendNonceChallenge = DPoPJWTSendsNonceChallengeOnFirstRequest;
+            firstRequestBlock = DPoPJWTFirstRequestBlock;
+        }
+    }
+    if (firstRequestBlock) {
+        firstRequestBlock();
+    }
+    if (sendNonceChallenge) {
+        NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
+                                                                   statusCode:400
+                                                                  HTTPVersion:@"HTTP/1.1"
+                                                                 headerFields:@{ @"DPoP-Nonce": @"retry-nonce" }];
+        [self.client URLProtocol:self didReceiveResponse:response cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        [self.client URLProtocol:self didLoadData:[@"{\"error\":\"use_dpop_nonce\"}" dataUsingEncoding:NSUTF8StringEncoding]];
+        [self.client URLProtocolDidFinishLoading:self];
+        return;
+    }
+    NSError *error = [NSError errorWithDomain:@"DPoPJWTNoSendURLProtocol" code:1 userInfo:nil];
+    [self.client URLProtocol:self didFailWithError:error];
+}
+
+- (void)stopLoading {}
+
+@end
+
+@interface DPoPJWTNoSendCoordinator : SFOAuthCoordinator
+@property (nonatomic, strong) NSURLSession *sessionOverride;
+@end
+
+@implementation DPoPJWTNoSendCoordinator
+
+- (NSURLSession *)session {
+    return self.sessionOverride;
+}
+
+@end
+
 @interface SFOAuthCoordinatorTests : XCTestCase
 
 // SFOAuthCoordinator.authSession is weak; production code keeps it alive via
@@ -172,17 +263,91 @@
 #pragma clang diagnostic pop
 }
 
+- (void)test_givenDPoPBoundCredentialWithMissingKey_whenSwapJWT_thenFailsWithoutSending {
+    NSString *scope = [NSString stringWithFormat:@"jwt-boundmissing-%@", [[NSUUID UUID] UUIDString]];
+    [SFSDKDPoPKeyStore.shared deleteForScope:scope];
+    SFOAuthCredentials *credentials = [[SFOAuthCredentials alloc] initWithIdentifier:scope clientId:@"test-client-id" encrypted:NO];
+    credentials.domain = @"login.salesforce.com";
+    credentials.jwt = @"signed-jwt-assertion";
+    credentials.tokenType = @"DPoP";
+
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.protocolClasses = @[[DPoPJWTNoSendURLProtocol class]];
+    DPoPJWTNoSendCoordinator *coordinator = [[DPoPJWTNoSendCoordinator alloc] initWithCredentials:credentials];
+    coordinator.sessionOverride = [NSURLSession sessionWithConfiguration:configuration];
+    [DPoPJWTNoSendURLProtocol reset];
+
+    XCTestExpectation *failed = [self expectationWithDescription:@"local JWT DPoP failure"];
+    __block NSError *receivedError;
+    [coordinator swapJWTWithCompletionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        receivedError = error;
+        [failed fulfill];
+    }];
+
+    [self waitForExpectations:@[failed] timeout:2.0];
+    XCTAssertEqual([SFSDKDPoPRequestDecorator classifyDecorationError:receivedError], SFSDKDPoPDecorationFailureBoundKeyMissing);
+    XCTAssertEqual([DPoPJWTNoSendURLProtocol requestCount], 0u, @"JWT swap must not create a task without the bound DPoP key");
+    [SFSDKDPoPKeyStore.shared deleteForScope:scope];
+}
+
+- (void)test_givenBoundKeyDisappearsAfterJWTNonceChallenge_whenSwapJWTThenRetries_thenFailsWithoutSecondRequest {
+    NSString *scope = [NSString stringWithFormat:@"jwt-nonce-boundmissing-%@", [[NSUUID UUID] UUIDString]];
+    NSError *keyError = nil;
+    SFSDKDPoPKeyPair *keyPair = [SFSDKDPoPKeyStore.shared keyPairForScope:scope error:&keyError];
+    XCTAssertNotNil(keyPair);
+    XCTAssertNil(keyError);
+    SFOAuthCredentials *credentials = [[SFOAuthCredentials alloc] initWithIdentifier:scope clientId:@"test-client-id" encrypted:NO];
+    credentials.domain = @"login.salesforce.com";
+    credentials.jwt = @"signed-jwt-assertion";
+    credentials.tokenType = @"DPoP";
+
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.protocolClasses = @[[DPoPJWTNoSendURLProtocol class]];
+    DPoPJWTNoSendCoordinator *coordinator = [[DPoPJWTNoSendCoordinator alloc] initWithCredentials:credentials];
+    coordinator.sessionOverride = [NSURLSession sessionWithConfiguration:configuration];
+    [DPoPJWTNoSendURLProtocol reset];
+    [DPoPJWTNoSendURLProtocol setSendsNonceChallengeOnFirstRequest:YES];
+    [DPoPJWTNoSendURLProtocol setFirstRequestBlock:^{
+        [SFSDKDPoPKeyStore.shared deleteForScope:scope];
+    }];
+
+    XCTestExpectation *failed = [self expectationWithDescription:@"local JWT nonce retry failure"];
+    __block NSError *receivedError;
+    [coordinator swapJWTWithCompletionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        receivedError = error;
+        [failed fulfill];
+    }];
+
+    [self waitForExpectations:@[failed] timeout:2.0];
+    XCTAssertEqual([SFSDKDPoPRequestDecorator classifyDecorationError:receivedError], SFSDKDPoPDecorationFailureBoundKeyMissing);
+    XCTAssertEqual([DPoPJWTNoSendURLProtocol requestCount], 1u, @"JWT nonce retry must not create a second task after the bound key disappears");
+    [SFSDKDPoPKeyStore.shared deleteForScope:scope];
+}
+
 - (void)testMigrateRefreshTokenSetup {
+    [DPoPJWTNoSendURLProtocol reset];
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.protocolClasses = @[[DPoPJWTNoSendURLProtocol class]];
+    [SFNetwork setSessionConfiguration:configuration identifier:kSFNetworkEphemeralInstanceIdentifier];
+
     // Create test credentials
     SFOAuthCredentials *credentials = [[SFOAuthCredentials alloc] initWithIdentifier:@"testIdentifier" clientId:@"testClientId" encrypted:NO];
     credentials.redirectUri = @"testapp://callback";
-    credentials.domain = @"test.salesforce.com";
+    credentials.domain = @"migration.example.invalid";
     credentials.accessToken = @"testAccessToken";
     credentials.refreshToken = @"testRefreshToken";
-    credentials.instanceUrl = [NSURL URLWithString:@"https://test.salesforce.com"];
+    credentials.tokenType = @"Bearer";
+    credentials.instanceUrl = [NSURL URLWithString:@"https://migration.example.invalid"];
     
     // Create a test user account (not fully logged in to avoid actual API calls)
     SFUserAccount *userAccount = [[SFUserAccount alloc] initWithCredentials:credentials];
+    [self addTeardownBlock:^{
+        [[SFRestAPI sharedInstanceWithUser:userAccount] cancelAllRequests];
+        [SFRestAPI removeSharedInstanceWithUser:userAccount];
+        [SFNetwork removeSharedEphemeralInstance];
+        [DPoPJWTNoSendURLProtocol reset];
+        [credentials revoke];
+    }];
     
     // Create auth request and session
     SFSDKAuthRequest *authRequest = [[SFSDKAuthRequest alloc] init];
@@ -196,11 +361,13 @@
     __block BOOL failureCallbackInvoked = NO;
     __block SFOAuthInfo *capturedAuthInfo = nil;
     __block NSError *capturedError = nil;
+    XCTestExpectation *failureCallback = [self expectationWithDescription:@"Migration bridge failure callback"];
     
     authSession.authFailureCallback = ^(SFOAuthInfo *authInfo, NSError *error) {
         failureCallbackInvoked = YES;
         capturedAuthInfo = authInfo;
         capturedError = error;
+        [failureCallback fulfill];
     };
     
     // Create coordinator
@@ -211,16 +378,9 @@
     XCTAssertNotNil(coordinator.credentials);
     XCTAssertEqualObjects(coordinator.credentials.clientId, @"testClientId");
     
-    // Call migrateRefreshToken - this will attempt to make a REST API call
-    // which will fail because the user is not properly logged in
+    // The protocol stub fails the bridge request without using the network.
     [coordinator migrateRefreshToken:userAccount];
-    
-    // Wait a bit for the async failure callback
-    XCTestExpectation *expectation = [self expectationWithDescription:@"Wait for failure callback"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [expectation fulfill];
-    });
-    [self waitForExpectations:@[expectation] timeout:2.0];
+    [self waitForExpectations:@[failureCallback] timeout:2.0];
     
     // Verify that the auth info was set to the correct type
     // This happens synchronously before the REST call
@@ -230,10 +390,13 @@
     // Verify initialRequestLoaded was set to false
     XCTAssertFalse(coordinator.initialRequestLoaded, @"Initial request loaded should be false");
     
-    // Verify the failure callback was invoked (because the user isn't logged in properly)
+    // Verify that the bridge failure reaches the migration callback unchanged.
     XCTAssertTrue(failureCallbackInvoked, @"Failure callback should be invoked when REST API fails");
     XCTAssertNotNil(capturedError, @"Should have captured an error");
     XCTAssertEqual(capturedAuthInfo.authType, SFOAuthTypeRefreshTokenMigration, @"AuthInfo type should be refresh token migration");
+    XCTAssertEqualObjects(capturedError.domain, @"DPoPJWTNoSendURLProtocol");
+    XCTAssertEqual(capturedError.code, 1);
+    XCTAssertEqual([DPoPJWTNoSendURLProtocol requestCount], 1u);
 }
 
 // Must match kSFSDKAuthSessionUnscopedSceneIdPrefix in SFSDKAuthSession.m.
@@ -905,4 +1068,3 @@ static NSString * const kExpectedUnscopedSceneIdPrefix = @"com.salesforce.mobile
 }
 
 @end
-

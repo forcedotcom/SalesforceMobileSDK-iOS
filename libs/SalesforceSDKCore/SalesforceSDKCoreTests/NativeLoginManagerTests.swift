@@ -76,6 +76,7 @@ final class NativeLoginManagerTests: XCTestCase {
             uam.shouldFallbackToWebAuthentication = fallback
         }
         _ = KeychainHelper.removeAll()
+        uam.clearAllAccountState()
         BiometricAuthenticationManagerInternal.shared.locked = false
     }
     
@@ -557,6 +558,7 @@ final class NativeLoginManagerTests: XCTestCase {
                 session.credentials.accessToken = "test-token"
                 session.credentials.tokenType = "DPoP"
                 session.credentials.identityUrl = URL(string: "https://community.example.com/id/test")
+                _ = try DPoPKeyStore.shared.keyPair(forCredentials: session.credentials)
                 let coordinator = SFIdentityCoordinator(credentials: session.credentials)
                 coordinator.authSession = session
                 session.identityCoordinator = coordinator
@@ -567,14 +569,18 @@ final class NativeLoginManagerTests: XCTestCase {
                     retry = message.actionOneCompletion
                     displayed.fulfill()
                 }
-                let send = try XCTUnwrap(class_getInstanceMethod(Network.self, NSSelectorFromString("sendRequest:dataResponseBlock:")))
-                let capture = try XCTUnwrap(class_getInstanceMethod(Network.self, #selector(Network.nativeTestHoldLifecycleRequest(_:dataResponseBlock:))))
+                let send = try XCTUnwrap(class_getInstanceMethod(Network.self, NSSelectorFromString("sendRequest:ownerKey:dataResponseBlock:")))
+                let capture = try XCTUnwrap(class_getInstanceMethod(Network.self, #selector(Network.nativeTestHoldLifecycleOwnedRequest(_:ownerKey:dataResponseBlock:))))
+                let legacySend = try XCTUnwrap(class_getInstanceMethod(Network.self, NSSelectorFromString("sendRequest:dataResponseBlock:")))
+                let legacyCapture = try XCTUnwrap(class_getInstanceMethod(Network.self, #selector(Network.nativeTestHoldLifecycleRequest(_:dataResponseBlock:))))
                 method_exchangeImplementations(send, capture)
+                method_exchangeImplementations(legacySend, legacyCapture)
                 NativeLifecycleCapture.requests = []
                 NativeLifecycleCapture.holdIdentity = true
                 defer {
                     coordinator.cancelRetrieval()
                     method_exchangeImplementations(send, capture)
+                    method_exchangeImplementations(legacySend, legacyCapture)
                     UserAccountManager.shared.alertDisplayBlock = originalDisplay
                     NativeLifecycleCapture.responses = []
                     NativeLifecycleCapture.holdIdentity = false
@@ -866,8 +872,8 @@ final class NativeLoginManagerTests: XCTestCase {
                 let refreshClass: AnyClass = try XCTUnwrap(NSClassFromString("SFSDKTokenRefreshCoordinator"))
                 let refresh = try XCTUnwrap(class_getInstanceMethod(refreshClass, NSSelectorFromString("refreshSessionForCredentials:completion:error:")))
                 let captureRefresh = try XCTUnwrap(class_getInstanceMethod(NSObject.self, #selector(NSObject.nativeTestHoldIdentityRefresh(_:completion:error:))))
-                let send = try XCTUnwrap(class_getInstanceMethod(Network.self, NSSelectorFromString("sendRequest:dataResponseBlock:")))
-                let captureSend = try XCTUnwrap(class_getInstanceMethod(Network.self, #selector(Network.nativeTestSendIdentityRequest(_:dataResponseBlock:))))
+                let send = try XCTUnwrap(class_getInstanceMethod(Network.self, NSSelectorFromString("sendRequest:ownerKey:dataResponseBlock:")))
+                let captureSend = try XCTUnwrap(class_getInstanceMethod(Network.self, #selector(Network.nativeTestSendIdentityRequest(_:ownerKey:dataResponseBlock:))))
                 let held = expectation(description: "Identity 403 refresh continuation held")
                 NativeIdentityRefreshCapture.onRefresh = { held.fulfill() }
                 NativeIdentityRefreshCapture.requests = []
@@ -1483,8 +1489,8 @@ final class NativeLoginManagerTests: XCTestCase {
                         let holdSend = try XCTUnwrap(class_getInstanceMethod(RestClient.self, #selector(RestClient.nativeTestHoldFallbackRequest(_:failureBlock:successBlock:))))
                         let authenticate = try XCTUnwrap(class_getInstanceMethod(SFOAuthCoordinator.self, NSSelectorFromString("authenticateWithCredentials:")))
                         let holdBrowser = try XCTUnwrap(class_getInstanceMethod(SFOAuthCoordinator.self, #selector(SFOAuthCoordinator.nativeTestHoldFallbackAuthentication(_:))))
-                        let network = try XCTUnwrap(class_getInstanceMethod(Network.self, NSSelectorFromString("sendRequest:dataResponseBlock:")))
-                        let holdNetwork = try XCTUnwrap(class_getInstanceMethod(Network.self, #selector(Network.nativeTestHoldLifecycleRequest(_:dataResponseBlock:))))
+                        let network = try XCTUnwrap(class_getInstanceMethod(Network.self, NSSelectorFromString("sendRequest:ownerKey:dataResponseBlock:")))
+                        let holdNetwork = try XCTUnwrap(class_getInstanceMethod(Network.self, #selector(Network.nativeTestHoldLifecycleOwnedRequest(_:ownerKey:dataResponseBlock:))))
                         let originalFallback = uam.shouldFallbackToWebAuthentication
                         NativeFallbackCapture.requests = []
                         NativeFallbackCapture.responses = []
@@ -2245,6 +2251,11 @@ private extension Network {
         guard request.url?.path.hasPrefix("/id/") == true || request.url?.path == "/services/oauth2/token" else {
             return nativeTestHoldLifecycleRequest(request, dataResponseBlock: dataResponseBlock)
         }
+        return nativeTestCaptureLifecycleRequest(request, dataResponseBlock: dataResponseBlock)
+    }
+
+    private func nativeTestCaptureLifecycleRequest(_ request: URLRequest,
+                                                   dataResponseBlock: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
         NativeLifecycleCapture.requests.append(request)
         if request.url?.path.hasPrefix("/id/") == true {
             NativeLifecycleCapture.onIdentity?()
@@ -2272,9 +2283,10 @@ private extension Network {
     }
 
     @objc func nativeTestSendIdentityRequest(_ request: URLRequest,
+                                            ownerKey: String?,
                                             dataResponseBlock: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
         guard request.url?.path.hasPrefix("/id/") == true else {
-            return nativeTestSendIdentityRequest(request, dataResponseBlock: dataResponseBlock)
+            return nativeTestSendIdentityRequest(request, ownerKey: ownerKey, dataResponseBlock: dataResponseBlock)
         }
         NativeIdentityRefreshCapture.requests.append(request)
         if NativeIdentityRefreshCapture.requests.count == 1 {
@@ -2288,18 +2300,10 @@ private extension Network {
     @objc func nativeTestHoldLifecycleOwnedRequest(_ request: URLRequest,
                                                     ownerKey: String?,
                                                     dataResponseBlock: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
-        guard request.url?.path == "/services/oauth2/token" else {
+        guard request.url?.path.hasPrefix("/id/") == true || request.url?.path == "/services/oauth2/token" else {
             return nativeTestHoldLifecycleOwnedRequest(request, ownerKey: ownerKey, dataResponseBlock: dataResponseBlock)
         }
-        NativeLifecycleCapture.requests.append(request)
-        var pendingResponse: ((Data?, URLResponse?, Error?) -> Void)? = dataResponseBlock
-        NativeLifecycleCapture.responses.append { data, response, error in
-            guard let callback = pendingResponse else { return }
-            pendingResponse = nil
-            callback(data, response, error)
-        }
-        NativeLifecycleCapture.onRefresh?()
-        return URLSession.shared.dataTask(with: request)
+        return nativeTestCaptureLifecycleRequest(request, dataResponseBlock: dataResponseBlock)
     }
 }
 
