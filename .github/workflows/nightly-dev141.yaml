@@ -5,8 +5,9 @@ name: Nightly Dispatcher (dev141)
 
 on:
   schedule:
-    - cron: "0 8 * * 2-6"  # cron is UTC; see nightly workflows (shifted +3h)
-    - cron: "0 10 * * 2-6"  # cron is UTC; see nightly workflows (shifted +3h)
+    # Start after observed dev nightlies to reduce shared-account overlap.
+    - cron: "0 14 * * 2-6"  # Native tests; UTC.
+    - cron: "0 16 * * 2-6"  # UI tests; UTC.
   # This lets us trigger the workflow from a browser.
   workflow_dispatch:
 
@@ -24,9 +25,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
-          if [ "${{ github.event.schedule }}" == "" ] || [ "${{ github.event.schedule }}" == "0 8 * * 2-6" ]; then
+          if [ "${{ github.event.schedule }}" == "" ] || [ "${{ github.event.schedule }}" == "0 14 * * 2-6" ]; then
             gh workflow run nightly.yaml --repo "$REPO" --ref dev141
           fi
-          if [ "${{ github.event.schedule }}" == "" ] || [ "${{ github.event.schedule }}" == "0 10 * * 2-6" ]; then
+          if [ "${{ github.event.schedule }}" == "" ] || [ "${{ github.event.schedule }}" == "0 16 * * 2-6" ]; then
             gh workflow run ui-test-nightly.yaml --repo "$REPO" --ref dev141
           fi
