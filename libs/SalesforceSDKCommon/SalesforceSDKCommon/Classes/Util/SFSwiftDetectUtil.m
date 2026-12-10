@@ -24,28 +24,55 @@
 
 #import "SFSwiftDetectUtil.h"
 
-static NSString * const kSFSwiftPrefix   = @"_T";
+// Swift mangling prefixes:
+// _T       Swift 3 to 4.1
+// $s, $S   Swift 4.2+ (and 4.2 to 5.0 dev builds)
+// _$s, _$S same as above, with the extra leading underscore Darwin adds to C-level symbol names
+static NSArray<NSString *> *SFSwiftPrefixes(void) {
+    static NSArray<NSString *> *prefixes;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        prefixes = @[@"_T", @"$s", @"$S", @"_$s", @"_$S"];
+    });
+    return prefixes;
+}
 
 @implementation SFSwiftDetectUtil
+
++(BOOL)isSwiftSymbol:(NSString *)symbol {
+    for (NSString *prefix in SFSwiftPrefixes()) {
+        if ([symbol hasPrefix:prefix]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
++(BOOL)containsSwiftSymbol:(NSArray<NSString *> *)symbols {
+    for (NSString *symbol in symbols) {
+        if ([self isSwiftSymbol:symbol]) {
+            return YES;
+        }
+    }
+    return NO;
+}
 
 +(BOOL)isSwiftApp{
     
     /*
      Detects swift app based on Swift name mangling pattern:
      See: https://en.wikipedia.org/wiki/Name_mangling#Swift
+     Call stack lines look like: "3   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"
+     so the symbol name is the 4th whitespace separated component.
      */
+    NSMutableArray<NSString *> *symbols = [NSMutableArray new];
     for (NSString* callStackSymbol in [NSThread callStackSymbols]) {
         NSArray *components = [[callStackSymbol componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
         if (components.count >= 4) {
-            NSString* callerName = components[3];
-            if ([callerName hasPrefix:kSFSwiftPrefix]) {
-                return YES;
-            }
+            [symbols addObject:components[3]];
         }
     }
-    
-    return NO;
+    return [self containsSwiftSymbol:symbols];
 }
 
 @end
-
