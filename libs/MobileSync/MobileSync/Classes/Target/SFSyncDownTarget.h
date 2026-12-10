@@ -28,6 +28,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class SFMobileSyncSyncManager;
+@class SFSmartStoreTransaction;
 
 typedef void (^SFSyncDownTargetFetchCompleteBlock) (NSArray* _Nullable records) NS_SWIFT_NAME(SyncDownCompletionBlock);
 typedef void (^SFSyncDownTargetFetchErrorBlock) (NSError * _Nullable e) NS_SWIFT_NAME(SyncDownErrorBlock);
@@ -113,6 +114,16 @@ NS_SWIFT_NAME(SyncDownTarget)
  * @return set of ids
  */
 - (NSOrderedSet *)getIdsToSkip:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;
+
+/**
+ * Same as getIdsToSkip but reads the store through the given transaction. Called by the save of a sync down with merge mode
+ * leave-if-changed, inside the transaction that saves the records. Targets that override getIdsToSkip override this method too.
+ * @param transaction The transaction of the save
+ * @param soupName The soup
+ * @param error Set if the ids could not be read
+ * @return set of ids, nil on failure
+ */
+- (nullable NSOrderedSet *)getIdsToSkipInTransaction:(SFSmartStoreTransaction *)transaction soupName:(NSString *)soupName error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(getIdsToSkip(in:soupName:));
 
 /**
  * Enum to/from string helper methods

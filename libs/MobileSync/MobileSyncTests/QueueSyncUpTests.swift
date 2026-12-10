@@ -2637,6 +2637,25 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnUpdateAndRowRemovedWhileInFlight_whenSynced_thenNoRecreateSentAndEntryParked() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { call in
+            guard call.method == "PATCH" else { return .success(nil) }
+            // the row disappears while the request is in flight
+            if let row = try? self.allRecords(QueueSyncUpTests.accounts).first, let entryId = row[SmartStore.soupEntryId] as? NSNumber {
+                try? self.store.remove(entryIds: [entryId], forSoupNamed: QueueSyncUpTests.accounts)
+            }
+            return .failure(self.notFound())
+        }
+
+        let sync = try runQueueSync(options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Account/acc1"], "no re-create of a record that is not in the store (no empty POST)")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+    }
+
     func test_given404OnUpdateWithOverwriteAndNoFieldlist_whenSynced_thenParkedWithExplicitError() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

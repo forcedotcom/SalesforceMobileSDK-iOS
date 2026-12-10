@@ -25,7 +25,24 @@
 #import "SFSyncTarget.h"
 
 @class SFSmartStore;
+@class SFSmartStoreTransaction;
 @class SFMobileSyncSyncManager;
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Records to save in one soup, as part of a save done in one transaction (a page of a sync down can span several soups).
+@interface SFSyncSaveBatch : NSObject
+@property (nonatomic, copy, readonly) NSString *soupName;
+@property (nonatomic, copy, readonly) NSArray *records;
+/// Field holding the id of the records (external id of the upsert, and id used to drop the queue entries)
+@property (nonatomic, copy, readonly) NSString *idFieldName;
+/// Field of the records compared to the ids to skip (nil: the records are never skipped). Its value is the record's own id, or the id of its parent for the children of a record tree.
+@property (nonatomic, copy, readonly, nullable) NSString *skipFieldName;
++ (instancetype)batchWithSoupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName skipFieldName:(nullable NSString *)skipFieldName;
+@end
+
+/// Ids of the records not to save, computed inside the transaction of the save (nil with an error if it fails).
+typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transaction, NSError * _Nullable * _Nullable error);
 
 @interface SFSyncTarget ()
 
@@ -35,7 +52,23 @@
 - (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst;
 - (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries;
 
+/// Saves the batches in one transaction (see `saveInLocalStore:...dropQueueEntries:`). With `skipIds` (merge mode leave-if-changed), the ids to skip are
+/// computed after the transaction started: the records whose `skipFieldName` value is in the set are neither saved nor have their queue entries dropped.
+/// A failure is kept in saveError.
+- (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager batches:(NSArray<SFSyncSaveBatch *> *)batches syncId:(nullable NSNumber *)syncId cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(nullable SFSyncSkipIdsBlock)skipIds;
+
+/// Same as getIdsWithQuery:syncManager: but reads through the transaction (the store cannot be called from inside a transaction).
+- (nullable NSOrderedSet *)getIdsWithQuery:(NSString *)idsSql transaction:(SFSmartStoreTransaction *)transaction error:(NSError * _Nullable * _Nullable)error;
+
+/// Same as getDirtyRecordIds:soupName:idField: but reads through the transaction.
+- (nullable NSOrderedSet *)getDirtyRecordIdsInTransaction:(SFSmartStoreTransaction *)transaction soupName:(NSString *)soupName idField:(NSString *)idField error:(NSError * _Nullable * _Nullable)error;
+
+/// The ids to skip for the merge mode, computed in the transaction of the save (nil for overwrite)
+- (nullable SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode soupName:(NSString *)soupName;
+
 /// First failure of a save done by a sync down (the save and the removal of the queue entries are rolled back). Checked by the sync down task, which fails the sync.
 @property (nonatomic, strong, nullable) NSError *saveError;
 
 @end
+
+NS_ASSUME_NONNULL_END

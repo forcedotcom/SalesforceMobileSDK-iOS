@@ -84,6 +84,10 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
 }
 
 + (void)saveRecordTreesToLocalStore:(SFMobileSyncSyncManager *)syncManager target:(SFSyncTarget *)target parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo recordTrees:(NSArray *)recordTrees syncId:(NSNumber *)syncId {
+    [self saveRecordTreesToLocalStore:syncManager target:target parentInfo:parentInfo childrenInfo:childrenInfo recordTrees:recordTrees syncId:syncId mergeMode:SFSyncStateMergeModeOverwrite];
+}
+
++ (void)saveRecordTreesToLocalStore:(SFMobileSyncSyncManager *)syncManager target:(SFSyncTarget *)target parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo recordTrees:(NSArray *)recordTrees syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
     NSMutableArray * parentRecords = [NSMutableArray new];
     NSMutableArray * childrenRecords = [NSMutableArray new];
     for (NSDictionary * recordTree  in recordTrees) {
@@ -105,11 +109,12 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
         }
     }
 
-    // Saving parents
-    [target saveInLocalStore:syncManager soupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName syncId:syncId lastError:nil cleanFirst:YES dropQueueEntries:YES];
-    
-    // Saving children
-    [target saveInLocalStore:syncManager soupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName syncId:syncId lastError:nil cleanFirst:YES dropQueueEntries:YES];
+    // Saving parents and children in one transaction: a tree is saved whole or not at all. With leave-if-changed the ids of the
+    // parents to skip (parent or one of its children dirty) are read in that transaction; the children follow their parent.
+    SFSyncSkipIdsBlock skipIds = [target skipIdsBlockForMergeMode:mergeMode soupName:parentInfo.soupName];
+    SFSyncSaveBatch *parents = [SFSyncSaveBatch batchWithSoupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName skipFieldName:skipIds ? parentInfo.idFieldName : nil];
+    SFSyncSaveBatch *children = [SFSyncSaveBatch batchWithSoupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName skipFieldName:skipIds ? childrenInfo.parentIdFieldName : nil];
+    [target saveInLocalStore:syncManager batches:@[parents, children] syncId:syncId cleanFirst:YES dropQueueEntries:YES skipIds:skipIds];
 }
 
 + (NSArray<NSMutableDictionary*> *)getMutableChildrenFromLocalStore:(SFSmartStore *)store parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo parent:(NSDictionary *)parent {

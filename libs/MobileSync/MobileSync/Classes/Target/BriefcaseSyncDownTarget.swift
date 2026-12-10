@@ -148,6 +148,15 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
         }
     }
     
+    // Union across the soups, as getIdsToSkip, read through the transaction of the save
+    override public func getIdsToSkip(in transaction: SmartStore.Transaction, soupName: String) throws -> NSOrderedSet {
+        var ids: [Any] = []
+        for info in infosMap.values {
+            ids.append(contentsOf: try super.getIdsToSkip(in: transaction, soupName: info.soupName).array)
+        }
+        return NSOrderedSet(array: ids)
+    }
+
     override public func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
         let ids = infosMap.values.flatMap { info in
             return super.getIdsToSkip(syncManager, soupName: info.soupName)
@@ -319,7 +328,7 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
     }
 
     // Overriding because records could be in different soups
-    override public func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
+    override public func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber, mergeMode: SyncMergeMode) {
         guard let records = records as? [[String: Any]] else { return }
         
         let soupRecords = Dictionary(grouping: records) { record -> String? in
@@ -328,7 +337,7 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
         
         soupRecords.forEach { (soupName: String?, soupRecords: [[String : Any]]) in
             guard let soupName = soupName else { return }
-            super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: soupRecords, syncId: syncId)
+            super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: soupRecords, syncId: syncId, mergeMode: mergeMode)
         }
     }
     

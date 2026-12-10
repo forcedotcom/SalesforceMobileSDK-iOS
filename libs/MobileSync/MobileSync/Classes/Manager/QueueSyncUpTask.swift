@@ -363,15 +363,23 @@ public class QueueSyncUpTask: SFSyncTask {
             return failSync(queueSync, failureMessage: "Cannot re-create the record of queue entry \(entry.sequence)", error: QueueSyncUpTarget.recordError("No target or object type to re-create the record"))
         }
         var fields: [String: Any] = [:]
+        var rowFound = false
         do {
             try transact { transaction in
                 guard let stored = try record(transaction, entry.soupName, entry.recordId) else { return }
+                rowFound = true
                 for name in fieldlist where stored[name] != nil && name != idField && name != "attributes" && !name.hasPrefix("__") && !name.hasPrefix("_soup") {
                     fields[name] = stored[name]
                 }
             }
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
+        }
+        // The row disappeared while the update was in flight (deleted locally, or removed by a sync down): nothing to re-create from
+        guard rowFound else {
+            let missing = QueueSyncUpTarget.recordError("No record with \(idField) \(entry.recordId) in \(entry.soupName)")
+            if permanentFailure(entry, error: missing) { replay(from: next) }
+            return
         }
         target.recreateOnServer(type, fields: fields as NSDictionary, completionBlock: { [self] response in
             destinations.removeAll()

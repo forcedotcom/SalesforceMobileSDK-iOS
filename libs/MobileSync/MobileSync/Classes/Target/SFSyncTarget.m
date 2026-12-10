@@ -43,6 +43,19 @@ NSString * const kSyncTargetLocallyDeleted = @"__locally_deleted__";
 NSString * const kSyncTargetSyncId = @"__sync_id__";
 NSString * const kSyncTargetLastError = @"__last_error__";
 
+@implementation SFSyncSaveBatch
+
++ (instancetype)batchWithSoupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName skipFieldName:(NSString *)skipFieldName {
+    SFSyncSaveBatch *batch = [SFSyncSaveBatch new];
+    batch->_soupName = [soupName copy];
+    batch->_records = [records copy];
+    batch->_idFieldName = [idFieldName copy];
+    batch->_skipFieldName = [skipFieldName copy];
+    return batch;
+}
+
+@end
+
 @implementation SFSyncTarget
 
 - (instancetype)init {
@@ -85,9 +98,24 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 }
 
 - (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId {
+    [self cleanAndSaveRecordsToLocalStore:syncManager soupName:soupName records:records syncId:syncId mergeMode:SFSyncStateMergeModeOverwrite];
+}
+
+- (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
     // Layout and metadata targets do not save records of the app: no queue entry to drop
     BOOL drop = ![self isKindOfClass:[SFLayoutSyncDownTarget class]] && ![self isKindOfClass:[SFMetadataSyncDownTarget class]];
-    [self saveInLocalStore:syncManager soupName:soupName records:records idFieldName:self.idFieldName syncId:syncId lastError:nil cleanFirst:YES dropQueueEntries:drop];
+    SFSyncSkipIdsBlock skipIds = [self skipIdsBlockForMergeMode:mergeMode soupName:soupName];
+    SFSyncSaveBatch *batch = [SFSyncSaveBatch batchWithSoupName:soupName records:records idFieldName:self.idFieldName skipFieldName:skipIds ? self.idFieldName : nil];
+    [self saveInLocalStore:syncManager batches:@[batch] syncId:syncId cleanFirst:YES dropQueueEntries:drop skipIds:skipIds];
+}
+
+// With leave-if-changed, the dirty records are evaluated again in the transaction of the save (the snapshot taken when the sync down started is stale for a record edited since)
+- (SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode soupName:(NSString *)soupName {
+    if (mergeMode != SFSyncStateMergeModeLeaveIfChanged || ![self isKindOfClass:[SFSyncDownTarget class]]) return nil;
+    SFSyncDownTarget *target = (SFSyncDownTarget *)self;
+    return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
+        return [[target getIdsToSkipInTransaction:transaction soupName:soupName error:error] set];
+    };
 }
 
 - (void) deleteRecordsFromLocalStore:(SFMobileSyncSyncManager*)syncManager soupName:(NSString*)soupName ids:(NSArray*)ids idField:(NSString*)idField {
@@ -128,6 +156,10 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 
 }
 
+- (NSOrderedSet*) getDirtyRecordIdsInTransaction:(SFSmartStoreTransaction*)transaction soupName:(NSString*)soupName idField:(NSString*)idField error:(NSError**)error {
+    return [self getIdsWithQuery:[self getDirtyRecordIdsSql:soupName idField:idField] transaction:transaction error:error];
+}
+
 - (NSDictionary*) getFromLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString*)soupName storeId:(NSNumber*)storeId {
     return [syncManager.store retrieveEntries:@[storeId] fromSoup:soupName][0];
 }
@@ -161,6 +193,19 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     return ids;
 }
 
+- (NSOrderedSet *)getIdsWithQuery:(NSString *)idsSql transaction:(SFSmartStoreTransaction *)transaction error:(NSError **)error {
+    NSMutableOrderedSet* ids = [NSMutableOrderedSet new];
+    SFQuerySpec* querySpec = [SFQuerySpec newSmartQuerySpec:idsSql withPageSize:kSyncTargetPageSize];
+    BOOL hasMore = YES;
+    for (NSUInteger pageIndex=0; hasMore; pageIndex++) {
+        NSArray* results = [transaction queryWithQuerySpec:querySpec pageIndex:pageIndex whereArgs:nil error:error];
+        if (!results) return nil;
+        hasMore = (results.count == kSyncTargetPageSize);
+        [ids addObjectsFromArray:[self flatten:results]];
+    }
+    return ids;
+}
+
 - (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst {
     [self saveInLocalStore:syncManager soupName:soupName records:records idFieldName:idFieldName syncId:syncId lastError:lastError cleanFirst:cleanFirst dropQueueEntries:NO];
 }
@@ -187,55 +232,93 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 }
 
 - (BOOL)saveInSmartStore:(SFSmartStore *)smartStore soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries error:(NSError **)error {
+    SFSyncSaveBatch *batch = [SFSyncSaveBatch batchWithSoupName:soupName records:records idFieldName:idFieldName skipFieldName:nil];
+    return [self saveBatches:@[batch] inStore:smartStore syncId:syncId lastError:lastError cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries skipIds:nil error:error];
+}
 
-    NSMutableArray* recordsFromSmartStore = [NSMutableArray new];
-    NSMutableArray* recordsFromServer = [NSMutableArray new];
-
-    for (NSDictionary * record in records) {
-        NSMutableDictionary *mutableRecord = [record mutableCopy];
-        if (cleanFirst) {
-            [self cleanRecord:mutableRecord];
-        }
-        [self addSyncId:mutableRecord syncId:syncId];
-        [self addLastError:mutableRecord lastError:lastError];
-        if (mutableRecord[SOUP_ENTRY_ID]) {
-            // Record came from smartstore
-            [recordsFromSmartStore addObject:mutableRecord];
-        } else {
-            // Record came from server
-            [recordsFromServer addObject:mutableRecord];
+// Same as above for several soups, in one transaction (a record tree is saved with all its children or not at all).
+// A failure is kept in saveError (first one wins), which fails the sync down.
+- (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager batches:(NSArray<SFSyncSaveBatch *> *)batches syncId:(NSNumber *)syncId cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(SFSyncSkipIdsBlock)skipIds {
+    NSError *error = nil;
+    if (![self saveBatches:batches inStore:syncManager.store syncId:syncId lastError:nil cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries skipIds:skipIds error:&error]) {
+        [SFSDKMobileSyncLogger e:[self class] format:@"Could not save the records: %@", error];
+        if (!self.saveError) {
+            self.saveError = error;
         }
     }
+}
 
-    NSMutableArray *idsToDrop = nil;
-    if (dropQueueEntries) {
-        idsToDrop = [NSMutableArray arrayWithCapacity:records.count];
-        for (NSDictionary *record in records) {
-            id recordId = record[idFieldName];
-            if ([recordId isKindOfClass:[NSString class]]) {
-                [idsToDrop addObject:recordId];
+- (BOOL)saveBatches:(NSArray<SFSyncSaveBatch *> *)batches inStore:(SFSmartStore *)smartStore syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(SFSyncSkipIdsBlock)skipIds error:(NSError **)error {
+
+    // Cleaned copies of the records of each batch
+    NSMutableArray<NSArray *> *preparedBatches = [NSMutableArray arrayWithCapacity:batches.count];
+    NSMutableArray *allIds = [NSMutableArray new];
+    for (SFSyncSaveBatch *batch in batches) {
+        NSMutableArray *prepared = [NSMutableArray arrayWithCapacity:batch.records.count];
+        for (NSDictionary *record in batch.records) {
+            NSMutableDictionary *mutableRecord = [record mutableCopy];
+            if (cleanFirst) {
+                [self cleanRecord:mutableRecord];
+            }
+            [self addSyncId:mutableRecord syncId:syncId];
+            [self addLastError:mutableRecord lastError:lastError];
+            [prepared addObject:mutableRecord];
+            if (dropQueueEntries && [record[batch.idFieldName] isKindOfClass:[NSString class]]) {
+                [allIds addObject:record[batch.idFieldName]];
             }
         }
-        // Checked outside of the transaction (the store cannot be called from inside one)
-        if (![SFSDKSyncQueue hasQueueEntriesToDropInStore:smartStore ids:idsToDrop]) {
-            idsToDrop = nil;
-        }
+        [preparedBatches addObject:prepared];
     }
+
+    // Checked outside of the transaction (the store cannot be called from inside one)
+    BOOL drop = dropQueueEntries && [SFSDKSyncQueue hasQueueEntriesToDropInStore:smartStore ids:allIds];
 
     // Saving in bulk (and dropping the queue entries), in one transaction
     __block NSError *blockError = nil;
     NSError *transactionError = nil;
     BOOL committed = [smartStore performTransaction:^(SFSmartStoreTransaction *transaction) {
-        if (recordsFromSmartStore.count > 0 && ![transaction upsertEntries:recordsFromSmartStore toSoup:soupName withExternalIdPath:SOUP_ENTRY_ID error:&blockError]) {
-            [transaction failWithError:blockError];
-            return;
+        // Leave-if-changed: dirty records are evaluated here, in the transaction that saves, so that nothing can edit a record between the check and the save
+        NSSet *idsToSkip = nil;
+        if (skipIds) {
+            idsToSkip = skipIds(transaction, &blockError);
+            if (!idsToSkip) {
+                [transaction failWithError:blockError ?: [NSError errorWithDomain:@"SFSyncTarget" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not read the dirty records"}]];
+                return;
+            }
         }
-        if (recordsFromServer.count > 0 && ![transaction upsertEntries:recordsFromServer toSoup:soupName withExternalIdPath:idFieldName error:&blockError]) {
-            [transaction failWithError:blockError];
-            return;
-        }
-        if (idsToDrop && ![SFSDKSyncQueue dropEntriesInTransaction:transaction soupName:soupName ids:idsToDrop error:&blockError]) {
-            [transaction failWithError:blockError];
+        for (NSUInteger i = 0; i < batches.count; i++) {
+            SFSyncSaveBatch *batch = batches[i];
+            NSMutableArray *recordsFromSmartStore = [NSMutableArray new];
+            NSMutableArray *recordsFromServer = [NSMutableArray new];
+            NSMutableArray *idsToDrop = drop ? [NSMutableArray new] : nil;
+            for (NSDictionary *record in preparedBatches[i]) {
+                id skipValue = batch.skipFieldName ? record[batch.skipFieldName] : nil;
+                if (skipValue && [idsToSkip containsObject:skipValue]) {
+                    continue; // dirty: record and queue entries stay as they are
+                }
+                if (record[SOUP_ENTRY_ID]) {
+                    // Record came from smartstore
+                    [recordsFromSmartStore addObject:record];
+                } else {
+                    // Record came from server
+                    [recordsFromServer addObject:record];
+                }
+                if ([record[batch.idFieldName] isKindOfClass:[NSString class]]) {
+                    [idsToDrop addObject:record[batch.idFieldName]];
+                }
+            }
+            if (recordsFromSmartStore.count > 0 && ![transaction upsertEntries:recordsFromSmartStore toSoup:batch.soupName withExternalIdPath:SOUP_ENTRY_ID error:&blockError]) {
+                [transaction failWithError:blockError];
+                return;
+            }
+            if (recordsFromServer.count > 0 && ![transaction upsertEntries:recordsFromServer toSoup:batch.soupName withExternalIdPath:batch.idFieldName error:&blockError]) {
+                [transaction failWithError:blockError];
+                return;
+            }
+            if (idsToDrop.count > 0 && ![SFSDKSyncQueue dropEntriesInTransaction:transaction soupName:batch.soupName ids:idsToDrop error:&blockError]) {
+                [transaction failWithError:blockError];
+                return;
+            }
         }
     } error:&transactionError];
     if (!committed && error) {
