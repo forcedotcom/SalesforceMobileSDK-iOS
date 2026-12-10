@@ -340,12 +340,14 @@ typedef void (^SFFetchLastModifiedDatesCompleteBlock)(NSDictionary<NSString *, N
         // Update children local store
         for (NSMutableDictionary *childRecord in children) {
             if ([self isDirty:childRecord] || isCreate) {
-                needReRun = needReRun || [self updateChildRecordInLocalStore:syncManager
-                                                                      record:childRecord
-                                                                      parent:record
-                                                                   mergeMode:mergeMode
-                                                             refIdToServerId:refIdToServerId
-                                                                    response:refIdToResponses[childRecord[self.childrenInfo.idFieldName]]];
+                // Always process every child (don't short-circuit once a re-run is needed)
+                BOOL childNeedsReRun = [self updateChildRecordInLocalStore:syncManager
+                                                                    record:childRecord
+                                                                    parent:record
+                                                                 mergeMode:mergeMode
+                                                           refIdToServerId:refIdToServerId
+                                                                  response:refIdToResponses[childRecord[self.childrenInfo.idFieldName]]];
+                needReRun = needReRun || childNeedsReRun;
             }
         }
 
@@ -474,6 +476,20 @@ typedef void (^SFFetchLastModifiedDatesCompleteBlock)(NSDictionary<NSString *, N
 
             // Clean and save
             [self cleanAndSaveInLocalStore:syncManager soupName:soupName record:updatedRecord];
+
+            // Reflect the save on the in-memory record too (updateReferences returns a copy),
+            // otherwise a re-run would send this record again as a create/update
+            [record addEntriesFromDictionary:updatedRecord];
+            [self cleanRecord:record];
+
+            // Likewise, plug the parent's server id in the in-memory children's parent id field:
+            // if a child needs a re-run, the parent request won't be part of it
+            // and the local id -> server id mapping would otherwise be lost
+            NSString *parentIdFieldName = self.childrenInfo.parentIdFieldName;
+            for (NSMutableDictionary *childRecord in children) {
+                NSDictionary *childWithServerParentId = [SFCompositeRequestHelper updateReferences:childRecord fieldWithRefId:parentIdFieldName refIdToServerId:refIdToServerId];
+                childRecord[parentIdFieldName] = childWithServerParentId[parentIdFieldName];
+            }
         }
         // Handling remotely deleted records
         else if (response.recordDoesNotExist) {
@@ -538,6 +554,11 @@ typedef void (^SFFetchLastModifiedDatesCompleteBlock)(NSDictionary<NSString *, N
 
             // Clean and save
             [self cleanAndSaveInLocalStore:syncManager soupName:soupName record:fullUpdatedRecord];
+
+            // Reflect the save on the in-memory record too (updateReferences returns a copy),
+            // otherwise a re-run would send this record again as a create/update
+            [record addEntriesFromDictionary:fullUpdatedRecord];
+            [self cleanRecord:record];
         }
 
         // Handling remotely deleted records

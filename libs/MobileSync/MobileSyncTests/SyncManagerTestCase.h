@@ -55,6 +55,7 @@ typedef NSMutableDictionary* (^SFRecordMutatorBlock) (NSMutableDictionary* recor
 @property (nonatomic, strong) SFSmartStore* store;
 @property (nonatomic, strong) SFMobileSyncSyncManager* globalSyncManager;
 @property (nonatomic, strong) SFSmartStore* globalStore;
+@property (nonatomic, strong) NSMutableDictionary<NSString*, NSMutableSet<NSString*>*>* namesToDeleteOnServer; // "<objectType>|<nameField>" -> names
 
 
 - (NSString *)createRecordName:(NSString *)objectType;
@@ -78,6 +79,14 @@ typedef NSMutableDictionary* (^SFRecordMutatorBlock) (NSMutableDictionary* recor
 - (NSDictionary<NSString *, NSString *> *)createRecordsOnServer:(NSUInteger)count objectType:(NSString *)objectType;
 
 - (void)deleteRecordsOnServer:(NSArray *)ids objectType:(NSString*)objectType;
+
+/**
+ Register names of records a test is about to create on the server (typically through a sync up).
+ All server records with these names are deleted in tearDown, whatever the outcome of the test assertions
+ (this also removes duplicates that a bug could have created, which local ids cannot identify).
+ Call it BEFORE the sync up.
+ */
+- (void)deleteOnServerInTearDownWithObjectType:(NSString*)objectType nameField:(NSString*)nameField names:(NSArray<NSString*>*)names;
 - (NSDictionary *)sendSyncRequest:(SFRestRequest *)request;
 
 - (NSInteger)trySyncDown:(SFSyncStateMergeMode)mergeMode target:(SFSyncDownTarget *)target soupName:(NSString *)soupName totalSize:(NSUInteger)totalSize numberFetches:(NSUInteger)numberFetches;
