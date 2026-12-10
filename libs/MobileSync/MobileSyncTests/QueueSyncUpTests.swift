@@ -2456,7 +2456,7 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(target: accountsUpsertTarget())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(RecordingQueueTarget.calls.count, before, "nothing behind a parked root is sent, not even a lookup")
+        XCTAssertEqual(RecordingQueueTarget.calls.dropFirst(before).map { $0.label }, ["LOOKUP Account"], "nothing behind a parked root is written; only the destination of the parked upsert is looked up (once)")
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED", "PARKED"])
     }
 
@@ -2518,6 +2518,67 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING"], "the transaction rolled back")
         XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 0])
         XCTAssertNil(entries[0]["lastError"])
+    }
+
+    func test_givenParkedUpsertCreate_whenNextRunReachesLaterUpdateOfItsDestination_thenUpdateParkedNotSent() throws {
+        let target = accountsUpsertTarget()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "e1"]))
+        let first = try runQueueSync(target: target, name: "q")
+        XCTAssertEqual(first.status, .done)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+        // the destination of the parked upsert is edited later
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "srvS", type: "Account", fields: ["Name": "a", "ExtId__c": "e1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "srvS", changes: ["Name": "newer"])
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        let before = RecordingQueueTarget.calls.count
+
+        let second = try reSync(name: "q")
+
+        XCTAssertEqual(second.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.dropFirst(before).map { $0.label }, ["LOOKUP Account"], "the update of the destination of a parked upsert must not be sent")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+    }
+
+    func test_givenParkedUpsertCreateAndInconclusiveLookup_whenNextRunReachesLaterUpdateOfSameType_thenUpdateParked() throws {
+        let target = accountsUpsertTarget()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(400)) }
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "e1"]))
+        _ = try runQueueSync(target: target, name: "q")
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "srvS", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "srvS", changes: ["Name": "newer"])
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        let before = RecordingQueueTarget.calls.count
+
+        let second = try reSync(name: "q")
+
+        XCTAssertEqual(second.status, .done)
+        XCTAssertFalse(RecordingQueueTarget.calls.dropFirst(before).contains { $0.method == "PATCH" }, "conservative: no update of the object type")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+    }
+
+    func test_givenStoreFailureWhileParkingAtMaxAttempts_whenTransportError_thenSyncFailsAndEntryUnchanged() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a2"])
+        let target = RecordingQueueTarget()
+        target.maxAttempts = 1
+        RecordingQueueTarget.responder = { _ in
+            // the record of the entry becomes ambiguous while the request is out: parking at maxAttempts fails
+            _ = self.store.upsert(entries: [["Id": "acc1", "Name": "dup"]], forSoupNamed: QueueSyncUpTests.accounts)
+            return .failure(self.restError(503))
+        }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .failed)
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING"], "the parking transaction rolled back")
+        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 0], "the attempt is not counted without the park")
     }
 
     // MARK: 404 on update
@@ -2620,6 +2681,44 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(labels(), ["PATCH Account/acc1", "RECREATE Account", "DELETE Account/srv_1"])
         XCTAssertEqual(try queueEntries().count, 0)
         XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).count, 0)
+    }
+
+    func test_given404OnUpdateWithStopPolicy_whenLeaveIfChanged_thenParkedAndSyncDone() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { _ in .failure(self.notFound()) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, options: recreateOptions(.leaveIfChanged))
+
+        XCTAssertEqual(sync.status, .done, "a vanished record is parked even under STOP")
+        XCTAssertEqual(labels(), ["PATCH Account/acc1"])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+    }
+
+    func test_given404OnUpdateWithStopPolicy_whenOverwriteWithoutFieldlist_thenParkedAndSyncDone() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { _ in .failure(self.notFound()) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, options: recreateOptions(.overwrite, fieldlist: []))
+
+        XCTAssertEqual(sync.status, .done, "a vanished record is parked even under STOP")
+        XCTAssertEqual(labels(), ["PATCH Account/acc1"])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+    }
+
+    func test_givenErrorBody_whenIsRecordGone_thenMatchesOnErrorCodeFieldOnly() {
+        XCTAssertTrue(QueueSyncUpTarget.isRecordGone(notFound("NOT_FOUND")))
+        XCTAssertTrue(QueueSyncUpTarget.isRecordGone(notFound("ENTITY_IS_DELETED")))
+        XCTAssertFalse(QueueSyncUpTarget.isRecordGone(notFound("INVALID_TYPE")))
+        let textOnly = restError(404, ["error": [["errorCode": "INVALID_TYPE", "message": "\"NOT_FOUND\" and \"ENTITY_IS_DELETED\" in the text"]]])
+        XCTAssertFalse(QueueSyncUpTarget.isRecordGone(textOnly), "the words in a message are not an error code")
+        XCTAssertFalse(QueueSyncUpTarget.isRecordGone(restError(404, ["error": "NOT_FOUND"])))
+        XCTAssertFalse(QueueSyncUpTarget.isRecordGone(restError(400, ["error": [["errorCode": "NOT_FOUND"]]])), "only a 404")
     }
 
     func test_given404WithOtherErrorCode_whenSynced_thenPlainPermanentErrorParked() throws {

@@ -515,4 +515,29 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
         XCTAssertEqual(try queueEntries().count, 0, "overwrite wins: record and entry are consistent")
     }
+
+    // MARK: save and drop are atomic
+
+    func test_givenSaveFails_whenSyncDownOverwrite_thenSyncFailsAndEntriesAndRecordsUntouched() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "local1")
+        try edit(QueueSyncDownTests.accounts, "a2", "local2")
+        // a second row with the same Id makes the upsert of a1 fail (ambiguous match): the whole transaction rolls back
+        _ = try store.upsert(entries: [["Id": "a1", "Name": "dup"]], forSoupNamed: QueueSyncDownTests.accounts)
+        let expectation = self.expectation(description: "sync down finished")
+        var finished = false
+        let started = try syncManager.syncDown(target: StubSyncDownTarget(pages: [[serverAccount("a2", "server2"), serverAccount("a1", "server1")]]), options: SyncOptions.newSyncOptions(forSyncDown: .overwrite), soupName: QueueSyncDownTests.accounts, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+
+        let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+        XCTAssertEqual(sync.status, .failed, "a save that failed must not be reported as synced")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "nothing of the page was saved")
+        XCTAssertEqual(try entryLabels(), ["accounts/a1/UPDATE/PENDING", "accounts/a2/UPDATE/PENDING"], "no entry dropped without its save")
+    }
 }

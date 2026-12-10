@@ -406,8 +406,26 @@ public class QueueSyncUpTarget: SyncUpTarget {
     /// (a bare 404 can also be an unknown or inaccessible object type).
     static func isRecordGone(_ error: NSError) -> Bool {
         guard isNotFound(error) else { return false }
-        let json = describeJson(error.userInfo)
-        return json.contains("\"NOT_FOUND\"") || json.contains("\"ENTITY_IS_DELETED\"")
+        return errorCodes(in: error.userInfo).contains { $0 == "NOT_FOUND" || $0 == "ENTITY_IS_DELETED" }
+    }
+
+    /// The values of the `errorCode` fields of an error body (the REST error body is an array of `{errorCode, message}`).
+    private static func errorCodes(in value: Any) -> [String] {
+        if let dictionary = value as? [AnyHashable: Any] {
+            var codes: [String] = []
+            for (key, nested) in dictionary {
+                if key as? String == "errorCode", let code = nested as? String {
+                    codes.append(code)
+                } else {
+                    codes.append(contentsOf: errorCodes(in: nested))
+                }
+            }
+            return codes
+        }
+        if let array = value as? [Any] {
+            return array.flatMap { errorCodes(in: $0) }
+        }
+        return []
     }
 
     /// The error of a failed request as JSON-compatible data: the parsed error body (`userInfo`) or the message.

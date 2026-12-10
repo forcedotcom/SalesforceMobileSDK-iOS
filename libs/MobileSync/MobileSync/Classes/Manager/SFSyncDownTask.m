@@ -23,6 +23,7 @@
  */
 
 #import "SFSyncDownTask.h"
+#import "SFSyncTarget+Internal.h"
 
 @implementation SFSyncDownTask
 
@@ -79,6 +80,12 @@
             
             // Save to smartstore.
             [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId];
+            if (target.saveError) {
+                // The save (and the removal of the queue entries) was rolled back: fail rather than report records as synced
+                [strongSelf failSync:sync failureMessage:@"Saving the records in the local store failed" error:target.saveError];
+                continueFetchBlockRecurse = nil;
+                return;
+            }
             long long maxTimeStampRecords = [target getLatestModificationTimeStamp:records];
             if (maxTimeStampRecords >= 0) newMaxTimeStamp = maxTimeStampRecords > newMaxTimeStamp ? maxTimeStampRecords : newMaxTimeStamp;
             countFetched += records.count;

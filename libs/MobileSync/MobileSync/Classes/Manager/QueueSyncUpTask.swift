@@ -189,7 +189,11 @@ public class QueueSyncUpTask: SFSyncTask {
             }
 
             // An earlier entry of the record (or of a record it refers to) is parked: this one is parked too
-            activateParkedSeeds(before: entry.sequence)
+            let upsertSeeds = activateParkedSeeds(before: entry.sequence)
+            if !upsertSeeds.isEmpty {
+                // A parked upsert may update a record that later entries address: block its destination too
+                return blockDestinations(of: upsertSeeds[...]) { [self] in replay(from: index) }
+            }
             if isDeferred(entry) {
                 if upsertKey(of: entry) != nil { return deferUpsert(entry, next: index + 1) }
                 if !parkDependant(entry) { return }
@@ -355,7 +359,9 @@ public class QueueSyncUpTask: SFSyncTask {
             if permanentFailure(entry, error: QueueSyncUpTarget.recordError(message), forcePark: true) { replay(from: next) }
             return
         }
-        guard let target = queueTarget, let type = entry.sobjectType else { return }
+        guard let target = queueTarget, let type = entry.sobjectType else {
+            return failSync(queueSync, failureMessage: "Cannot re-create the record of queue entry \(entry.sequence)", error: QueueSyncUpTarget.recordError("No target or object type to re-create the record"))
+        }
         var fields: [String: Any] = [:]
         do {
             try transact { transaction in
@@ -798,10 +804,28 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// Parked entries of earlier sequence block the entry that the replay reaches: same record, same server id, references,
     /// same upsert key.
-    private func activateParkedSeeds(before sequence: Int) {
+    /// Returns the activated upserts (entries with an upsert key), whose destination is still to be blocked.
+    private func activateParkedSeeds(before sequence: Int) -> [QueueEntry] {
+        var upserts: [QueueEntry] = []
         while seedIndex < parkedSeeds.count && parkedSeeds[seedIndex].sequence < sequence {
-            block(parkedSeeds[seedIndex])
+            let seed = parkedSeeds[seedIndex]
+            block(seed)
+            if upsertKey(of: seed) != nil { upserts.append(seed) }
             seedIndex += 1
+        }
+        return upserts
+    }
+
+    /// Blocks the destination of each parked upsert (the record that it would update): a later UPDATE or DELETE on that
+    /// server id (or on another soup's copy) is parked too. If the lookup is inconclusive the object type is blocked
+    /// (conservative); a transport failure fails the sync.
+    private func blockDestinations(of upserts: ArraySlice<QueueEntry>, then: @escaping () -> Void) {
+        guard let upsert = upserts.first else { return then() }
+        guard let type = upsert.sobjectType else { return blockDestinations(of: upserts.dropFirst(), then: then) }
+        lookupDestination(upsert, bump: false) { [self] destination in
+            if shouldStop() { return }
+            blockDestination(destination, type: type)
+            blockDestinations(of: upserts.dropFirst(), then: then)
         }
     }
 
@@ -812,13 +836,13 @@ public class QueueSyncUpTask: SFSyncTask {
     /// The entries after `root` that the closure of the blocked sets reaches (upserts, whose destination needs a lookup, and
     /// the entries that depend on them are left to the loop).
     /// Roots are blocked first, then every later entry that is deferred joins the closure (transitive).
-    private func dependants(of root: QueueEntry) -> [QueueEntry] {
+    private func dependants(of root: QueueEntry) throws -> [QueueEntry] {
         block(root)
         guard let position = entryIds.firstIndex(of: root.entryId), position + 1 < entryIds.count else { return [] }
         var result: [QueueEntry] = []
         for entryId in entryIds[(position + 1)...] {
             // An upsert create has a destination to look up before it is parked: the replay loop handles it
-            guard let loaded = try? load(entryId: entryId), upsertKey(of: loaded.entry) == nil, isDeferred(loaded.entry) else { continue }
+            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry) == nil, isDeferred(loaded.entry) else { continue }
             block(loaded.entry)
             result.append(loaded.entry)
         }
@@ -829,7 +853,7 @@ public class QueueSyncUpTask: SFSyncTask {
     /// `__last_error__` of its record), in one transaction.
     private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool) throws {
         let lastError = QueueSyncUpTarget.lastError(error)
-        let children = park ? dependants(of: entry) : []
+        let children = try park ? dependants(of: entry) : []
         try transact { transaction in
             var raw = entry.raw
             raw[SyncQueue.lastErrorField] = lastError

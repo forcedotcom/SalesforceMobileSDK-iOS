@@ -275,10 +275,10 @@ class SyncQueueTests: XCTestCase {
                     SyncQueue.buildEntry(sequence: 4, soupName: "other", recordId: "a1", sobjectType: "Account", kind: .update, changes: ["Name": "n"]),
                     SyncQueue.buildEntry(sequence: 5, soupName: "accounts", recordId: "local_9", sobjectType: "Account", kind: .create, changes: ["Name": "n"])])
 
-        SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ["a1", "a3", 7])
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ["a1", "a3", 7])
 
         XCTAssertEqual(try queueEntries().map { $0["sequence"] as? Int }, [3, 4, 5])
-        SyncQueue.dropEntries(in: store, soupName: "accounts", ids: [])
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: [])
         XCTAssertEqual(try queueEntries().count, 3)
     }
 
@@ -291,15 +291,15 @@ class SyncQueueTests: XCTestCase {
         try insert(ids.enumerated().map { SyncQueue.buildEntry(sequence: $0.offset + 1, soupName: "accounts", recordId: $0.element, sobjectType: "Account", kind: .update, changes: ["Name": "n"]) }
                    + [SyncQueue.buildEntry(sequence: count + 10, soupName: "accounts", recordId: "kept", sobjectType: "Account", kind: .update, changes: ["Name": "n"])])
 
-        SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ids)
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ids)
 
         XCTAssertEqual(try queueEntries().compactMap { $0["recordId"] as? String }, ["kept"])
     }
 
-    func test_givenStoreWithoutQueueSoup_whenDropped_thenNothingHappens() {
+    func test_givenStoreWithoutQueueSoup_whenDropped_thenNothingHappens() throws {
         XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName))
 
-        SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ["a1"])
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ["a1"])
 
         XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName), "the drop does not create the queue soup")
     }

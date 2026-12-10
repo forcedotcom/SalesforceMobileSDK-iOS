@@ -85,24 +85,9 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 }
 
 - (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId {
-    [self saveInSmartStore:syncManager.store soupName:soupName records:records idFieldName:self.idFieldName syncId:syncId lastError:nil cleanFirst:YES];
     // Layout and metadata targets do not save records of the app: no queue entry to drop
-    if (![self isKindOfClass:[SFLayoutSyncDownTarget class]] && ![self isKindOfClass:[SFMetadataSyncDownTarget class]]) {
-        [self dropQueueEntries:syncManager soupName:soupName records:records idFieldName:self.idFieldName];
-    }
-}
-
-// Sync down overwrote these records: the queue entries of the saved records (any status) are dropped.
-// Done right after the save (not in the same transaction: a crash in between leaves a stale entry on a clean record).
-- (void)dropQueueEntries:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName {
-    NSMutableArray *ids = [NSMutableArray arrayWithCapacity:records.count];
-    for (NSDictionary *record in records) {
-        id recordId = record[idFieldName];
-        if ([recordId isKindOfClass:[NSString class]]) {
-            [ids addObject:recordId];
-        }
-    }
-    [SFSDKSyncQueue dropEntriesInStore:syncManager.store soupName:soupName ids:ids];
+    BOOL drop = ![self isKindOfClass:[SFLayoutSyncDownTarget class]] && ![self isKindOfClass:[SFMetadataSyncDownTarget class]];
+    [self saveInLocalStore:syncManager soupName:soupName records:records idFieldName:self.idFieldName syncId:syncId lastError:nil cleanFirst:YES dropQueueEntries:drop];
 }
 
 - (void) deleteRecordsFromLocalStore:(SFMobileSyncSyncManager*)syncManager soupName:(NSString*)soupName ids:(NSArray*)ids idField:(NSString*)idField {
@@ -177,10 +162,31 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 }
 
 - (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst {
-    [self saveInSmartStore:syncManager.store soupName:soupName records:records idFieldName:idFieldName syncId:syncId lastError:lastError cleanFirst:cleanFirst];
+    [self saveInLocalStore:syncManager soupName:soupName records:records idFieldName:idFieldName syncId:syncId lastError:lastError cleanFirst:cleanFirst dropQueueEntries:NO];
+}
+
+// With dropQueueEntries (sync down): the sync down overwrote these records, so the queue entries of the saved records
+// (any status) are removed in the same SmartStore transaction as the save: either both are committed or none is, and no
+// stale entry (e.g. a DELETE) can survive on a record that sync down restored.
+// A failure is kept in saveError (first one wins), which fails the sync down.
+- (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries {
+    NSError *error = nil;
+    if (![self saveInSmartStore:syncManager.store soupName:soupName records:records idFieldName:idFieldName syncId:syncId lastError:lastError cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries error:&error]) {
+        [SFSDKMobileSyncLogger e:[self class] format:@"Could not save the records in %@: %@", soupName, error];
+        if (!self.saveError) {
+            self.saveError = error;
+        }
+    }
 }
 
 - (void)saveInSmartStore:(SFSmartStore *)smartStore soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst  {
+    NSError *error = nil;
+    if (![self saveInSmartStore:smartStore soupName:soupName records:records idFieldName:idFieldName syncId:syncId lastError:lastError cleanFirst:cleanFirst dropQueueEntries:NO error:&error]) {
+        [SFSDKMobileSyncLogger e:[self class] format:@"Could not save the records in %@: %@", soupName, error];
+    }
+}
+
+- (BOOL)saveInSmartStore:(SFSmartStore *)smartStore soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries error:(NSError **)error {
 
     NSMutableArray* recordsFromSmartStore = [NSMutableArray new];
     NSMutableArray* recordsFromServer = [NSMutableArray new];
@@ -201,10 +207,41 @@ NSString * const kSyncTargetLastError = @"__last_error__";
         }
     }
 
-    // Saving in bulk
-    [smartStore upsertEntries:recordsFromSmartStore toSoup:soupName];
-    [smartStore upsertEntries:recordsFromServer toSoup:soupName withExternalIdPath:idFieldName error:nil];
+    NSMutableArray *idsToDrop = nil;
+    if (dropQueueEntries) {
+        idsToDrop = [NSMutableArray arrayWithCapacity:records.count];
+        for (NSDictionary *record in records) {
+            id recordId = record[idFieldName];
+            if ([recordId isKindOfClass:[NSString class]]) {
+                [idsToDrop addObject:recordId];
+            }
+        }
+        // Checked outside of the transaction (the store cannot be called from inside one)
+        if (![SFSDKSyncQueue hasQueueEntriesToDropInStore:smartStore ids:idsToDrop]) {
+            idsToDrop = nil;
+        }
+    }
 
+    // Saving in bulk (and dropping the queue entries), in one transaction
+    __block NSError *blockError = nil;
+    NSError *transactionError = nil;
+    BOOL committed = [smartStore performTransaction:^(SFSmartStoreTransaction *transaction) {
+        if (recordsFromSmartStore.count > 0 && ![transaction upsertEntries:recordsFromSmartStore toSoup:soupName withExternalIdPath:SOUP_ENTRY_ID error:&blockError]) {
+            [transaction failWithError:blockError];
+            return;
+        }
+        if (recordsFromServer.count > 0 && ![transaction upsertEntries:recordsFromServer toSoup:soupName withExternalIdPath:idFieldName error:&blockError]) {
+            [transaction failWithError:blockError];
+            return;
+        }
+        if (idsToDrop && ![SFSDKSyncQueue dropEntriesInTransaction:transaction soupName:soupName ids:idsToDrop error:&blockError]) {
+            [transaction failWithError:blockError];
+        }
+    } error:&transactionError];
+    if (!committed && error) {
+        *error = transactionError ?: blockError;
+    }
+    return committed;
 }
 
 - (void) addSyncId:(NSMutableDictionary*)record syncId:(NSNumber*)syncId {

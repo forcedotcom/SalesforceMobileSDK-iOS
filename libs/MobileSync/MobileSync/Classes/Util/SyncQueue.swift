@@ -176,18 +176,43 @@ public final class SyncQueue: NSObject {
     /// Number of record ids per query of `dropEntries`.
     static let dropChunkSize = 500
 
-    /// Removes all the entries (any status) of the given records of a soup. Called by the sync down save paths for the
-    /// records they saved, so that the queue and the soup stay consistent (the sync down overwrote the local edits).
-    /// Does nothing if the store has no queue soup. Entries are matched on the soup name and the record id; a CREATE
-    /// entry keeps its local id until it succeeds, so it is never matched.
+    /// Removes all the entries (any status) of the given records of a soup, in its own transaction. Used when the
+    /// removal does not need to be atomic with a save (see `dropEntries(in transaction:...)` for the sync down paths).
+    /// Does nothing if the store has no queue soup.
+    /// - Throws: the store error; nothing is removed then.
+    static func dropEntries(in store: SmartStore, soupName recordSoupName: String, ids: [Any]) throws {
+        guard hasQueue(in: store, ids: ids) else { return }
+        var failure: Error?
+        try store.performTransaction { transaction in
+            do {
+                try dropEntries(in: transaction, soupName: recordSoupName, ids: ids)
+            } catch {
+                failure = error
+                transaction.fail(with: error as NSError)
+            }
+        }
+        if let failure = failure { throw failure }
+    }
+
+    /// Whether `dropEntries` has anything to do: the store has a queue soup and there are string ids.
+    /// Checked outside of a transaction (the store cannot be called from inside one).
+    @objc(hasQueueEntriesToDropInStore:ids:)
+    static func hasQueue(in store: SmartStore, ids: [Any]) -> Bool {
+        return ids.contains { $0 is String } && store.soupExists(forName: soupName)
+    }
+
+    /// Removes all the entries (any status) of the given records of a soup, inside the transaction of the caller.
+    /// Called by the sync down save paths in the same transaction as the save of the records, so that the queue and the
+    /// soup stay consistent (the sync down overwrote the local edits): either both are committed or none is.
+    /// Entries are matched on the soup name and the record id; a CREATE entry keeps its local id until it succeeds, so
+    /// it is never matched. The caller checks `hasQueue(in:ids:)` first.
     /// - Parameters:
-    ///   - store: the store of the sync down
+    ///   - transaction: the transaction of the save
     ///   - soupName: the soup the records were saved in
     ///   - ids: the ids of the saved records (non-strings are ignored)
-    @objc(dropEntriesInStore:soupName:ids:)
-    public static func dropEntries(in store: SmartStore, soupName recordSoupName: String, ids: [Any]) {
+    @objc(dropEntriesInTransaction:soupName:ids:error:)
+    static func dropEntries(in transaction: SmartStore.Transaction, soupName recordSoupName: String, ids: [Any]) throws {
         let recordIds = ids.compactMap { $0 as? String }
-        guard !recordIds.isEmpty, store.soupExists(forName: soupName) else { return }
         let pageSize: UInt = 1000
         var start = 0
         while start < recordIds.count {
@@ -197,26 +222,16 @@ public final class SyncQueue: NSObject {
             let smartSql = "SELECT {\(soupName):\(SmartStore.soupEntryId)} FROM {\(soupName)} WHERE {\(soupName):\(soupNameField)} = ? AND {\(soupName):\(recordIdField)} IN (\(placeholders))"
             guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else { continue }
             let args: [Any] = [recordSoupName] + chunk
-            do {
-                try store.performTransaction { transaction in
-                    do {
-                        var entryIds: [NSNumber] = []
-                        var page: UInt = 0
-                        while true {
-                            let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: args)
-                            entryIds.append(contentsOf: rows.compactMap { ($0 as? [Any])?.first as? NSNumber })
-                            if rows.count < pageSize { break }
-                            page += 1
-                        }
-                        if !entryIds.isEmpty {
-                            try transaction.remove(entryIds: entryIds, forSoupNamed: soupName)
-                        }
-                    } catch {
-                        transaction.fail(with: error as NSError)
-                    }
-                }
-            } catch {
-                MobileSyncLogger.default.e(SyncQueue.self, message: "Could not drop the queue entries of \(recordSoupName): \(error)")
+            var entryIds: [NSNumber] = []
+            var page: UInt = 0
+            while true {
+                let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: args)
+                entryIds.append(contentsOf: rows.compactMap { ($0 as? [Any])?.first as? NSNumber })
+                if rows.count < pageSize { break }
+                page += 1
+            }
+            if !entryIds.isEmpty {
+                try transaction.remove(entryIds: entryIds, forSoupNamed: soupName)
             }
         }
     }
