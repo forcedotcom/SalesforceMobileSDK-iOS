@@ -839,11 +839,14 @@ typedef NS_ENUM(NSInteger, SFSyncUpChange) {
     NSDictionary* contactIdToName = [self createRecordsOnServer:1 objectType:CONTACT_TYPE];
     NSString* contactId = [contactIdToName allKeys][0];
     NSString* contactName = contactIdToName[contactId];
+    // Server cleanup does not depend on the assertions below (it also removes duplicates)
+    [self deleteOnServerInTearDownWithObjectType:CONTACT_TYPE nameField:LAST_NAME names:@[contactName]];
     NSString *soql = [NSString stringWithFormat:@"SELECT Id, LastName, LastModifiedDate FROM Contact WHERE Id = '%@'", contactId];
     [self trySyncDown:SFSyncStateMergeModeOverwrite target:[SFSoqlSyncDownTarget newSyncTarget:soql] soupName:CONTACTS_SOUP totalSize:1 numberFetches:1];
 
     // Create account locally and update contact locally to be its child
     NSString* accountName = [self createAccountName];
+    [self deleteOnServerInTearDownWithObjectType:ACCOUNT_TYPE nameField:NAME names:@[accountName]];
     NSString* localAccountId = [self createAccountsLocally:@[accountName]][0][ID];
     [self updateRecordsLocally:@{contactId: @{ACCOUNT_ID: localAccountId}} soupName:CONTACTS_SOUP];
 
@@ -857,6 +860,7 @@ typedef NS_ENUM(NSInteger, SFSyncUpChange) {
     // Check account: server id, clean, exactly once on server
     NSDictionary * accountIdToFields = [self getIdToFieldsByName:ACCOUNTS_SOUP fieldNames:@[NAME, DESCRIPTION] nameField:NAME names:@[accountName]];
     XCTAssertEqual(1, accountIdToFields.count);
+    if (accountIdToFields.count != 1) return;
     NSString* accountId = [accountIdToFields allKeys][0];
     XCTAssertFalse([SFSyncTarget isLocalId:accountId], @"Account should have a server id");
     [self checkDbStateFlags:@[accountId] soupName:ACCOUNTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
@@ -867,6 +871,7 @@ typedef NS_ENUM(NSInteger, SFSyncUpChange) {
     // Check contact: clean locally and using the account server id
     NSDictionary * contactIdToFields = [self getIdToFieldsByName:CONTACTS_SOUP fieldNames:@[LAST_NAME, ACCOUNT_ID] nameField:LAST_NAME names:@[contactName]];
     XCTAssertEqual(1, contactIdToFields.count);
+    if (contactIdToFields.count != 1) return;
     NSString* newContactId = [contactIdToFields allKeys][0];
     XCTAssertFalse([SFSyncTarget isLocalId:newContactId], @"Contact should have a server id");
     [self checkDbStateFlags:@[newContactId] soupName:CONTACTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
@@ -874,10 +879,6 @@ typedef NS_ENUM(NSInteger, SFSyncUpChange) {
 
     // Check contact on server (including AccountId)
     [self checkServer:contactIdToFields objectType:CONTACT_TYPE];
-
-    // Cleanup
-    [self deleteRecordsOnServer:@[accountId] objectType:ACCOUNT_TYPE];
-    [self deleteRecordsOnServer:@[newContactId] objectType:CONTACT_TYPE];
 }
 
 /**

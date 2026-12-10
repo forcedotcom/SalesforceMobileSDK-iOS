@@ -481,6 +481,9 @@
 
     // Create another account locally (higher soup entry id, so it is synced up after the remotely deleted one)
     NSString* createdName = [self createAccountName];
+    // Server cleanup of both names does not depend on the assertions below (it also removes duplicates)
+    [self deleteOnServerInTearDownWithObjectType:ACCOUNT_TYPE nameField:NAME names:@[createdName, updatedName]];
+    [idToFields removeObjectForKey:remotelyDeletedId];
     [self createAccountsLocally:@[createdName]];
 
     // Sync up
@@ -489,6 +492,7 @@
     // Check that the locally created account got a server id and is not dirty anymore
     NSDictionary* idToFieldsCreated = [self getIdToFieldsByName:ACCOUNTS_SOUP fieldNames:@[NAME, DESCRIPTION] nameField:NAME names:@[createdName]];
     XCTAssertEqual(1, idToFieldsCreated.count);
+    if (idToFieldsCreated.count != 1) return;
     NSString* createdId = [idToFieldsCreated allKeys][0];
     XCTAssertFalse([SFSyncTarget isLocalId:createdId], @"Created account should have a server id");
     [self checkDbStateFlags:@[createdId] soupName:ACCOUNTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
@@ -496,15 +500,13 @@
     // Check that the locally updated / remotely deleted account got recreated and is not dirty anymore
     NSDictionary* idToFieldsUpdated = [self getIdToFieldsByName:ACCOUNTS_SOUP fieldNames:@[NAME, DESCRIPTION] nameField:NAME names:@[updatedName]];
     XCTAssertEqual(1, idToFieldsUpdated.count);
+    if (idToFieldsUpdated.count != 1) return;
     [self checkDbStateFlags:[idToFieldsUpdated allKeys] soupName:ACCOUNTS_SOUP expectedLocallyCreated:NO expectedLocallyUpdated:NO expectedLocallyDeleted:NO];
 
     // Check server - exactly one account for each name (checkServer:byNames: expects one record per name)
     NSMutableDictionary* idToFieldsExpectedOnServer = [NSMutableDictionary dictionaryWithDictionary:idToFieldsCreated];
     [idToFieldsExpectedOnServer addEntriesFromDictionary:idToFieldsUpdated];
     [self checkServer:idToFieldsExpectedOnServer byNames:@[createdName, updatedName]];
-
-    // Adding to idToFields so that they get deleted in tearDown
-    [idToFields addEntriesFromDictionary:idToFieldsExpectedOnServer];
 }
 
 /**

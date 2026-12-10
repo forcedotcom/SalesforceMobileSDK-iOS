@@ -92,6 +92,9 @@ static NSException *authException = nil;
 
 - (void)tearDown
 {
+    // Server records registered by name (independent of the test assertions)
+    [self deleteRegisteredNamesOnServer];
+
     // User and managers tear down
     [self deleteSyncs];
     [self deleteGlobalSyncs];
@@ -206,6 +209,33 @@ static NSException *authException = nil;
 
 - (NSString*) buildInClause:(NSArray*)values {
     return [NSString stringWithFormat:@"('%@')", [values componentsJoinedByString:@"', '"]];
+}
+
+- (void)deleteOnServerInTearDownWithObjectType:(NSString*)objectType nameField:(NSString*)nameField names:(NSArray<NSString*>*)names {
+    if (!self.namesToDeleteOnServer) {
+        self.namesToDeleteOnServer = [NSMutableDictionary new];
+    }
+    NSString* key = [NSString stringWithFormat:@"%@|%@", objectType, nameField];
+    if (!self.namesToDeleteOnServer[key]) {
+        self.namesToDeleteOnServer[key] = [NSMutableSet new];
+    }
+    [self.namesToDeleteOnServer[key] addObjectsFromArray:names];
+}
+
+- (void)deleteRegisteredNamesOnServer {
+    for (NSString* key in self.namesToDeleteOnServer) {
+        NSArray* typeAndField = [key componentsSeparatedByString:@"|"];
+        NSString* soql = [NSString stringWithFormat:@"SELECT Id FROM %@ WHERE %@ IN %@", typeAndField[0], typeAndField[1], [self buildInClause:[self.namesToDeleteOnServer[key] allObjects]]];
+        NSArray* records = [self sendSyncRequest:[[SFRestAPI sharedInstance] requestForQuery:soql apiVersion:kSFRestDefaultAPIVersion]][RECORDS];
+        NSMutableArray* ids = [NSMutableArray new];
+        for (NSDictionary* record in records) {
+            [ids addObject:record[ID]];
+        }
+        if (ids.count > 0) {
+            [self deleteRecordsOnServer:ids objectType:typeAndField[0]];
+        }
+    }
+    [self.namesToDeleteOnServer removeAllObjects];
 }
 
 - (void)deleteRecordsOnServer:(NSArray *)ids objectType:(NSString*)objectType {
