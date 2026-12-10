@@ -70,6 +70,7 @@ extern NSString * const kSFAppFeatureTokenMigration;                // TM
 extern NSString * const kSFAppFeatureTokenFormatJwt;                // JT
 extern NSString * const kSFAppFeatureTokenFormatOpaque;             // OT
 extern NSString * const kSFAppFeatureBeacon;                        // BN
+extern NSString * const kSFAppFeatureSkills;                        // SK - app created or modified by a Mobile SDK consumer skill (app-registered)
 
 /**
  Class to register and unregister feature markers associated with SDK facilities being used in
