@@ -274,8 +274,22 @@ public class QueueSyncUpTask: SFSyncTask {
     /// server record (or is an upsert itself) of the same object type.
     private func staleDeferredUpsert(matching entry: QueueEntry) -> QueueEntry? {
         if staleUpserts.isEmpty { return nil }
-        guard !SyncTarget.isLocalId(entry.recordId) || upsertKey(of: entry) != nil else { return nil }
-        return deferredUpserts.first { staleUpserts.contains($0.entryId) && $0.sobjectType == entry.sobjectType }
+        let addressesServerRecord = !SyncTarget.isLocalId(entry.recordId) || upsertKey(of: entry) != nil
+        // An entry of any type may refer to the record the upsert now resolves to (parentRef or a value in changes)
+        let refersToServerRecord = QueueSyncUpTask.refersToServerId(entry)
+        guard addressesServerRecord || refersToServerRecord else { return nil }
+        return deferredUpserts.first {
+            staleUpserts.contains($0.entryId) && (refersToServerRecord || $0.sobjectType == entry.sobjectType)
+        }
+    }
+
+    /// Whether the parentRef or a string value of the changes of `entry` looks like a server id (15 or 18 alphanumerics, not a local id).
+    private static func refersToServerId(_ entry: QueueEntry) -> Bool {
+        func isServerId(_ value: String) -> Bool {
+            return (value.count == 15 || value.count == 18) && !SyncTarget.isLocalId(value) && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        }
+        if let parent = entry.parentRef, isServerId(parent) { return true }
+        return entry.changes.values.contains { ($0 as? String).map(isServerId) ?? false }
     }
 
     /// Defers `entry` for the rest of the run. An upsert create has a destination that a later entry may address:
@@ -300,10 +314,12 @@ public class QueueSyncUpTask: SFSyncTask {
             switch destination {
             case .found(let id) where blockedServerIds[type]?.contains(QueueSyncUpTask.orderKey(id)) == true:
                 block(entry)
+                deferredUpserts.append(entry)
                 replay(from: next)
             case .inconclusive:
                 blockDestination(destination, type: type)
                 block(entry)
+                deferredUpserts.append(entry)
                 replay(from: next)
             default:
                 send(entry, next: next)
