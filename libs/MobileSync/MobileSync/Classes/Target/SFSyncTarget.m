@@ -56,6 +56,12 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 
 @end
 
+@interface SFSyncTarget () {
+    /// Merge mode of the sync down save in progress (guarded by @synchronized(self))
+    NSNumber *_saveMergeMode;
+}
+@end
+
 @implementation SFSyncTarget
 
 - (instancetype)init {
@@ -97,22 +103,28 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     [self saveInSmartStore:syncManager.store soupName:soupName records:@[record] idFieldName:self.idFieldName syncId:nil lastError:nil cleanFirst:YES /* method called from sync up - not setting syncId field then */];
 }
 
-static NSString * const kSaveMergeModeKey = @"com.salesforce.mobilesync.saveMergeMode";
-
 // Entry point used by sync downs. Calls the overridable method without merge mode (so existing overrides keep working), making the merge mode available to it.
+// The merge mode is kept on the target (not on the thread): an override may hand the save to another thread before calling super.
 - (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
-    NSMutableDictionary *threadDict = [NSThread currentThread].threadDictionary;
-    id previous = threadDict[kSaveMergeModeKey];
-    threadDict[kSaveMergeModeKey] = @(mergeMode);
+    NSNumber *previous;
+    @synchronized (self) {
+        previous = _saveMergeMode;
+        _saveMergeMode = @(mergeMode);
+    }
     @try {
         [self cleanAndSaveRecordsToLocalStore:syncManager soupName:soupName records:records syncId:syncId];
     } @finally {
-        if (previous) threadDict[kSaveMergeModeKey] = previous; else [threadDict removeObjectForKey:kSaveMergeModeKey];
+        @synchronized (self) {
+            _saveMergeMode = previous;
+        }
     }
 }
 
 - (SFSyncStateMergeMode)currentSaveMergeMode {
-    NSNumber *mode = [NSThread currentThread].threadDictionary[kSaveMergeModeKey];
+    NSNumber *mode;
+    @synchronized (self) {
+        mode = _saveMergeMode;
+    }
     return mode ? (SFSyncStateMergeMode)mode.integerValue : SFSyncStateMergeModeOverwrite;
 }
 

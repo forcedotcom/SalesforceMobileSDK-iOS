@@ -89,6 +89,18 @@ final class LegacySaveSyncDownTarget: StubSyncDownTarget {
     }
 }
 
+/// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
+final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
+    override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: records, syncId: syncId)
+            done.signal()
+        }
+        done.wait()
+    }
+}
+
 /// Parent-children sync down target that serves canned record trees (no network).
 final class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
     var trees: [[String: Any]] = []
@@ -566,6 +578,20 @@ class QueueSyncDownTests: XCTestCase {
             XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1", "\(mode)")
             XCTAssertNil(try record(QueueSyncDownTests.accounts, "dropped"), "the override's routing must apply (\(mode))")
         }
+    }
+
+    func test_givenOverrideHandingTheSaveToAnotherThread_whenSyncDownLeaveIfChanged_thenLocalEditKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        StubSyncDownTarget.beforePage = { [self] index in
+            if index == 1 { try? edit(QueueSyncDownTests.accounts, "a2", "local2") }
+        }
+
+        try runSyncDown(CrossThreadSaveSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "the merge mode must follow the save to the other thread")
+        XCTAssertEqual(try queueEntries().count, 1)
     }
 
     func test_givenRecordEditedAfterSnapshotBeforeItsPageSaved_whenSyncDownOverwrite_thenServerVersionWinsAndEntryDropped() throws {
