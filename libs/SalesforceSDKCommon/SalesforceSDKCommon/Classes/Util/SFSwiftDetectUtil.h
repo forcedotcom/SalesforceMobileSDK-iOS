@@ -28,12 +28,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface SFSwiftDetectUtil : NSObject
 +(BOOL)isSwiftApp;
-
-/** Returns YES if the symbol name carries a Swift mangling prefix (_T, $s, $S, _$s, _$S). Exposed for testing. */
-+(BOOL)isSwiftSymbol:(NSString *)symbol;
-
-/** Returns YES if any of the given symbol names is a Swift symbol. Exposed for testing. */
-+(BOOL)containsSwiftSymbol:(NSArray<NSString *> *)symbols;
 @end
 
 NS_ASSUME_NONNULL_END

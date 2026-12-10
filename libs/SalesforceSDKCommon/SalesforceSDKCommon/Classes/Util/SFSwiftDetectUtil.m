@@ -57,22 +57,26 @@ static NSArray<NSString *> *SFSwiftPrefixes(void) {
     return NO;
 }
 
-+(BOOL)isSwiftApp{
-    
-    /*
-     Detects swift app based on Swift name mangling pattern:
-     See: https://en.wikipedia.org/wiki/Name_mangling#Swift
-     Call stack lines look like: "3   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"
-     so the symbol name is the 4th whitespace separated component.
-     */
+// Call stack lines look like: "3   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"
+// so the symbol name is the 4th whitespace separated component.
++(NSArray<NSString *> *)symbolsFromCallStack:(NSArray<NSString *> *)callStackSymbols {
     NSMutableArray<NSString *> *symbols = [NSMutableArray new];
-    for (NSString* callStackSymbol in [NSThread callStackSymbols]) {
+    for (NSString* callStackSymbol in callStackSymbols) {
         NSArray *components = [[callStackSymbol componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
         if (components.count >= 4) {
             [symbols addObject:components[3]];
         }
     }
-    return [self containsSwiftSymbol:symbols];
+    return symbols;
+}
+
++(BOOL)isSwiftApp{
+    
+    /*
+     Detects swift app based on Swift name mangling pattern:
+     See: https://en.wikipedia.org/wiki/Name_mangling#Swift
+     */
+    return [self containsSwiftSymbol:[self symbolsFromCallStack:[NSThread callStackSymbols]]];
 }
 
 @end

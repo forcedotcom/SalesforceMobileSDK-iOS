@@ -25,6 +25,13 @@
 @import XCTest;
 #import "SFSwiftDetectUtil.h"
 
+// Implementation details of SFSwiftDetectUtil, declared here rather than in its (public) header
+@interface SFSwiftDetectUtil (Testing)
++ (BOOL)isSwiftSymbol:(NSString *)symbol;
++ (BOOL)containsSwiftSymbol:(NSArray<NSString *> *)symbols;
++ (NSArray<NSString *> *)symbolsFromCallStack:(NSArray<NSString *> *)callStackSymbols;
+@end
+
 @interface SFSwiftDetectUtilTests : XCTestCase
 @end
 
@@ -63,6 +70,26 @@
     XCTAssertTrue([SFSwiftDetectUtil containsSwiftSymbol:mixedLegacy]);
     XCTAssertFalse([SFSwiftDetectUtil containsSwiftSymbol:objcOnly]);
     XCTAssertFalse([SFSwiftDetectUtil containsSwiftSymbol:empty]);
+}
+
+- (void)testSymbolsFromCallStackExtractsFourthComponent {
+    NSArray *stack = @[@"0   SalesforceSDKCommon   0x0000000100a1b2c4 +[SFSwiftDetectUtil isSwiftApp] + 52",
+                       @"1   MyApp                 0x0000000100a1b2c4 $s5MyApp3fooyyF + 52",
+                       @"2   libdispatch.dylib     0x000000018a1b2c4d _dispatch_call_block_and_release + 32"];
+    NSArray *expected = @[@"+[SFSwiftDetectUtil", @"$s5MyApp3fooyyF", @"_dispatch_call_block_and_release"];
+    XCTAssertEqualObjects([SFSwiftDetectUtil symbolsFromCallStack:stack], expected);
+}
+
+- (void)testSymbolsFromCallStackSkipsShortLines {
+    NSArray *stack = @[@"", @"1 MyApp 0x1", @"2   MyApp   0x0000000100a1b2c4 main + 1"];
+    XCTAssertEqualObjects([SFSwiftDetectUtil symbolsFromCallStack:stack], @[@"main"]);
+}
+
+- (void)testCallStackWithModernSwiftFrameIsDetected {
+    NSArray *swiftStack = @[@"0   MyApp   0x0000000100a1b2c4 -[Foo bar] + 4", @"1   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"];
+    NSArray *objcStack = @[@"0   MyApp   0x0000000100a1b2c4 -[Foo bar] + 4", @"1   MyApp   0x0000000100a1b2c4 main + 52"];
+    XCTAssertTrue([SFSwiftDetectUtil containsSwiftSymbol:[SFSwiftDetectUtil symbolsFromCallStack:swiftStack]]);
+    XCTAssertFalse([SFSwiftDetectUtil containsSwiftSymbol:[SFSwiftDetectUtil symbolsFromCallStack:objcStack]]);
 }
 
 @end
