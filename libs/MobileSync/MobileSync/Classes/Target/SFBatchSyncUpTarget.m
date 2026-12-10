@@ -133,13 +133,15 @@ static NSUInteger const kSFMaxSubRequestsCompositeAPI = 25;
         // Update local store
         for (NSMutableDictionary *record in records) {
             if ([strongSelf isDirty:record]) {
-                needReRun = needReRun || [strongSelf updateRecordInLocalStore:syncManager
-                                                                     soupName:syncSoupName
-                                                                       record:record
-                                                                    mergeMode:mergeMode
-                                                              refIdToServerId:refIdToServerId
-                                                                     response:refIdToResponses[record[strongSelf.idFieldName]]
-                                                                      isReRun:isReRun];
+                // Always process every record (don't short-circuit once a re-run is needed)
+                BOOL recordNeedsReRun = [strongSelf updateRecordInLocalStore:syncManager
+                                                                    soupName:syncSoupName
+                                                                      record:record
+                                                                   mergeMode:mergeMode
+                                                             refIdToServerId:refIdToServerId
+                                                                    response:refIdToResponses[record[strongSelf.idFieldName]]
+                                                                     isReRun:isReRun];
+                needReRun = needReRun || recordNeedsReRun;
             }
         }
         
@@ -253,6 +255,11 @@ static NSUInteger const kSFMaxSubRequestsCompositeAPI = 25;
             
             // Clean and save
             [self cleanAndSaveInLocalStore:syncManager soupName:soupName record:updatedRecord];
+
+            // Reflect the save on the in-memory record too (updateReferences returns a copy),
+            // otherwise a re-run would send this record again as a create/update
+            [record addEntriesFromDictionary:updatedRecord];
+            [self cleanRecord:record];
         }
         // Handling remotely deleted records
         else if (response.recordDoesNotExist

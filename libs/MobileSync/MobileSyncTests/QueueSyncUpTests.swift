@@ -1176,6 +1176,44 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).first?["Id"] as? String, "srv_1")
     }
 
+    func test_givenRowRemovedButCreateStillQueued_whenCreateLocalWithSameId_thenRejected() throws {
+        try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("acme", extra: ["Id": "local_x"]))
+        let account = try XCTUnwrap(try record(QueueSyncUpTests.accounts, "local_x"))
+        try store.remove(entryIds: [try XCTUnwrap(account[SmartStore.soupEntryId] as? NSNumber)], forSoupNamed: QueueSyncUpTests.accounts)
+
+        XCTAssertThrowsError(try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("again", extra: ["Id": "local_x"]))) { error in
+            XCTAssertEqual((error as NSError).code, LocalWriteError.recordAlreadyExists.rawValue)
+        }
+        XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).count, 0)
+        XCTAssertEqual(try queueEntries().count, 1)
+    }
+
+    func test_givenLegacyTempIdInTwoSoupsAndReferenceFromThirdSoup_whenSyncUp_thenCreatesFailSafelyAndReferenceIsKept() throws {
+        try registerRecordSoup("tasks")
+        try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("acme", extra: ["Id": "local_x"]))
+        try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("smith", extra: ["Id": "local_y"]))
+        try syncManager.createLocal(soupName: "tasks", record: ["attributes": ["type": "Task"], "Id": "local_t", "WhoId": "local_x"])
+        // Data written by an older version, where ids were only unique per soup
+        var contactEntry = try XCTUnwrap(try queueEntries().first { $0[SyncQueue.recordIdField] as? String == "local_y" })
+        contactEntry[SyncQueue.recordIdField] = "local_x"
+        _ = try XCTUnwrap(store.upsert(entries: [contactEntry], forSoupNamed: SyncQueue.soupName))
+        var contactRow = try XCTUnwrap(try record(QueueSyncUpTests.contacts, "local_y"))
+        contactRow["Id"] = "local_x"
+        _ = try XCTUnwrap(store.upsert(entries: [contactRow], forSoupNamed: QueueSyncUpTests.contacts))
+
+        let sync = try runQueueSync()
+
+        // Which record the Task points to cannot be told: nothing is sent, nothing is rewritten
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), [])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 3)
+        XCTAssertEqual((entries[2][SyncQueue.changesField] as? [String: Any])?["WhoId"] as? String, "local_x")
+        XCTAssertEqual(entries[0]["attempts"] as? Int, 1)
+        XCTAssertEqual(entries[1]["attempts"] as? Int, 1)
+        XCTAssertNotNil(try record(QueueSyncUpTests.accounts, "local_x"))
+    }
+
     // MARK: one replay at a time
 
     func test_givenFirstRequestHeldOpen_whenSecondQueueSyncStarted_thenEachEntrySentOnce() throws {
@@ -1892,6 +1930,92 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact", "PATCH Contact/srvB", "LOOKUP Contact"])
         XCTAssertEqual(try queueEntries().count, 4)
+    }
+
+    /// Nobody owns X when the deferred upsert looks it up (404, cached); a later write gives X to B: the next edit of B
+    /// must wait, the destination is looked up again.
+    func test_givenDeferredUpsertLookedUpAs404_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditOfThatRecordWaits() throws {
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "srvB", type: "Contact", fields: ["LastName": "b"])
+        let accountId = try createAccount("parent")
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("u", extra: ["AccountId": accountId, "ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvB", changes: ["ExtId__c": "X"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvB", changes: ["LastName": "newer"])
+        var acquired = false
+        RecordingQueueTarget.lookupResponder = { _ in acquired ? .success(["id": "srvB"]) : .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.method == "POST" { return .failure(self.restError(400)) }
+            if call.method == "PATCH" { acquired = true }
+            return .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact", "PATCH Contact/srvB", "LOOKUP Contact"])
+        XCTAssertEqual(try queueEntries().count, 3)
+    }
+
+    /// The upsert is deferred because its destination (looked up while a block is active) is the blocked record A;
+    /// a later write gives its external id to D: the next edit of D must wait behind the upsert.
+    func test_givenUpsertDeferredBecauseItsDestinationIsBlocked_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditOfThatRecordWaits() throws {
+        for id in ["srvA", "srvC", "srvD"] { try seedServerRecord(QueueSyncUpTests.contacts, id: id, type: "Contact", fields: ["LastName": id]) }
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvA", changes: ["LastName": "a2"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("u", extra: ["ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvC", changes: ["ExtId__c": "X"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvD", changes: ["LastName": "newer"])
+        var acquired = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": acquired ? "srvD" : "srvA"]) }
+        RecordingQueueTarget.responder = { call in
+            if call.objectId == "srvA" { return .failure(self.restError(400)) }
+            if call.objectId == "srvC" { acquired = true }
+            return .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Contact/srvA", "LOOKUP Contact", "PATCH Contact/srvC", "LOOKUP Contact"])
+        XCTAssertEqual(try queueEntries().count, 3)
+    }
+
+    /// A stale deferred upsert may now resolve to record B: a create of another object type that refers to B must wait too.
+    func test_givenStaleDeferredUpsert_whenCreateOfOtherTypeReferencesItsNewDestination_thenCreateWaits() throws {
+        let contactB = "003A00000000002AAA"
+        try registerRecordSoup("tasks")
+        try seedServerRecord(QueueSyncUpTests.contacts, id: contactB, type: "Contact", fields: ["LastName": "b"])
+        let accountId = try createAccount("parent")
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("u", extra: ["AccountId": accountId, "ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: contactB, changes: ["ExtId__c": "X"])
+        _ = try syncManager.createLocal(soupName: "tasks", record: ["attributes": ["type": "Task"], "WhoId": contactB])
+        var acquired = false
+        RecordingQueueTarget.lookupResponder = { _ in acquired ? .success(["id": contactB]) : .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.method == "POST" { return .failure(self.restError(400)) }
+            if call.method == "PATCH" { acquired = true }
+            return .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact", "PATCH Contact/\(contactB)", "LOOKUP Contact"])
+        XCTAssertEqual(try queueEntries().count, 3)
+    }
+
+    func test_givenRejectedUpdateUnderFifteenCharId_whenNewerUpdateUnderEighteenCharIdInOtherSoup_thenItWaits() throws {
+        let id15 = "001A00000000001"
+        let id18 = "001A00000000001AAA"
+        try seedServerRecord(QueueSyncUpTests.accounts, id: id15, type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.contacts, id: id18, type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: id15, changes: ["Name": "older"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: id18, changes: ["Name": "newer"])
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Account/\(id15)"])
+        XCTAssertEqual(try queueEntries().count, 2)
     }
 
     // MARK: round 8: external id value rules

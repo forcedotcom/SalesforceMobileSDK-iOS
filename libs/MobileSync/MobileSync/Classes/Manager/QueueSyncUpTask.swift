@@ -74,6 +74,10 @@ public class QueueSyncUpTask: SFSyncTask {
     /// replay passes its sequence.
     private var parkedSeeds: [QueueEntry] = []
     private var seedIndex = 0
+    /// The deferred upsert creates of this run, and those whose destination may have changed since it was resolved
+    /// (a write succeeded): they are looked up again before an edit of a record of their type is sent.
+    private var deferredUpserts: [QueueEntry] = []
+    private var staleUpserts = Set<NSNumber>()
 
     struct UpsertKey: Hashable {
         let sobjectType: String
@@ -194,6 +198,17 @@ public class QueueSyncUpTask: SFSyncTask {
                 // A parked upsert may update a record that later entries address: block its destination too
                 return blockDestinations(of: upsertSeeds[...]) { [self] in replay(from: index) }
             }
+            // A write moved an external id since a deferred upsert was resolved: its destination may now be the record
+            // that this entry addresses, and the entry would be sent before the older upsert
+            if let stale = staleDeferredUpsert(matching: entry) {
+                staleUpserts.remove(stale.entryId)
+                let resume = index
+                return lookupDestination(stale, bump: true) { [self] destination in
+                    if let type = stale.sobjectType { blockDestination(destination, type: type) }
+                    replay(from: resume)
+                }
+            }
+
             if isDeferred(entry) {
                 if upsertKey(of: entry) != nil { return deferUpsert(entry, next: index + 1) }
                 if !parkDependant(entry) { return }
@@ -267,16 +282,41 @@ public class QueueSyncUpTask: SFSyncTask {
     /// The destination of an upsert that is deferred or rejected: later entries addressing it wait.
     private func blockDestination(_ destination: Destination, type: String) {
         switch destination {
-        case .found(let id): blockedServerIds[type, default: []].insert(id)
+        case .found(let id):
+            blockedServerIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
+            blockedIds.insert(QueueSyncUpTask.orderKey(id))
         case .inconclusive: conservativeTypes.insert(type)
         case .notFound: break
         }
     }
 
-    /// Parks `entry` as a dependant. An upsert create has a destination that a later entry may address:
-    /// it is blocked too, so that a newer edit cannot reach the server before the parked upsert.
+    /// A deferred upsert whose destination must be looked up again before `entry` is considered: `entry` addresses a
+    /// server record (or is an upsert itself) of the same object type.
+    private func staleDeferredUpsert(matching entry: QueueEntry) -> QueueEntry? {
+        if staleUpserts.isEmpty { return nil }
+        let addressesServerRecord = !SyncTarget.isLocalId(entry.recordId) || upsertKey(of: entry) != nil
+        // An entry of any type may refer to the record the upsert now resolves to (parentRef or a value in changes)
+        let refersToServerRecord = QueueSyncUpTask.refersToServerId(entry)
+        guard addressesServerRecord || refersToServerRecord else { return nil }
+        return deferredUpserts.first {
+            staleUpserts.contains($0.entryId) && (refersToServerRecord || $0.sobjectType == entry.sobjectType)
+        }
+    }
+
+    /// Whether the parentRef or a string value of the changes of `entry` looks like a server id (15 or 18 alphanumerics, not a local id).
+    private static func refersToServerId(_ entry: QueueEntry) -> Bool {
+        func isServerId(_ value: String) -> Bool {
+            return (value.count == 15 || value.count == 18) && !SyncTarget.isLocalId(value) && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        }
+        if let parent = entry.parentRef, isServerId(parent) { return true }
+        return entry.changes.values.contains { ($0 as? String).map(isServerId) ?? false }
+    }
+
+    /// Defers `entry` for the rest of the run. An upsert create has a destination that a later entry may address:
+    /// it is blocked too, so that a newer edit cannot reach the server before the deferred upsert.
     private func deferUpsert(_ entry: QueueEntry, next: Int) {
         block(entry)
+        deferredUpserts.append(entry)
         // Nothing follows: there is no later entry to protect
         guard next < entryIds.count, let type = entry.sobjectType else {
             if parkDependant(entry) { replay(from: next) }
@@ -295,12 +335,14 @@ public class QueueSyncUpTask: SFSyncTask {
             // The lookup answered after a stop or a cancellation: no new request
             if shouldStop() { return }
             switch destination {
-            case .found(let id) where blockedServerIds[type]?.contains(id) == true:
+            case .found(let id) where blockedServerIds[type]?.contains(QueueSyncUpTask.orderKey(id)) == true:
                 block(entry)
+                deferredUpserts.append(entry)
                 if parkDependant(entry) { replay(from: next) }
             case .inconclusive:
                 blockDestination(destination, type: type)
                 block(entry)
+                deferredUpserts.append(entry)
                 if parkDependant(entry) { replay(from: next) }
             default:
                 send(entry, next: next)
@@ -324,6 +366,7 @@ public class QueueSyncUpTask: SFSyncTask {
         target.sendRequest(syncManager, entry: entry, onComplete: { [self] response in
             // The write changed the server: an earlier answer of a destination lookup may be stale
             destinations.removeAll()
+            staleUpserts.formUnion(deferredUpserts.map { $0.entryId })
             if handle(complete(entry, response: response), entry: entry) {
                 replay(from: next)
             }
@@ -420,6 +463,12 @@ public class QueueSyncUpTask: SFSyncTask {
         return .done
     }
 
+    /// The id used to compare records for ordering: the 15- and 18-character forms of a server id are the same record
+    /// (the 18 characters are the 15 plus a case checksum). Local ids and row lookups are not affected.
+    private static func orderKey(_ id: String) -> String {
+        return id.count == 18 && !SyncTarget.isLocalId(id) ? String(id.prefix(15)) : id
+    }
+
     private func isDeferred(_ entry: QueueEntry) -> Bool {
         if blockedRecords.isEmpty { return false }
         // A delete of a record that never reached the server sends nothing and drops all its entries: never deferred
@@ -427,19 +476,19 @@ public class QueueSyncUpTask: SFSyncTask {
         if blockedRecords.contains(RecordKey(soupName: entry.soupName, id: entry.recordId)) { return true }
         // A server record is one record, whichever soup holds the row: a rejected entry on it blocks the later ones
         if !SyncTarget.isLocalId(entry.recordId), let type = entry.sobjectType {
-            if blockedServerIds[type]?.contains(entry.recordId) == true { return true }
+            if blockedServerIds[type]?.contains(QueueSyncUpTask.orderKey(entry.recordId)) == true { return true }
             if conservativeTypes.contains(type) { return true }
         }
         if let key = upsertKey(of: entry), blockedUpserts.contains(key) { return true }
-        if let parent = entry.parentRef, blockedIds.contains(parent) { return true }
-        return entry.changes.values.contains { ($0 as? String).map { blockedIds.contains($0) } ?? false }
+        if let parent = entry.parentRef, blockedIds.contains(QueueSyncUpTask.orderKey(parent)) { return true }
+        return entry.changes.values.contains { ($0 as? String).map { blockedIds.contains(QueueSyncUpTask.orderKey($0)) } ?? false }
     }
 
     private func block(_ entry: QueueEntry) {
         blockedRecords.insert(RecordKey(soupName: entry.soupName, id: entry.recordId))
-        blockedIds.insert(entry.recordId)
+        blockedIds.insert(QueueSyncUpTask.orderKey(entry.recordId))
         if let type = entry.sobjectType {
-            if !SyncTarget.isLocalId(entry.recordId) { blockedServerIds[type, default: []].insert(entry.recordId) }
+            if !SyncTarget.isLocalId(entry.recordId) { blockedServerIds[type, default: []].insert(QueueSyncUpTask.orderKey(entry.recordId)) }
             if let key = upsertKey(of: entry) { blockedUpserts.insert(key) }
         }
     }
@@ -454,7 +503,42 @@ public class QueueSyncUpTask: SFSyncTask {
         if entry.sobjectType?.isEmpty ?? true { return "The entry has no object type" }
         if !soupExists(entry.soupName) { return "Soup \(entry.soupName) does not exist" }
         if !recordExists { return "No record with \(idField) \(entry.recordId) in \(entry.soupName)" }
+        if isAmbiguousReference(entry) {
+            return "The local id \(entry.recordId) is used in several soups and other entries point to it: which record they mean cannot be told"
+        }
         return queueTarget?.externalIdProblem(of: entry)
+    }
+
+    /// True for a create whose local id is shared by several soups (older versions only made ids unique per soup) and is
+    /// the target of a `parentRef` or a `changes` value: the references cannot be attributed to one of the records.
+    private func isAmbiguousReference(_ entry: QueueEntry) -> Bool {
+        let id = entry.recordId
+        guard entry.kind == .create, SyncTarget.isLocalId(id) else { return false }
+        let soups = store.allSoupNames().filter { name in
+            name != SyncQueue.soupName && store.indices(forSoupNamed: name).contains(where: { $0.path == idField })
+        }
+        let queue = SyncQueue.soupName
+        let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? OR {\(queue):\(SyncQueue.parentRefField)} = ? OR {\(queue):\(SyncQueue.changesField)} LIKE ?"
+        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1000) else { return false }
+        var usedIn = Set<String>()
+        var referenced = false
+        try? transact { transaction in
+            for soup in soups where ((try? transaction.lookupSoupEntryId(soupNamed: soup, fieldPath: idField, fieldValue: id)) ?? nil) != nil {
+                usedIn.insert(soup)
+            }
+            var page: UInt = 0
+            while true {
+                let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: [id, id, "%\(QueueSyncUpTask.jsonString(id))%"]) as? [[Any]] ?? []
+                for case let raw as [String: Any] in rows.compactMap({ $0.first }) {
+                    if raw[SyncQueue.recordIdField] as? String == id, let soup = raw[SyncQueue.soupNameField] as? String { usedIn.insert(soup) }
+                    if raw[SyncQueue.parentRefField] as? String == id { referenced = true }
+                    if let changes = raw[SyncQueue.changesField] as? [String: Any], changes.values.contains(where: { $0 as? String == id }) { referenced = true }
+                }
+                if rows.count < 1000 { break }
+                page += 1
+            }
+        }
+        return usedIn.count > 1 && referenced
     }
 
     /// Fails the sync if the outcome is a store failure. Returns true if the sync can go on.
