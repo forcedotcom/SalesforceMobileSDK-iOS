@@ -128,6 +128,99 @@ public final class SyncQueue: NSObject {
         return max + 1
     }
 
+    // MARK: Parking and dropping
+
+    /// Sets the status of entries of the queue, in the given transaction. Entries that no longer exist are skipped.
+    static func setStatus(_ status: Status, forEntryIds entryIds: [NSNumber], in transaction: SmartStore.Transaction) throws {
+        guard !entryIds.isEmpty else { return }
+        let rows = try transaction.retrieve(usingSoupEntryIds: entryIds, fromSoupNamed: soupName)
+        var updated: [[String: Any]] = []
+        for case var raw as [String: Any] in rows {
+            raw[statusField] = status.rawValue
+            updated.append(raw)
+        }
+        guard !updated.isEmpty else { return }
+        let saved = try transaction.upsert(entries: updated, forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId)
+        if saved.count != updated.count {
+            throw LocalWriteError.storeFailure.error("The queue entries were not saved")
+        }
+    }
+
+    /// Parks entries: they are no longer replayed until they are unparked.
+    static func park(entryIds: [NSNumber], in transaction: SmartStore.Transaction) throws {
+        try setStatus(.parked, forEntryIds: entryIds, in: transaction)
+    }
+
+    /// Puts parked entries back to `PENDING` (all the parked entries if `entryIds` is nil). The next replay sends them
+    /// in `sequence` order. `lastError` and `attempts` are kept.
+    static func unpark(store: SmartStore, entryIds: [NSNumber]? = nil) throws {
+        var ids = entryIds
+        if ids == nil {
+            let smartSql = "SELECT {\(soupName):\(SmartStore.soupEntryId)} FROM {\(soupName)} WHERE {\(soupName):\(statusField)} = '\(Status.parked.rawValue)'"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 100000) else {
+                throw LocalWriteError.storeFailure.error("Could not build the queue query")
+            }
+            let rows = try store.query(using: querySpec, startingFromPageIndex: 0) as? [[Any]] ?? []
+            ids = rows.compactMap { $0.first as? NSNumber }
+        }
+        let toUnpark = ids ?? []
+        try store.performTransaction { transaction in
+            do {
+                try setStatus(.pending, forEntryIds: toUnpark, in: transaction)
+            } catch {
+                transaction.fail(with: error as NSError)
+            }
+        }
+    }
+
+    /// Number of record ids per query of `dropEntries`.
+    static let dropChunkSize = 500
+
+    /// Removes all the entries (any status) of the given records of a soup. Called by the sync down save paths for the
+    /// records they saved, so that the queue and the soup stay consistent (the sync down overwrote the local edits).
+    /// Does nothing if the store has no queue soup. Entries are matched on the soup name and the record id; a CREATE
+    /// entry keeps its local id until it succeeds, so it is never matched.
+    /// - Parameters:
+    ///   - store: the store of the sync down
+    ///   - soupName: the soup the records were saved in
+    ///   - ids: the ids of the saved records (non-strings are ignored)
+    @objc(dropEntriesInStore:soupName:ids:)
+    public static func dropEntries(in store: SmartStore, soupName recordSoupName: String, ids: [Any]) {
+        let recordIds = ids.compactMap { $0 as? String }
+        guard !recordIds.isEmpty, store.soupExists(forName: soupName) else { return }
+        let pageSize: UInt = 1000
+        var start = 0
+        while start < recordIds.count {
+            let chunk = Array(recordIds[start..<min(start + dropChunkSize, recordIds.count)])
+            start += dropChunkSize
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let smartSql = "SELECT {\(soupName):\(SmartStore.soupEntryId)} FROM {\(soupName)} WHERE {\(soupName):\(soupNameField)} = ? AND {\(soupName):\(recordIdField)} IN (\(placeholders))"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else { continue }
+            let args: [Any] = [recordSoupName] + chunk
+            do {
+                try store.performTransaction { transaction in
+                    do {
+                        var entryIds: [NSNumber] = []
+                        var page: UInt = 0
+                        while true {
+                            let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: args)
+                            entryIds.append(contentsOf: rows.compactMap { ($0 as? [Any])?.first as? NSNumber })
+                            if rows.count < pageSize { break }
+                            page += 1
+                        }
+                        if !entryIds.isEmpty {
+                            try transaction.remove(entryIds: entryIds, forSoupNamed: soupName)
+                        }
+                    } catch {
+                        transaction.fail(with: error as NSError)
+                    }
+                }
+            } catch {
+                MobileSyncLogger.default.e(SyncQueue.self, message: "Could not drop the queue entries of \(recordSoupName): \(error)")
+            }
+        }
+    }
+
     /// Builds a pending queue entry.
     static func buildEntry(sequence: Int, soupName: String, recordId: String, sobjectType: String?, kind: Kind, changes: [String: Any]?) -> [String: Any] {
         var entry: [String: Any] = [

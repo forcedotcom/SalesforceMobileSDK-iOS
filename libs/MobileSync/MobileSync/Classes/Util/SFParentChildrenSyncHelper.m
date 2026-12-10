@@ -107,9 +107,11 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
 
     // Saving parents
     [target saveInLocalStore:syncManager soupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName syncId:syncId lastError:nil cleanFirst:YES];
+    [target dropQueueEntries:syncManager soupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName];
     
     // Saving children
     [target saveInLocalStore:syncManager soupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName syncId:syncId lastError:nil cleanFirst:YES];
+    [target dropQueueEntries:syncManager soupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName];
 }
 
 + (NSArray<NSMutableDictionary*> *)getMutableChildrenFromLocalStore:(SFSmartStore *)store parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo parent:(NSDictionary *)parent {

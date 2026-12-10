@@ -23,10 +23,14 @@
  */
 
 #import "SFSyncTarget.h"
+#import "SFSyncTarget+Internal.h"
+#import "SFLayoutSyncDownTarget.h"
+#import "SFMetadataSyncDownTarget.h"
 #import "SFMobileSyncConstants.h"
 #import "SFMobileSyncSyncManager.h"
 #import <SmartStore/SFQuerySpec.h>
 #import <SmartStore/SFSmartStore.h>
+#import <MobileSync/MobileSync-Swift.h>
 
 // Page size
 NSUInteger const kSyncTargetPageSize = 2000;
@@ -82,6 +86,23 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 
 - (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId {
     [self saveInSmartStore:syncManager.store soupName:soupName records:records idFieldName:self.idFieldName syncId:syncId lastError:nil cleanFirst:YES];
+    // Layout and metadata targets do not save records of the app: no queue entry to drop
+    if (![self isKindOfClass:[SFLayoutSyncDownTarget class]] && ![self isKindOfClass:[SFMetadataSyncDownTarget class]]) {
+        [self dropQueueEntries:syncManager soupName:soupName records:records idFieldName:self.idFieldName];
+    }
+}
+
+// Sync down overwrote these records: the queue entries of the saved records (any status) are dropped.
+// Done right after the save (not in the same transaction: a crash in between leaves a stale entry on a clean record).
+- (void)dropQueueEntries:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName {
+    NSMutableArray *ids = [NSMutableArray arrayWithCapacity:records.count];
+    for (NSDictionary *record in records) {
+        id recordId = record[idFieldName];
+        if ([recordId isKindOfClass:[NSString class]]) {
+            [ids addObject:recordId];
+        }
+    }
+    [SFSDKSyncQueue dropEntriesInStore:syncManager.store soupName:soupName ids:ids];
 }
 
 - (void) deleteRecordsFromLocalStore:(SFMobileSyncSyncManager*)syncManager soupName:(NSString*)soupName ids:(NSArray*)ids idField:(NSString*)idField {
