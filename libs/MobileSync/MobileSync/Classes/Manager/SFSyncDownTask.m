@@ -79,12 +79,9 @@
             NSArray* recordsToSave = idsToSkip && idsToSkip.count > 0 ? [strongSelf  removeWithIds:records idsToSkip:idsToSkip idField:target.idFieldName] : records;
             
             // Save to smartstore.
-            if (mergeMode == SFSyncStateMergeModeLeaveIfChanged) {
-                // The dirty records are evaluated again in the transaction of the save: the snapshot above does not see a record edited since
-                [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId mergeMode:mergeMode];
-            } else {
-                [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId];
-            }
+            // The merge mode reaches the target's (possibly overridden) cleanAndSaveRecordsToLocalStore:...syncId: through the entry point below.
+            // With leave-if-changed, the dirty records are evaluated again in the transaction of the save: the snapshot above does not see a record edited since
+            [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId mergeMode:mergeMode];
             if (target.saveError) {
                 // The save (and the removal of the queue entries) was rolled back: fail rather than report records as synced
                 [strongSelf failSync:sync failureMessage:@"Saving the records in the local store failed" error:target.saveError];

@@ -63,6 +63,12 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 /// Same as getDirtyRecordIds:soupName:idField: but reads through the transaction.
 - (nullable NSOrderedSet *)getDirtyRecordIdsInTransaction:(SFSmartStoreTransaction *)transaction soupName:(NSString *)soupName idField:(NSString *)idField error:(NSError * _Nullable * _Nullable)error;
 
+/// The merge mode of the sync down save in progress on this thread (overwrite outside of one). Lets overrides of cleanAndSaveRecordsToLocalStore:...syncId: honor the merge mode.
+- (SFSyncStateMergeMode)currentSaveMergeMode;
+
+/// Default save of a sync down page with the given merge mode (what the base cleanAndSaveRecordsToLocalStore:...syncId: does)
+- (void)doCleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode;
+
 /// The ids to skip for the merge mode, computed in the transaction of the save (nil for overwrite)
 - (nullable SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode soupName:(NSString *)soupName;
 

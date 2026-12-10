@@ -97,11 +97,30 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     [self saveInSmartStore:syncManager.store soupName:soupName records:@[record] idFieldName:self.idFieldName syncId:nil lastError:nil cleanFirst:YES /* method called from sync up - not setting syncId field then */];
 }
 
-- (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId {
-    [self cleanAndSaveRecordsToLocalStore:syncManager soupName:soupName records:records syncId:syncId mergeMode:SFSyncStateMergeModeOverwrite];
+static NSString * const kSaveMergeModeKey = @"com.salesforce.mobilesync.saveMergeMode";
+
+// Entry point used by sync downs. Calls the overridable method without merge mode (so existing overrides keep working), making the merge mode available to it.
+- (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
+    NSMutableDictionary *threadDict = [NSThread currentThread].threadDictionary;
+    id previous = threadDict[kSaveMergeModeKey];
+    threadDict[kSaveMergeModeKey] = @(mergeMode);
+    @try {
+        [self cleanAndSaveRecordsToLocalStore:syncManager soupName:soupName records:records syncId:syncId];
+    } @finally {
+        if (previous) threadDict[kSaveMergeModeKey] = previous; else [threadDict removeObjectForKey:kSaveMergeModeKey];
+    }
 }
 
-- (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
+- (SFSyncStateMergeMode)currentSaveMergeMode {
+    NSNumber *mode = [NSThread currentThread].threadDictionary[kSaveMergeModeKey];
+    return mode ? (SFSyncStateMergeMode)mode.integerValue : SFSyncStateMergeModeOverwrite;
+}
+
+- (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId {
+    [self doCleanAndSaveRecordsToLocalStore:syncManager soupName:soupName records:records syncId:syncId mergeMode:[self currentSaveMergeMode]];
+}
+
+- (void)doCleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
     // Layout and metadata targets do not save records of the app: no queue entry to drop
     BOOL drop = ![self isKindOfClass:[SFLayoutSyncDownTarget class]] && ![self isKindOfClass:[SFMetadataSyncDownTarget class]];
     SFSyncSkipIdsBlock skipIds = [self skipIdsBlockForMergeMode:mergeMode soupName:soupName];

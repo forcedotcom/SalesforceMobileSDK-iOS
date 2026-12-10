@@ -327,8 +327,8 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
         }
     }
 
-    // Overriding because records could be in different soups
-    override public func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber, mergeMode: SyncMergeMode) {
+    // Overriding because records could be in different soups (the merge mode of the sync down is applied by the super implementation)
+    override public func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
         guard let records = records as? [[String: Any]] else { return }
         
         let soupRecords = Dictionary(grouping: records) { record -> String? in
@@ -337,7 +337,7 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
         
         soupRecords.forEach { (soupName: String?, soupRecords: [[String : Any]]) in
             guard let soupName = soupName else { return }
-            super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: soupRecords, syncId: syncId, mergeMode: mergeMode)
+            super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: soupRecords, syncId: syncId)
         }
     }
     

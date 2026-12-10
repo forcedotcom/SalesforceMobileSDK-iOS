@@ -29,7 +29,7 @@ import SalesforceSDKCore
 import SmartStore
 
 /// Sync down target that serves canned pages of records (no network).
-final class StubSyncDownTarget: SyncDownTarget {
+class StubSyncDownTarget: SyncDownTarget {
     var pages: [[[String: Any]]] = []
     private var position = 0
     /// Called with the page index before the page is served (so before it is saved). Static: the sync rebuilds the target.
@@ -75,6 +75,17 @@ final class StubSyncDownTarget: SyncDownTarget {
         let page = pages[position]
         position += 1
         onComplete?(page)
+    }
+}
+
+/// A custom target written against the original API: it only overrides the 4-argument save (here it routes a page by dropping one record).
+final class LegacySaveSyncDownTarget: StubSyncDownTarget {
+    static var saveCalls = 0
+
+    override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
+        LegacySaveSyncDownTarget.saveCalls += 1
+        let routed = records.filter { ($0 as? [String: Any])?["Id"] as? String != "dropped" }
+        super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: routed, syncId: syncId)
     }
 }
 
@@ -541,6 +552,20 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(a2), "local2", "the edit made during the sync down is not overwritten")
         XCTAssertFalse(isClean(a2))
         XCTAssertEqual(try entryLabels(), ["accounts/a2/UPDATE/PENDING"], "and its entry is still there to replay")
+    }
+
+    func test_givenTargetOverridingOnlyTheOriginalSave_whenSyncDownInEitherMergeMode_thenItsOverrideIsUsed() throws {
+        for mode in [SyncMergeMode.overwrite, .leaveIfChanged] {
+            LegacySaveSyncDownTarget.saveCalls = 0
+            try store.clearSoup(QueueSyncDownTests.accounts)
+            try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+
+            try runSyncDown(LegacySaveSyncDownTarget(pages: [[serverAccount("a1", "server1"), serverAccount("dropped", "x")]]), mergeMode: mode)
+
+            XCTAssertEqual(LegacySaveSyncDownTarget.saveCalls, 1, "\(mode)")
+            XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1", "\(mode)")
+            XCTAssertNil(try record(QueueSyncDownTests.accounts, "dropped"), "the override's routing must apply (\(mode))")
+        }
     }
 
     func test_givenRecordEditedAfterSnapshotBeforeItsPageSaved_whenSyncDownOverwrite_thenServerVersionWinsAndEntryDropped() throws {
