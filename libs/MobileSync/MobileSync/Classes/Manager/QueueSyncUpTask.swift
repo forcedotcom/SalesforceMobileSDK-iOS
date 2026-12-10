@@ -67,6 +67,8 @@ public class QueueSyncUpTask: SFSyncTask {
     /// (a write succeeded): they are looked up again before an edit of a record of their type is sent.
     private var deferredUpserts: [QueueEntry] = []
     private var staleUpserts = Set<NSNumber>()
+    /// Entry ids of `deferredUpserts` that were rejected (their attempt is already counted) rather than deferred
+    private var rejectedUpserts = Set<NSNumber>()
 
     struct UpsertKey: Hashable {
         let sobjectType: String
@@ -184,9 +186,17 @@ public class QueueSyncUpTask: SFSyncTask {
             // that this entry addresses, and the entry would be sent before the older upsert
             if let stale = staleDeferredUpsert(matching: entry) {
                 staleUpserts.remove(stale.entryId)
+                // The snapshot taken when the upsert was deferred may predate a remap of its references: use the current row
+                let current: QueueEntry?
+                do {
+                    current = try load(entryId: stale.entryId)?.entry
+                } catch {
+                    return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+                }
+                guard let current else { continue }
                 let resume = index
-                return lookupDestination(stale, bump: true) { [self] destination in
-                    if let type = stale.sobjectType { blockDestination(destination, type: type) }
+                return lookupDestination(current, bump: !rejectedUpserts.contains(stale.entryId)) { [self] destination in
+                    if let type = current.sobjectType { blockDestination(destination, type: type) }
                     replay(from: resume)
                 }
             }
@@ -332,6 +342,9 @@ public class QueueSyncUpTask: SFSyncTask {
     private func resolveRejectedUpsert(_ entry: QueueEntry, next: Int) {
         // Nothing follows: there is no later entry to protect
         guard next < entryIds.count, let type = entry.sobjectType, upsertKey(of: entry) != nil else { return replay(from: next) }
+        // Tracked like a deferred upsert: a later write may move its external id to another record
+        deferredUpserts.append(entry)
+        rejectedUpserts.insert(entry.entryId)
         lookupDestination(entry, bump: false) { [self] destination in
             blockDestination(destination, type: type)
             replay(from: next)

@@ -92,6 +92,8 @@ public class QueueSyncUpTarget: SyncUpTarget {
         // never keeps them, whatever the dict says. The properties are read-only, hence KVC.
         setValue(nil, forKey: "createFieldlist")
         setValue(nil, forKey: "updateFieldlist")
+        // The queue write API stores and looks records up under `Id`: replay must use the same field
+        idFieldName = kId
     }
 
     /// The queue target has no field lists (see `init(dict:)`): they are not persisted either.

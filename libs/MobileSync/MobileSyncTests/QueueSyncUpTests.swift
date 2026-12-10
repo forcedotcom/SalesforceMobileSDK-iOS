@@ -1974,6 +1974,76 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 3)
     }
 
+    /// The upsert is rejected (not deferred); its destination looks like "not found", then a write gives its external id to
+    /// D: the next edit of D must wait, and on the retry the upsert goes before it.
+    func test_givenRejectedUpsertLookedUpAs404_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditWaitsAndRetryKeepsOrder() throws {
+        for id in ["srvC", "srvD"] { try seedServerRecord(QueueSyncUpTests.contacts, id: id, type: "Contact", fields: ["LastName": id]) }
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("u", extra: ["ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvC", changes: ["ExtId__c": "X"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvC", changes: ["LastName": "newer"])
+        var acquired = false
+        RecordingQueueTarget.lookupResponder = { _ in acquired ? .success(["id": "srvC"]) : .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.objectId?.hasPrefix("srv") != true { return .failure(self.restError(400)) }
+            if call.objectId == "srvC" { acquired = true }
+            return .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels().filter { !$0.hasPrefix("LOOKUP") }.count, 2, "\(labels())")
+        XCTAssertEqual(labels().last, "LOOKUP Contact", "\(labels())")
+        XCTAssertEqual(try queueEntries().count, 2)
+
+        // Retry: the older upsert (now landing on srvC) goes first, then the newer edit
+        let firstRun = labels().count
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvC"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        try runQueueSync(target: accountsUpsertTarget())
+        let writes = labels().dropFirst(firstRun).filter { !$0.hasPrefix("LOOKUP") }
+        XCTAssertEqual(writes.count, 2, "\(labels())")
+        XCTAssertEqual(writes.last, "PATCH Contact/srvC", "\(labels())")
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    /// A deferred upsert refreshed after another CREATE remapped one of its references: a failing lookup must keep the
+    /// remapped reference in the queue row.
+    func test_givenStaleDeferredUpsertRefreshFailsAfterRemap_whenSyncUp_thenQueueKeepsRemappedReference() throws {
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "srvB", type: "Contact", fields: ["LastName": "b"])
+        let rId = "local_r"
+        let qId = "local_q"
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("r", extra: ["Id": rId]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("u", extra: ["ExtId__c": "X", "ReportsToId": rId, "Other__c": qId]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("q", extra: ["Id": qId]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvB", changes: ["LastName": "edit"])
+        var lookups = 0
+        var sends = 0
+        // The first write (create of r) is rejected; the lookup made when the upsert is deferred finds nothing,
+        // the one made again after a write fails
+        RecordingQueueTarget.lookupResponder = { _ in
+            lookups += 1
+            return lookups == 1 ? .failure(self.restError(404)) : .failure(self.restError(500))
+        }
+        RecordingQueueTarget.responder = { _ in
+            sends += 1
+            return sends == 1 ? .failure(self.restError(400)) : .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .failed, "\(labels())")
+        let upsert = try XCTUnwrap(try queueEntries().first { ($0["changes"] as? [String: Any])?["ExtId__c"] as? String == "X" })
+        let other = try XCTUnwrap((upsert["changes"] as? [String: Any])?["Other__c"] as? String)
+        XCTAssertFalse(SyncTarget.isLocalId(other), "the remapped reference must stay: \(other)")
+    }
+
+    func test_givenIdFieldOtherThanId_whenBuildTargetFromDict_thenIdIsUsed() {
+        let target = QueueSyncUpTarget(dict: ["idFieldName": "Other__c"])
+        XCTAssertEqual(target.idFieldName, "Id")
+        XCTAssertEqual(target.asDict()["idFieldName"] as? String, "Id")
+    }
+
     func test_givenRejectedUpdateUnderFifteenCharId_whenNewerUpdateUnderEighteenCharIdInOtherSoup_thenItWaits() throws {
         let id15 = "001A00000000001"
         let id18 = "001A00000000001AAA"
@@ -2213,7 +2283,8 @@ class QueueSyncUpTests: XCTestCase {
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.map { "\($0.method) \($0.externalId ?? "-")" },
-                       ["UPSERT 1000", "LOOKUP 1000", "LOOKUP 1e3", "UPSERT 1e3"], "1e3 is a distinct key: sent; \"1000\" is the same key as 1000: deferred")
+                       ["UPSERT 1000", "LOOKUP 1000", "LOOKUP 1e3", "UPSERT 1e3", "LOOKUP 1000"],
+                       "1e3 is a distinct key: sent; \"1000\" is the same key as 1000: deferred (the destination of the rejected upsert is looked up again after the write)")
         XCTAssertEqual(try queueEntries().count, 2)
     }
 }
