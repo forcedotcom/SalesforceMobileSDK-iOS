@@ -417,6 +417,11 @@ public class QueueSyncUpTask: SFSyncTask {
                     fields[name] = stored[name]
                 }
             }
+            // The row may refer to a record created or re-created earlier in this run: its new id, as for a queued change
+            let refs = refMap
+            for (name, value) in fields {
+                if let string = value as? String, let serverId = refs[string] { fields[name] = serverId }
+            }
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
         }

@@ -111,7 +111,7 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
 
     // Saving parents and children in one transaction: a tree is saved whole or not at all. With leave-if-changed the ids of the
     // parents to skip (parent or one of its children dirty) are read in that transaction; the children follow their parent.
-    SFSyncSkipIdsBlock skipIds = [target skipIdsBlockForMergeMode:mergeMode soupName:parentInfo.soupName];
+    SFSyncSkipIdsBlock skipIds = [target skipIdsBlockForMergeMode:mergeMode syncManager:syncManager soupName:parentInfo.soupName];
     SFSyncSaveBatch *parents = [SFSyncSaveBatch batchWithSoupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName skipFieldName:skipIds ? parentInfo.idFieldName : nil];
     SFSyncSaveBatch *children = [SFSyncSaveBatch batchWithSoupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName skipFieldName:skipIds ? childrenInfo.parentIdFieldName : nil];
     [target saveInLocalStore:syncManager batches:@[parents, children] syncId:syncId cleanFirst:YES dropQueueEntries:YES skipIds:skipIds];

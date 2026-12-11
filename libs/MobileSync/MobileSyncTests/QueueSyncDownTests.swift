@@ -89,6 +89,13 @@ final class LegacySaveSyncDownTarget: StubSyncDownTarget {
     }
 }
 
+/// A custom target written against the original API: it overrides getIdsToSkip (its own policy: never overwrite "a1") but not the in-transaction variant.
+final class PolicySkipSyncDownTarget: StubSyncDownTarget {
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
+        return NSOrderedSet(object: "a1")
+    }
+}
+
 /// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
 final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
     override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
@@ -592,6 +599,19 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1")
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "the merge mode must follow the save to the other thread")
         XCTAssertEqual(try queueEntries().count, 1)
+    }
+
+    func test_givenTargetOverridingGetIdsToSkip_whenSavedWithLeaveIfChanged_thenItsOwnSkipPolicyApplies() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        let target = PolicySkipSyncDownTarget()
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts,
+                                               records: [serverAccount("a1", "server1"), serverAccount("a2", "server2")],
+                                               syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "old", "the override of getIdsToSkip must still decide")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
     }
 
     func test_givenRecordEditedAfterSnapshotBeforeItsPageSaved_whenSyncDownOverwrite_thenServerVersionWinsAndEntryDropped() throws {

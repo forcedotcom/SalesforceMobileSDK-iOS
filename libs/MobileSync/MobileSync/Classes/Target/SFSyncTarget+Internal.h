@@ -71,7 +71,7 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 - (void)doCleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode;
 
 /// The ids to skip for the merge mode, computed in the transaction of the save (nil for overwrite)
-- (nullable SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode soupName:(NSString *)soupName;
+- (nullable SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;
 
 /// First failure of a save done by a sync down (the save and the removal of the queue entries are rolled back). Checked by the sync down task, which fails the sync.
 @property (nonatomic, strong, nullable) NSError *saveError;

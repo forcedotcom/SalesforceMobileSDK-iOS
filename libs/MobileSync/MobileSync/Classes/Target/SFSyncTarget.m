@@ -135,15 +135,23 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 - (void)doCleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
     // Layout and metadata targets do not save records of the app: no queue entry to drop
     BOOL drop = ![self isKindOfClass:[SFLayoutSyncDownTarget class]] && ![self isKindOfClass:[SFMetadataSyncDownTarget class]];
-    SFSyncSkipIdsBlock skipIds = [self skipIdsBlockForMergeMode:mergeMode soupName:soupName];
+    SFSyncSkipIdsBlock skipIds = [self skipIdsBlockForMergeMode:mergeMode syncManager:syncManager soupName:soupName];
     SFSyncSaveBatch *batch = [SFSyncSaveBatch batchWithSoupName:soupName records:records idFieldName:self.idFieldName skipFieldName:skipIds ? self.idFieldName : nil];
     [self saveInLocalStore:syncManager batches:@[batch] syncId:syncId cleanFirst:YES dropQueueEntries:drop skipIds:skipIds];
 }
 
 // With leave-if-changed, the dirty records are evaluated again in the transaction of the save (the snapshot taken when the sync down started is stale for a record edited since)
-- (SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode soupName:(NSString *)soupName {
+- (SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName {
     if (mergeMode != SFSyncStateMergeModeLeaveIfChanged || ![self isKindOfClass:[SFSyncDownTarget class]]) return nil;
     SFSyncDownTarget *target = (SFSyncDownTarget *)self;
+    // A target that overrides getIdsToSkip (the established hook) but not its in-transaction variant keeps its own policy
+    BOOL legacyOverride = [target methodForSelector:@selector(getIdsToSkip:soupName:)] != [SFSyncDownTarget instanceMethodForSelector:@selector(getIdsToSkip:soupName:)]
+        && [target methodForSelector:@selector(getIdsToSkipInTransaction:soupName:error:)] == [SFSyncDownTarget instanceMethodForSelector:@selector(getIdsToSkipInTransaction:soupName:error:)];
+    if (legacyOverride) {
+        return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
+            return [[target getIdsToSkip:syncManager soupName:soupName] set];
+        };
+    }
     return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
         return [[target getIdsToSkipInTransaction:transaction soupName:soupName error:error] set];
     };

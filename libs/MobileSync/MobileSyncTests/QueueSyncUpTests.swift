@@ -2809,6 +2809,20 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnUpdateOfDependantWhoseParentWasRecreated_whenSynced_thenRecreateCarriesNewParentId() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "con1", type: "Contact", fields: ["Name": "c", "ExtId__c": "acc1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "con1", changes: ["Name": "c1"])
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        let sync = try runQueueSync(options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Account/acc1", "RECREATE Account", "PATCH Contact/con1", "RECREATE Contact"])
+        XCTAssertEqual(RecordingQueueTarget.calls[3].fields["ExtId__c"] as? String, "srv_1", "a reference to a record re-created in this run carries its new id")
+    }
+
     func test_given404OnUpdateAndRowRemovedWhileInFlight_whenSynced_thenNoRecreateSentAndEntryParked() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
