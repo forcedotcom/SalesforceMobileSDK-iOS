@@ -362,7 +362,7 @@ public class QueueSyncUpTask: SFSyncTask {
             }
         }, onFail: { [self] error in
             if QueueSyncUpTarget.isTransportError(error) {
-                bumpAttempts(entry, error: error)
+                bumpAttempts(entry, error: error, acceptedUnresolved: error.domain == QueueSyncUpTarget.unresolvedUpsertDomain)
                 failSync(queueSync, failureMessage: "Server call failed for queue entry \(entry.sequence)", error: error)
             } else if entry.kind == .delete && QueueSyncUpTarget.isNotFound(error) {
                 // Already deleted on the server
@@ -384,7 +384,10 @@ public class QueueSyncUpTask: SFSyncTask {
     private func isDeferred(_ entry: QueueEntry) -> Bool {
         if blockedRecords.isEmpty { return false }
         // A delete of a record that never reached the server sends nothing and drops all its entries: never deferred
-        if entry.kind == .delete && SyncTarget.isLocalId(entry.recordId) { return false }
+        // (unless the server accepted an upsert of it that could not be resolved: the record may exist there)
+        if entry.kind == .delete && SyncTarget.isLocalId(entry.recordId) {
+            return blockedRecords.contains(RecordKey(soupName: entry.soupName, id: entry.recordId)) && hasAcceptedUnresolvedCreate(entry)
+        }
         if blockedRecords.contains(RecordKey(soupName: entry.soupName, id: entry.recordId)) { return true }
         // A server record is one record, whichever soup holds the row: a rejected entry on it blocks the later ones
         if !SyncTarget.isLocalId(entry.recordId), let type = entry.sobjectType {
@@ -394,6 +397,16 @@ public class QueueSyncUpTask: SFSyncTask {
         if let key = upsertKey(of: entry), blockedUpserts.contains(key) { return true }
         if let parent = entry.parentRef, blockedIds.contains(QueueSyncUpTask.orderKey(parent)) { return true }
         return entry.changes.values.contains { ($0 as? String).map { blockedIds.contains(QueueSyncUpTask.orderKey($0)) } ?? false }
+    }
+
+    private func hasAcceptedUnresolvedCreate(_ entry: QueueEntry) -> Bool {
+        var found = false
+        try? transact { transaction in
+            found = try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
+                $0.kind == .create && $0.raw[SyncQueue.acceptedUnresolvedField] as? Bool == true
+            }
+        }
+        return found
     }
 
     private func block(_ entry: QueueEntry) {
@@ -672,7 +685,10 @@ public class QueueSyncUpTask: SFSyncTask {
             if duplicate {
                 // The later edits queued for the server record were made on the removed row: apply them, in queue
                 // order, over the surviving one
-                for later in try pendingEntries(transaction, entry.soupName, existingId) where later.kind == .update && later.sequence > entry.sequence {
+                // The edits of both rows (this one and the duplicate) go in the order they were queued
+                var edits = try pendingEntries(transaction, entry.soupName, serverId)
+                if existingId != serverId { edits += try pendingEntries(transaction, entry.soupName, existingId) }
+                for later in edits.sorted(by: { $0.sequence < $1.sequence }) where later.kind == .update && later.sequence > entry.sequence {
                     record.merge(later.changes) { _, new in new }
                 }
                 // The edits queued under the other form of the id now belong to the surviving row
@@ -853,12 +869,13 @@ public class QueueSyncUpTask: SFSyncTask {
     }
 
     /// Transport error: `attempts` + 1, the entry stays pending at the head of the queue.
-    private func bumpAttempts(_ entry: QueueEntry, error: NSError) {
+    private func bumpAttempts(_ entry: QueueEntry, error: NSError, acceptedUnresolved: Bool = false) {
         do {
             try transact { transaction in
                 var raw = entry.raw
                 raw[SyncQueue.lastErrorField] = QueueSyncUpTarget.lastError(error)
                 raw[SyncQueue.attemptsField] = entry.attempts + 1
+                if acceptedUnresolved { raw[SyncQueue.acceptedUnresolvedField] = true }
                 try upsert(transaction, raw, into: SyncQueue.soupName)
             }
         } catch {

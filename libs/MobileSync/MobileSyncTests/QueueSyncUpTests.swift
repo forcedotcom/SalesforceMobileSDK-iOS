@@ -480,6 +480,53 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
     }
 
+    func test_givenAcceptedUnresolvedUpsertThenRejectedOnNextRun_whenSynced_thenDeleteIntentStillSurvives() throws {
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        XCTAssertEqual(try runQueueSync(target: upsertTarget()).status, .failed)
+
+        // Second run: the upsert is now rejected at the record level
+        RecordingQueueTarget.upsertCreates = true
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400, ["error": "bad"])) }
+        let sync = try runQueueSync(target: upsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(try queueEntries().count, 2, "the server accepted an upsert on the first run: the DELETE is kept")
+        XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
+    }
+
+    func test_givenEditsOnBothRowsOfAMergedRecord_whenSynced_thenSurvivingRowHasLatestEdit() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001ABCDEFGHIJKL", type: "Account", fields: ["Name": "orig"])
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001ABCDEFGHIJKL", changes: ["Name": "middle"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: localId, changes: ["Name": "latest"])
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "001ABCDEFGHIJKLMNO"]) }
+
+        let sync = try runQueueSync(target: upsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        let accounts = try allRecords(QueueSyncUpTests.accounts)
+        XCTAssertEqual(accounts.map { $0["Id"] as? String }, ["001ABCDEFGHIJKLMNO"])
+        XCTAssertEqual(accounts.first?["Name"] as? String, "latest")
+    }
+
+    func test_givenUnrelatedCreateWhoseExternalKeyEqualsShortIdAlias_whenSynced_thenStillUpsert() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001ABCDEFGHIJKL", type: "Account", fields: ["Phone": "old"])
+        _ = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001ABCDEFGHIJKL", changes: ["Phone": "new"])
+        _ = try createAccount("other", extra: ["ExtId__c": "001ABCDEFGHIJKL"])
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "001ABCDEFGHIJKLMNO"]) }
+
+        _ = try runQueueSync(target: upsertTarget())
+
+        XCTAssertTrue(RecordingQueueTarget.calls.contains { $0.label == "UPSERT Account" && $0.externalId == "001ABCDEFGHIJKL" })
+        XCTAssertFalse(labels().contains("POST Account"))
+    }
+
     func test_givenCreateWhoseExternalIdIsEarlierCreatesLocalId_whenSynced_thenStaysPlainPost() throws {
         let first = try createAccount("first")
         _ = try createAccount("second", extra: ["ExtId__c": first])

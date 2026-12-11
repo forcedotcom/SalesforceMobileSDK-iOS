@@ -60,6 +60,9 @@ public final class SyncQueue: NSObject {
     /// Set on a create whose external id value was a local id when it was written: the create stays a plain POST after
     /// the local id is remapped to a server id.
     static let plainCreateField = "plainCreate"
+    /// Set on a create whose upsert the server accepted (204) without the record being identified: a delete of the record
+    /// must not discard it as "never sent".
+    static let acceptedUnresolvedField = "acceptedUnresolved"
 
     /// Kind of change recorded by an entry.
     enum Kind: String {
