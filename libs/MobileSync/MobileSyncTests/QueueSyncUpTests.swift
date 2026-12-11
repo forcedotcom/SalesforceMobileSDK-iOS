@@ -2178,7 +2178,8 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(labels().last, "LOOKUP Contact", "\(labels())")
         XCTAssertEqual(try queueEntries().count, 2)
 
-        // Retry: the older upsert (now landing on srvC) goes first, then the newer edit
+        // Retry once the app un-parks the rejected upsert: it (now landing on srvC) goes first, then the newer edit
+        try SyncQueue.unpark(store: store)
         let firstRun = labels().count
         RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvC"]) }
         RecordingQueueTarget.responder = { _ in .success(nil) }

@@ -212,7 +212,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 // The snapshot taken when the upsert was deferred may predate a remap of its references: use the current row
                 let current: QueueEntry?
                 do {
-                    current = try load(entryId: stale.entryId)?.entry
+                    current = try load(entryId: stale.entryId, anyStatus: true)?.entry
                 } catch {
                     return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
                 }
@@ -653,12 +653,13 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// Reads an entry (it is re-read right before it is replayed, because the remapping rewrites later entries) and
     /// whether its record exists. Returns nil if the entry is gone or no longer pending.
-    private func load(entryId: NSNumber) throws -> (entry: QueueEntry, recordExists: Bool)? {
+    /// Reads the entry (a pending one, or any status with `anyStatus`: a parked upsert is looked up again too)
+    private func load(entryId: NSNumber, anyStatus: Bool = false) throws -> (entry: QueueEntry, recordExists: Bool)? {
         var loaded: QueueEntry?
         try transact { transaction in
             guard let raw = try transaction.retrieve(usingSoupEntryIds: [entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any],
                   var entry = QueueEntry(raw),
-                  entry.status == SyncQueue.Status.pending.rawValue else {
+                  anyStatus || entry.status == SyncQueue.Status.pending.rawValue else {
                 return
             }
             // Safety net: map the local ids that this run has already replaced
