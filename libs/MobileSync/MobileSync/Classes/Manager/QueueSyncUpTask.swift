@@ -74,6 +74,9 @@ public class QueueSyncUpTask: SFSyncTask {
         let sobjectType: String
         let field: String
         let value: String
+        /// The key an external id field may match case-insensitively (`Acme` and `ACME` are one key): on a
+        /// case-sensitive field this only defers a little more, never reorders writes
+        var caseFolded: UpsertKey { UpsertKey(sobjectType: sobjectType, field: field, value: value.lowercased()) }
     }
 
     struct RecordKey: Hashable {
@@ -394,7 +397,7 @@ public class QueueSyncUpTask: SFSyncTask {
             if blockedServerIds[type]?.contains(QueueSyncUpTask.orderKey(entry.recordId)) == true { return true }
             if conservativeTypes.contains(type) { return true }
         }
-        if let key = upsertKey(of: entry), blockedUpserts.contains(key) { return true }
+        if let key = upsertKey(of: entry), blockedUpserts.contains(key.caseFolded) { return true }
         if let parent = entry.parentRef, blockedIds.contains(QueueSyncUpTask.orderKey(parent)) { return true }
         return entry.changes.values.contains { ($0 as? String).map { blockedIds.contains(QueueSyncUpTask.orderKey($0)) } ?? false }
     }
@@ -414,7 +417,7 @@ public class QueueSyncUpTask: SFSyncTask {
         blockedIds.insert(QueueSyncUpTask.orderKey(entry.recordId))
         if let type = entry.sobjectType {
             if !SyncTarget.isLocalId(entry.recordId) { blockedServerIds[type, default: []].insert(QueueSyncUpTask.orderKey(entry.recordId)) }
-            if let key = upsertKey(of: entry) { blockedUpserts.insert(key) }
+            if let key = upsertKey(of: entry) { blockedUpserts.insert(key.caseFolded) }
         }
     }
 

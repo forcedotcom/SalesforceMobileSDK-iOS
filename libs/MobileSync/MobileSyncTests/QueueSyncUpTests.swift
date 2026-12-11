@@ -497,6 +497,47 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
     }
 
+    private func assertAcceptedSurvivesNextRejection(lookup: [String: Any]) throws {
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(lookup) }
+        XCTAssertEqual(try runQueueSync(target: upsertTarget()).status, .failed)
+        XCTAssertEqual(try queueEntries().first?[SyncQueue.acceptedUnresolvedField] as? Bool, true)
+
+        RecordingQueueTarget.upsertCreates = true
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400, ["error": "bad"])) }
+        let sync = try runQueueSync(target: upsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(try queueEntries().count, 2, "the DELETE is kept")
+        XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
+    }
+
+    func test_givenAcceptedUpsertAndLookupHasNoId_whenRejectedNextRun_thenDeleteIntentSurvives() throws {
+        try assertAcceptedSurvivesNextRejection(lookup: [:])
+    }
+
+    func test_givenAcceptedUpsertAndLookupHasBlankId_whenRejectedNextRun_thenDeleteIntentSurvives() throws {
+        try assertAcceptedSurvivesNextRejection(lookup: ["id": " "])
+    }
+
+    func test_givenRejectedUpsertWithMissingDestination_whenLaterUpsertDiffersByCase_thenItWaits() throws {
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("first", extra: ["ExtId__c": "Acme"]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("second", extra: ["ExtId__c": "ACME"]))
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in call.fields["Name"] as? String == "first" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertFalse(RecordingQueueTarget.calls.contains { $0.fields["Name"] as? String == "second" }, "a newer write must not create what the older one would overwrite")
+        XCTAssertEqual(try queueEntries().count, 2)
+    }
+
     func test_givenEditsOnBothRowsOfAMergedRecord_whenSynced_thenSurvivingRowHasLatestEdit() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "001ABCDEFGHIJKL", type: "Account", fields: ["Name": "orig"])
         let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])

@@ -162,12 +162,17 @@ public class QueueSyncUpTarget: SyncUpTarget {
                 }
                 // The upsert was accepted: a failed lookup leaves its record unknown, which is not a rejection of the write.
                 // The failure is a transport one, so the sync stops with the entry (and a queued DELETE) kept for a retry
-                lookupIdOnServer(sobjectType, externalIdField: field, externalId: value, onComplete: onComplete, onFail: { error in
+                let unresolved: (NSError) -> Void = { error in
                     onFail(NSError(domain: QueueSyncUpTarget.unresolvedUpsertDomain, code: error.code, userInfo: [
                         NSLocalizedDescriptionKey: "Upsert accepted but the record could not be looked up: \(error.localizedDescription)",
                         NSUnderlyingErrorKey: error
                     ]))
-                })
+                }
+                lookupIdOnServer(sobjectType, externalIdField: field, externalId: value, onComplete: { answer in
+                    // A 2xx answer without a usable id is as unresolved as a failed lookup
+                    if let id = answer?[kCreatedId] as? String, QueueSyncUpTarget.isNonBlank(id) { return onComplete(answer) }
+                    unresolved(QueueSyncUpTarget.recordError("The lookup answer has no usable id"))
+                }, onFail: unresolved)
             }
             createOnServer(syncManager: syncManager, record: record, fieldlist: fieldlist, onComplete: complete, onFail: fail)
         case .update:
