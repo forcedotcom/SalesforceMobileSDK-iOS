@@ -57,6 +57,9 @@ public final class SyncQueue: NSObject {
     /// JSON and doubles). Written at write time, when the exact value is still known; the replay consults it only for the
     /// external id field. The values in `changes` are left untouched.
     static let impreciseFieldsField = "impreciseFields"
+    /// Set on a create whose external id value was a local id when it was written: the create stays a plain POST after
+    /// the local id is remapped to a server id.
+    static let plainCreateField = "plainCreate"
 
     /// Kind of change recorded by an entry.
     enum Kind: String {

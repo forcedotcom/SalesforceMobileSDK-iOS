@@ -543,6 +543,31 @@ public class QueueSyncUpTask: SFSyncTask {
         return existingSoups.contains(soupName)
     }
 
+    /// The soup entry id of the row of `id` or of its other form (15 / 18 characters), other than `excluding`.
+    private func equivalentRecordEntryId(_ transaction: SmartStore.Transaction, _ soupName: String, _ id: String, excluding: NSNumber) throws -> NSNumber? {
+        for candidate in QueueSyncUpTask.equivalentIds(id) {
+            if let found = try recordEntryId(transaction, soupName, candidate), found != excluding { return found }
+        }
+        return nil
+    }
+
+    /// `id` and its other form: the 15-character prefix of an 18-character id, or the 18-character form of a 15-character one.
+    static func equivalentIds(_ id: String) -> [String] {
+        if SyncTarget.isLocalId(id) { return [id] }
+        if id.count == 18 { return [id, String(id.prefix(15))] }
+        if id.count == 15, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+            let chars = Array(id)
+            let suffix = (0..<3).map { chunk -> Character in
+                var bits = 0
+                for i in 0..<5 where chars[chunk * 5 + i].isUppercase { bits |= 1 << i }
+                return alphabet[bits]
+            }
+            return [id, id + String(suffix)]
+        }
+        return [id]
+    }
+
     private func recordEntryId(_ transaction: SmartStore.Transaction, _ soupName: String, _ id: String) throws -> NSNumber? {
         return try transaction.lookupSoupEntryId(soupNamed: soupName, fieldPath: idField, fieldValue: id)
     }
@@ -629,14 +654,16 @@ public class QueueSyncUpTask: SFSyncTask {
         try rewritePendingEntries(transaction, from: localId, to: serverId, replayed: entry)
         if var record = try record(transaction, entry.soupName, localId) {
             var duplicate = false
+            var existingId = serverId
             // A row with the server id can already exist (sync down, or an upsert that updated an existing record):
             // it is replaced by the rewritten local row, which keeps the fields that the upsert did not touch
             if let localEntryId = try recordEntryId(transaction, entry.soupName, localId),
-               let existing = try recordEntryId(transaction, entry.soupName, serverId), existing != localEntryId {
-                if let cached = try self.record(transaction, entry.soupName, serverId) {
-                    for (name, value) in cached where record[name] == nil && !name.hasPrefix("_soup") && name != kSyncTargetLastError {
-                        record[name] = value
-                    }
+               let existing = try equivalentRecordEntryId(transaction, entry.soupName, serverId, excluding: localEntryId) {
+                // The row may hold the same record under its other (15 / 18 characters) form of the id
+                let cached = try transaction.retrieve(usingSoupEntryIds: [existing], fromSoupNamed: entry.soupName).first as? [String: Any]
+                existingId = cached?[idField] as? String ?? serverId
+                for (name, value) in cached ?? [:] where record[name] == nil && !name.hasPrefix("_soup") && name != kSyncTargetLastError {
+                    record[name] = value
                 }
                 try transaction.remove(entryIds: [existing], forSoupNamed: entry.soupName)
                 duplicate = true
@@ -645,8 +672,14 @@ public class QueueSyncUpTask: SFSyncTask {
             if duplicate {
                 // The later edits queued for the server record were made on the removed row: apply them, in queue
                 // order, over the surviving one
-                for later in try pendingEntries(transaction, entry.soupName, serverId) where later.kind == .update && later.sequence > entry.sequence {
+                for later in try pendingEntries(transaction, entry.soupName, existingId) where later.kind == .update && later.sequence > entry.sequence {
                     record.merge(later.changes) { _, new in new }
+                }
+                // The edits queued under the other form of the id now belong to the surviving row
+                if existingId != serverId {
+                    var moved = try pendingEntries(transaction, entry.soupName, existingId).map { $0.raw }
+                    for index in moved.indices { moved[index][SyncQueue.recordIdField] = serverId }
+                    if !moved.isEmpty { try upsert(transaction, moved, into: SyncQueue.soupName) }
                 }
             }
             // The entries of the record now carry the server id: they decide whether the record stays dirty
@@ -674,6 +707,7 @@ public class QueueSyncUpTask: SFSyncTask {
         // The changes are stored as JSON: the id is searched as it is serialized (quotes, backslashes and slashes escaped)
         let args: [Any] = [localId, localId, "%\(QueueSyncUpTask.jsonString(localId))%"]
         var rewritten: [[String: Any]] = []
+        let externalField = queueTarget?.externalIdFieldName()
         var page: UInt = 0
         while true {
             let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: args) as? [[Any]] ?? []
@@ -681,7 +715,12 @@ public class QueueSyncUpTask: SFSyncTask {
                 if let id = raw[SmartStore.soupEntryId] as? NSNumber, id == replayed.entryId { continue }
                 // The record id of an entry is only replaced in the soup of the replayed create
                 let own = (raw[SyncQueue.soupNameField] as? String) == replayed.soupName ? [localId: serverId] : [:]
-                if let mapped = QueueSyncUpTarget.remapped(raw, own: own, refs: [localId: serverId]) {
+                if var mapped = QueueSyncUpTarget.remapped(raw, own: own, refs: [localId: serverId]) {
+                    // A local id in the external id field means a plain create: the remapped value must not make it an upsert
+                    if raw[SyncQueue.kindField] as? String == SyncQueue.Kind.create.rawValue, let field = externalField,
+                       (raw[SyncQueue.changesField] as? [String: Any])?[field] as? String == localId {
+                        mapped[SyncQueue.plainCreateField] = true
+                    }
                     rewritten.append(mapped)
                 }
             }
