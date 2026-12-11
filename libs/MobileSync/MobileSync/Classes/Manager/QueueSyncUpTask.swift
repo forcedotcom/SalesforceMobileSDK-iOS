@@ -399,7 +399,25 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         if let key = upsertKey(of: entry), blockedUpserts.contains(key.caseFolded) { return true }
         if let parent = entry.parentRef, blockedIds.contains(QueueSyncUpTask.orderKey(parent)) { return true }
-        return entry.changes.values.contains { ($0 as? String).map { blockedIds.contains(QueueSyncUpTask.orderKey($0)) } ?? false }
+        if entry.changes.values.contains(where: { ($0 as? String).map { blockedIds.contains(QueueSyncUpTask.orderKey($0)) } ?? false }) { return true }
+        return assignsBlockedUpsertKey(entry)
+    }
+
+    /// An update that gives a blocked upsert's external id to its record, together with other fields, cannot be sent: the older
+    /// upsert would land on that record at the next run and overwrite those newer fields. (Alone, the key is harmless: later
+    /// entries of that record wait.)
+    private func assignsBlockedUpsertKey(_ entry: QueueEntry) -> Bool {
+        guard entry.kind == .update, entry.changes.count > 1, let type = entry.sobjectType,
+              let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = entry.changes[field] else { return false }
+        let value: String
+        if let string = raw as? String, QueueSyncUpTarget.isNonBlank(string), !SyncTarget.isLocalId(string) {
+            value = string
+        } else if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), let canonical = QueueSyncUpTarget.canonicalString(of: number) {
+            value = canonical
+        } else {
+            return false
+        }
+        return blockedUpserts.contains(UpsertKey(sobjectType: type, field: field, value: value).caseFolded)
     }
 
     private func hasAcceptedUnresolvedCreate(_ entry: QueueEntry) -> Bool {
@@ -477,7 +495,8 @@ public class QueueSyncUpTask: SFSyncTask {
         case .recordError(let error):
             return recordFailure(entry, error: error)
         case .unexpected(let error):
-            bumpAttempts(entry, error: error)
+            // The server accepted the create (2xx) but its answer has no usable id: the record may exist there
+            bumpAttempts(entry, error: error, acceptedUnresolved: entry.kind == .create)
             failSync(queueSync, failureMessage: "Unexpected answer for queue entry \(entry.sequence)", error: error)
             return false
         case .storeFailure(let error):

@@ -538,6 +538,33 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 2)
     }
 
+    func test_givenRejectedUpsertWithMissingDestination_whenCombinedUpdateAssignsItsKeyAndChangesOtherFields_thenUpdateWaits() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "accB", type: "Account", fields: ["Name": "b"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "accB", changes: ["ExtId__c": "X", "Name": "newer"])
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertFalse(RecordingQueueTarget.calls.contains { $0.method == "PATCH" }, "sent now, the retried upsert would overwrite its newer name")
+        XCTAssertEqual(try queueEntries().count, 2)
+    }
+
+    func test_givenPlainCreateAnswered2xxWithoutId_whenSynced_thenAcceptedMarkerPersisted() throws {
+        _ = try createAccount("acme")
+        RecordingQueueTarget.responder = { _ in .success([:]) }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().first?[SyncQueue.acceptedUnresolvedField] as? Bool, true)
+    }
+
     func test_givenEditsOnBothRowsOfAMergedRecord_whenSynced_thenSurvivingRowHasLatestEdit() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "001ABCDEFGHIJKL", type: "Account", fields: ["Name": "orig"])
         let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
