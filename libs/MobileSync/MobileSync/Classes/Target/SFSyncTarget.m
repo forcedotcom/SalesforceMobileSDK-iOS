@@ -148,8 +148,13 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     BOOL legacyOverride = [target methodForSelector:@selector(getIdsToSkip:soupName:)] != [SFSyncDownTarget instanceMethodForSelector:@selector(getIdsToSkip:soupName:)]
         && [target methodForSelector:@selector(getIdsToSkipInTransaction:soupName:error:)] == [SFSyncDownTarget instanceMethodForSelector:@selector(getIdsToSkipInTransaction:soupName:error:)];
     if (legacyOverride) {
+        // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction,
+        // and add the dirty records read in the transaction (covers edits made since)
+        NSSet *legacyIds = [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
         return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
-            return [[target getIdsToSkip:syncManager soupName:soupName] set];
+            NSSet *dirtyIds = [[target getDirtyRecordIdsInTransaction:transaction soupName:soupName idField:target.idFieldName error:error] set];
+            if (!dirtyIds) return nil;
+            return [legacyIds setByAddingObjectsFromSet:dirtyIds];
         };
     }
     return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {

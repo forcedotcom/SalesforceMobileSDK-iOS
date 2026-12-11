@@ -96,6 +96,15 @@ final class PolicySkipSyncDownTarget: StubSyncDownTarget {
     }
 }
 
+/// A custom target whose getIdsToSkip reads the store (calls super) and adds its own policy, without overriding the in-transaction variant.
+final class StoreBackedSkipSyncDownTarget: StubSyncDownTarget {
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
+        let ids = NSMutableOrderedSet(orderedSet: super.getIdsToSkip(syncManager, soupName: soupName))
+        ids.add("a1")
+        return ids
+    }
+}
+
 /// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
 final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
     override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
@@ -612,6 +621,21 @@ class QueueSyncDownTests: XCTestCase {
 
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "old", "the override of getIdsToSkip must still decide")
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
+    }
+
+    func test_givenStoreBackedGetIdsToSkipOverride_whenRecordEditedBeforeItsPageSaved_thenOwnPolicyAndLateEditBothKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a3", type: "Account", fields: ["Name": "old"])
+        StubSyncDownTarget.beforePage = { [self] index in
+            if index == 1 { try? edit(QueueSyncDownTests.accounts, "a2", "local2") }
+        }
+
+        try runSyncDown(StoreBackedSkipSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")], [serverAccount("a3", "server3")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "old", "the override's own policy applies")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "an edit made after the snapshot is still protected")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a3")), "server3")
     }
 
     func test_givenRecordEditedAfterSnapshotBeforeItsPageSaved_whenSyncDownOverwrite_thenServerVersionWinsAndEntryDropped() throws {
