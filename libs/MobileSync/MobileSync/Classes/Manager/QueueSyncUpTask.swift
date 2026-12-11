@@ -78,6 +78,8 @@ public class QueueSyncUpTask: SFSyncTask {
     /// (a write succeeded): they are looked up again before an edit of a record of their type is sent.
     private var deferredUpserts: [QueueEntry] = []
     private var staleUpserts = Set<NSNumber>()
+    /// Entry ids of `deferredUpserts` that are parked ones (a failed refresh lookup must not count an attempt on them)
+    private var parkedUpserts = Set<NSNumber>()
 
     struct UpsertKey: Hashable {
         let sobjectType: String
@@ -203,7 +205,7 @@ public class QueueSyncUpTask: SFSyncTask {
             if let stale = staleDeferredUpsert(matching: entry) {
                 staleUpserts.remove(stale.entryId)
                 let resume = index
-                return lookupDestination(stale, bump: true) { [self] destination in
+                return lookupDestination(stale, bump: !parkedUpserts.contains(stale.entryId)) { [self] destination in
                     if let type = stale.sobjectType { blockDestination(destination, type: type) }
                     replay(from: resume)
                 }
@@ -912,13 +914,39 @@ public class QueueSyncUpTask: SFSyncTask {
     /// server id (or on another soup's copy) is parked too. If the lookup is inconclusive the object type is blocked
     /// (conservative); a transport failure fails the sync.
     private func blockDestinations(of upserts: ArraySlice<QueueEntry>, then: @escaping () -> Void) {
-        guard let upsert = upserts.first else { return then() }
-        guard let type = upsert.sobjectType else { return blockDestinations(of: upserts.dropFirst(), then: then) }
-        lookupDestination(upsert, bump: false) { [self] destination in
-            if shouldStop() { return }
-            blockDestination(destination, type: type)
-            blockDestinations(of: upserts.dropFirst(), then: then)
+        // Looked up like a deferred upsert: a successful write may move its external id to another record, so the
+        // destination is looked up again before a later entry that could address it is sent
+        for upsert in upserts {
+            deferredUpserts.append(upsert)
+            parkedUpserts.insert(upsert.entryId)
         }
+        // Iterative: an answer that is already known (cached key) calls back synchronously, and a recursion through
+        // thousands of parked upserts sharing a key would overflow the stack
+        let items = Array(upserts)
+        var next = 0
+        var driving = false
+        func drive() {
+            if driving { return }
+            driving = true
+            while next < items.count {
+                let upsert = items[next]
+                next += 1
+                guard let type = upsert.sobjectType else { continue }
+                var answeredInline = true
+                var answered = false
+                lookupDestination(upsert, bump: false) { [self] destination in
+                    if shouldStop() { return }
+                    blockDestination(destination, type: type)
+                    answered = true
+                    if !answeredInline { driving = false; drive() }
+                }
+                answeredInline = false
+                if !answered { return }   // the answer comes later and resumes the loop
+            }
+            driving = false
+            then()
+        }
+        drive()
     }
 
     private var policy: QueuePermanentErrorPolicy { return queueTarget?.onPermanentError ?? .park }

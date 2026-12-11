@@ -2666,6 +2666,54 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
     }
 
+    func test_givenParkedUpsertWhoseKeyIsAcquiredByWriteOfThisRun_whenNewerEditOfTheNewOwner_thenParkedUpsertLookedUpAgainAndEditParked() throws {
+        let owner = "001A00000000002AAA"
+        let target = accountsUpsertTarget()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "X"]))
+        XCTAssertEqual(try runQueueSync(target: target, name: "q").status, .done)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+        // next run: a write gives X to another record, then a newer value is sent to that record
+        try seedServerRecord(QueueSyncUpTests.accounts, id: owner, type: "Account", fields: ["Name": "b"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: owner, changes: ["ExtId__c": "X"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: owner, changes: ["Name": "newer"])
+        var acquired = false
+        RecordingQueueTarget.lookupResponder = { _ in acquired ? .success(["id": owner]) : .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.method == "PATCH" { acquired = true }
+            return .success(nil)
+        }
+        let before = RecordingQueueTarget.calls.count
+
+        let second = try reSync(name: "q")
+
+        XCTAssertEqual(second.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.dropFirst(before).filter { $0.method == "PATCH" }.count, 1,
+                       "the newer edit must not be sent before the parked older upsert, which now lands on this record")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+    }
+
+    func test_givenThousandsOfParkedUpsertsSharingAKey_whenNextRunReplays_thenNoStackOverflow() throws {
+        let target = accountsUpsertTarget()
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        SyncQueue.setupQueueSoupIfNeeded(store)
+        var entries: [[String: Any]] = []
+        for i in 0..<5000 {
+            var entry = SyncQueue.buildEntry(sequence: i + 1, soupName: QueueSyncUpTests.accounts, recordId: "local_\(i)", sobjectType: "Account", kind: .create,
+                                             changes: ["Name": "n\(i)", "ExtId__c": "X"])
+            entry[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue
+            entries.append(entry)
+        }
+        entries.append(SyncQueue.buildEntry(sequence: 5001, soupName: QueueSyncUpTests.accounts, recordId: "local_last", sobjectType: "Account", kind: .create, changes: ["Name": "last"]))
+        _ = store.upsert(entries: entries, forSoupNamed: SyncQueue.soupName)
+
+        let sync = try runQueueSync(target: target, name: "q")
+
+        XCTAssertEqual(sync.status, .done)
+    }
+
     func test_givenParkedUpsertCreateAndInconclusiveLookup_whenNextRunReachesLaterUpdateOfSameType_thenUpdateParked() throws {
         let target = accountsUpsertTarget()
         RecordingQueueTarget.upsertCreates = false
