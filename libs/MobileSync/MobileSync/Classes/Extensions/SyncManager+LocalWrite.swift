@@ -298,7 +298,9 @@ extension SyncManager {
         return try usedInOtherSoups(transaction, id, soupName: soupName, otherSoups: otherSoups) != nil
     }
 
-    /// Where the id is used, if it is: by a record of another soup, or by a queue entry of another soup.
+    /// Where the id is used, if it is: by a record of another soup, or by a queue entry of any soup, this one included (its
+    /// row may be gone while the create is still queued: a replacement would be remapped with the old create).
+    /// The row of the soup itself is checked by the callers.
     private static func usedInOtherSoups(_ transaction: SmartStore.Transaction, _ id: String, soupName: String, otherSoups: [String]) throws -> String? {
         for other in otherSoups {
             if (try? transaction.lookupSoupEntryId(soupNamed: other, fieldPath: idField, fieldValue: id)) != nil {
@@ -306,11 +308,11 @@ extension SyncManager {
             }
         }
         let queue = SyncQueue.soupName
-        let smartSql = "SELECT COUNT(*) FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? AND {\(queue):\(SyncQueue.soupNameField)} != ?"
+        let smartSql = "SELECT COUNT(*) FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ?"
         if let spec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1),
-           let rows = try? transaction.query(using: spec, startingFromPageIndex: 0, whereArgs: [id, soupName]) as? [[Any]],
+           let rows = try? transaction.query(using: spec, startingFromPageIndex: 0, whereArgs: [id]) as? [[Any]],
            let count = (rows.first?.first as? NSNumber)?.intValue, count > 0 {
-            return "by a queue entry of another soup"
+            return "by a queue entry"
         }
         return nil
     }

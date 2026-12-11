@@ -43,6 +43,8 @@ struct QueueEntry {
     let parentRef: String?
     /// `changes` fields whose decimal value was not exact after persistence (see `SyncQueue.impreciseFieldsField`)
     let impreciseFields: [String]
+    /// The external id value was a local id when written (see `SyncQueue.plainCreateField`)
+    let plainCreate: Bool
 
     init?(_ raw: [String: Any]) {
         guard let entryId = raw[SmartStore.soupEntryId] as? NSNumber,
@@ -62,6 +64,7 @@ struct QueueEntry {
         self.attempts = (raw[SyncQueue.attemptsField] as? NSNumber)?.intValue ?? 0
         self.parentRef = raw[SyncQueue.parentRefField] as? String
         self.impreciseFields = raw[SyncQueue.impreciseFieldsField] as? [String] ?? []
+        self.plainCreate = raw[SyncQueue.plainCreateField] as? Bool ?? false
     }
 }
 
@@ -92,6 +95,8 @@ public class QueueSyncUpTarget: SyncUpTarget {
         // never keeps them, whatever the dict says. The properties are read-only, hence KVC.
         setValue(nil, forKey: "createFieldlist")
         setValue(nil, forKey: "updateFieldlist")
+        // The queue write API stores and looks records up under `Id`: replay must use the same field
+        idFieldName = kId
     }
 
     /// The queue target has no field lists (see `init(dict:)`): they are not persisted either.
@@ -155,7 +160,19 @@ public class QueueSyncUpTarget: SyncUpTarget {
                 guard let field = externalField, let value = externalId else {
                     return onComplete(response)
                 }
-                lookupIdOnServer(sobjectType, externalIdField: field, externalId: value, onComplete: onComplete, onFail: onFail)
+                // The upsert was accepted: a failed lookup leaves its record unknown, which is not a rejection of the write.
+                // The failure is a transport one, so the sync stops with the entry (and a queued DELETE) kept for a retry
+                let unresolved: (NSError) -> Void = { error in
+                    onFail(NSError(domain: QueueSyncUpTarget.unresolvedUpsertDomain, code: error.code, userInfo: [
+                        NSLocalizedDescriptionKey: "Upsert accepted but the record could not be looked up: \(error.localizedDescription)",
+                        NSUnderlyingErrorKey: error
+                    ]))
+                }
+                lookupIdOnServer(sobjectType, externalIdField: field, externalId: value, onComplete: { answer in
+                    // A 2xx answer without a usable id is as unresolved as a failed lookup
+                    if let id = answer?[kCreatedId] as? String, QueueSyncUpTarget.isNonBlank(id) { return onComplete(answer) }
+                    unresolved(QueueSyncUpTarget.recordError("The lookup answer has no usable id"))
+                }, onFail: unresolved)
             }
             createOnServer(syncManager: syncManager, record: record, fieldlist: fieldlist, onComplete: complete, onFail: fail)
         case .update:
@@ -223,7 +240,7 @@ public class QueueSyncUpTarget: SyncUpTarget {
     /// The one validation of the external id value of a create. It decides the request, the body, the id lookup,
     /// the destination lookup, the cache key and the deferral.
     func externalIdValue(of entry: QueueEntry) -> ExternalIdValue {
-        guard let field = upsertField(of: entry), let value = entry.changes[field], !(value is NSNull) else { return .none }
+        guard !entry.plainCreate, let field = upsertField(of: entry), let value = entry.changes[field], !(value is NSNull) else { return .none }
         if let string = value as? String {
             return QueueSyncUpTarget.isNonBlank(string) && !SyncTarget.isLocalId(string) ? .key(string) : .none
         }
@@ -293,7 +310,7 @@ public class QueueSyncUpTarget: SyncUpTarget {
     }
 
     /// The external id field name of the target, if it has one.
-    private func externalIdFieldName() -> String? {
+    func externalIdFieldName() -> String? {
         guard let field = value(forKey: "externalIdFieldName") as? String, !field.isEmpty else { return nil }
         return field
     }
@@ -314,6 +331,9 @@ public class QueueSyncUpTarget: SyncUpTarget {
 
     /// Domain of the HTTP errors of the REST client; `code` is the HTTP status.
     private static var restErrorDomain: String { return SFRestErrorDomain }
+
+    /// Domain of the error of an accepted upsert whose record could not be identified (a transport error: see `isTransportError`)
+    static let unresolvedUpsertDomain = "com.salesforce.mobilesync.queue.unresolvedUpsert"
 
     static func recordError(_ message: String) -> NSError {
         return NSError(domain: kSFMobileSyncErrorDomain, code: LocalWriteError.invalidRecord.rawValue, userInfo: [NSLocalizedDescriptionKey: message])
