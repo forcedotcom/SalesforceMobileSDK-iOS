@@ -23,6 +23,7 @@
  */
 
 #import "SFSyncDownTask.h"
+#import "SFSyncTarget+Internal.h"
 
 @implementation SFSyncDownTask
 
@@ -78,7 +79,15 @@
             NSArray* recordsToSave = idsToSkip && idsToSkip.count > 0 ? [strongSelf  removeWithIds:records idsToSkip:idsToSkip idField:target.idFieldName] : records;
             
             // Save to smartstore.
-            [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId];
+            // The merge mode reaches the target's (possibly overridden) cleanAndSaveRecordsToLocalStore:...syncId: through the entry point below.
+            // With leave-if-changed, the dirty records are evaluated again in the transaction of the save: the snapshot above does not see a record edited since
+            [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId mergeMode:mergeMode];
+            if (target.saveError) {
+                // The save (and the removal of the queue entries) was rolled back: fail rather than report records as synced
+                [strongSelf failSync:sync failureMessage:@"Saving the records in the local store failed" error:target.saveError];
+                continueFetchBlockRecurse = nil;
+                return;
+            }
             long long maxTimeStampRecords = [target getLatestModificationTimeStamp:records];
             if (maxTimeStampRecords >= 0) newMaxTimeStamp = maxTimeStampRecords > newMaxTimeStamp ? maxTimeStampRecords : newMaxTimeStamp;
             countFetched += records.count;

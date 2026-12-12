@@ -161,6 +161,10 @@ ABSTRACT_METHOD
     return [self getDirtyRecordIds:syncManager soupName:soupName idField:self.idFieldName];
 }
 
+- (NSOrderedSet*) getIdsToSkipInTransaction:(SFSmartStoreTransaction*)transaction soupName:(NSString*)soupName error:(NSError**)error {
+    return [self getDirtyRecordIdsInTransaction:transaction soupName:soupName idField:self.idFieldName error:error];
+}
+
 
 #pragma mark - String to/from enum for query type
 

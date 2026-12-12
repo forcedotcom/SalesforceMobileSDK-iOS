@@ -22,6 +22,9 @@
  WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#import <Foundation/Foundation.h>
+#import <MobileSync/SFSyncState.h>
+
 NS_ASSUME_NONNULL_BEGIN
 
 @class SFMobileSyncSyncManager;
@@ -75,6 +78,21 @@ extern NSString * const kSyncTargetLastError;
  * @param syncId The sync id
  */
 - (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId NS_SWIFT_NAME(cleanAndSaveRecordsToLocalStore(syncManager:soupName:records:syncId:));
+
+/**
+ * Save records in local store (marked as clean), as a sync down with the given merge mode does.
+ * With merge mode leave-if-changed, records that are dirty (see getIdsToSkip) at the time of the save are left alone, with
+ * their queue entries: the check is made in the transaction that saves the records, so a record edited after the sync down
+ * started (but before its page was saved) is not overwritten. With overwrite, same as the method without merge mode.
+ * This is the entry point used by sync downs. It calls cleanAndSaveRecordsToLocalStore:soupName:records:syncId:, which is the method
+ * to override to customize how a page is saved (the merge mode applies to the default save and to the built-in targets that override it).
+ * @param syncManager The sync manager
+ * @param soupName The soup
+ * @param records The records to save
+ * @param syncId The sync id
+ * @param mergeMode The merge mode of the sync down
+ */
+- (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode NS_SWIFT_NAME(cleanAndSaveRecordsToLocalStore(syncManager:soupName:records:syncId:mergeMode:));
 
 /**
  * @param record The record

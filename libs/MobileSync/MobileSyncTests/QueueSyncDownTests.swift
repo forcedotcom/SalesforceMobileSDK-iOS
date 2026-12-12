@@ -1,0 +1,749 @@
+//
+//  QueueSyncDownTests.swift
+//  MobileSync
+//
+//  Copyright (c) 2026-present, salesforce.com, inc. All rights reserved.
+// 
+//  Redistribution and use of this software in source and binary forms, with or without modification,
+//  are permitted provided that the following conditions are met:
+//  * Redistributions of source code must retain the above copyright notice, this list of conditions
+//  and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright notice, this list of
+//  conditions and the following disclaimer in the documentation and/or other materials provided
+//  with the distribution.
+//  * Neither the name of salesforce.com, inc. nor the names of its contributors may be used to
+//  endorse or promote products derived from this software without specific prior written
+//  permission of salesforce.com, inc.
+// 
+//  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+//  IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+//  FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+//  CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+//  DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+//  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY
+
+import XCTest
+@testable import MobileSync
+import SalesforceSDKCore
+import SmartStore
+
+/// Sync down target that serves canned pages of records (no network).
+class StubSyncDownTarget: SyncDownTarget {
+    var pages: [[[String: Any]]] = []
+    private var position = 0
+    /// Called with the page index before the page is served (so before it is saved). Static: the sync rebuilds the target.
+    static var beforePage: ((Int) -> Void)?
+
+    override init() {
+        super.init()
+        queryType = .custom
+    }
+
+    // The sync rebuilds its target from the dictionary: the pages travel in it.
+    override init(dict: [AnyHashable: Any]) {
+        super.init(dict: dict)
+        queryType = .custom
+        pages = (dict["pages"] as? [[[String: Any]]]) ?? []
+    }
+
+    override func asDict() -> NSMutableDictionary {
+        let dict: NSMutableDictionary = super.asDict()
+        dict["pages"] = pages
+        return dict
+    }
+
+    convenience init(pages: [[[String: Any]]], idFieldName: String? = nil) {
+        self.init()
+        self.pages = pages
+        if let idFieldName = idFieldName { self.idFieldName = idFieldName }
+    }
+
+    override func startFetch(syncManager: SyncManager, maxTimeStamp: Int64, onFail: @escaping SyncDownErrorBlock, onComplete: @escaping SyncDownCompletionBlock) {
+        position = 0
+        totalSize = UInt(pages.reduce(0) { $0 + $1.count })
+        serveNextPage(onComplete)
+    }
+
+    override func continueFetch(syncManager: SyncManager, onFail: @escaping SyncDownErrorBlock, onComplete: SyncDownCompletionBlock? = nil) {
+        serveNextPage(onComplete)
+    }
+
+    private func serveNextPage(_ onComplete: SyncDownCompletionBlock?) {
+        guard position < pages.count else { onComplete?(nil); return }
+        StubSyncDownTarget.beforePage?(position)
+        let page = pages[position]
+        position += 1
+        onComplete?(page)
+    }
+}
+
+/// A custom target written against the original API: it only overrides the 4-argument save (here it routes a page by dropping one record).
+final class LegacySaveSyncDownTarget: StubSyncDownTarget {
+    static var saveCalls = 0
+
+    override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
+        LegacySaveSyncDownTarget.saveCalls += 1
+        let routed = records.filter { ($0 as? [String: Any])?["Id"] as? String != "dropped" }
+        super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: routed, syncId: syncId)
+    }
+}
+
+/// A custom target written against the original API: it overrides getIdsToSkip (its own policy: never overwrite "a1") but not the in-transaction variant.
+final class PolicySkipSyncDownTarget: StubSyncDownTarget {
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
+        return NSOrderedSet(object: "a1")
+    }
+}
+
+/// A custom target whose getIdsToSkip reads the store (calls super) and adds its own policy, without overriding the in-transaction variant.
+final class StoreBackedSkipSyncDownTarget: StubSyncDownTarget {
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
+        let ids = NSMutableOrderedSet(orderedSet: super.getIdsToSkip(syncManager, soupName: soupName))
+        ids.add("a1")
+        return ids
+    }
+}
+
+/// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
+final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
+    override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: records, syncId: syncId)
+            done.signal()
+        }
+        done.wait()
+    }
+}
+
+/// Parent-children sync down target that serves canned record trees (no network).
+final class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
+    var trees: [[String: Any]] = []
+    private var served = false
+    /// Called before the trees are served (so before they are saved). Static: the sync rebuilds the target.
+    static var beforeServe: (() -> Void)?
+
+    // The sync rebuilds its target from the dictionary: the trees travel in it.
+    override init(dict: [AnyHashable: Any]) {
+        super.init(dict: dict)
+        trees = (dict["trees"] as? [[String: Any]]) ?? []
+    }
+
+    override func asDict() -> NSMutableDictionary {
+        let dict: NSMutableDictionary = super.asDict()
+        dict["trees"] = trees
+        return dict
+    }
+
+    override func startFetch(syncManager: SyncManager, maxTimeStamp: Int64, onFail: @escaping SyncDownErrorBlock, onComplete: @escaping SyncDownCompletionBlock) {
+        served = false
+        totalSize = UInt(trees.count)
+        serve(onComplete)
+    }
+
+    override func continueFetch(syncManager: SyncManager, onFail: @escaping SyncDownErrorBlock, onComplete: SyncDownCompletionBlock? = nil) {
+        serve(onComplete)
+    }
+
+    private func serve(_ onComplete: SyncDownCompletionBlock?) {
+        if served { onComplete?(nil); return }
+        served = true
+        StubParentChildrenSyncDownTarget.beforeServe?()
+        onComplete?(trees)
+    }
+}
+
+/// Network-free tests of the queue consistency of sync down: records overwritten by a sync down lose their queue entries.
+class QueueSyncDownTests: XCTestCase {
+    private static let storeName = "QueueSyncDownTests"
+    private static let accounts = "accounts"
+    private static let contacts = "contacts"
+    private static let custom = "customs"
+
+    private var store: SmartStore!
+    private var syncManager: SyncManager!
+
+    override func setUpWithError() throws {
+        RecordingQueueTarget.reset()
+        SmartStore.removeSharedGlobal(withName: QueueSyncDownTests.storeName)
+        store = try XCTUnwrap(SmartStore.sharedGlobal(withName: QueueSyncDownTests.storeName))
+        try registerRecordSoup(QueueSyncDownTests.accounts)
+        try registerRecordSoup(QueueSyncDownTests.contacts, extraPaths: ["AccountId"])
+        try registerRecordSoup(QueueSyncDownTests.custom, idPath: "ExtId")
+        syncManager = try XCTUnwrap(SyncManager.sharedInstance(store: store))
+    }
+
+    override func tearDown() {
+        StubSyncDownTarget.beforePage = nil
+        StubParentChildrenSyncDownTarget.beforeServe = nil
+        SyncManager.removeSharedInstance(store: store)
+        SmartStore.removeSharedGlobal(withName: QueueSyncDownTests.storeName)
+        RecordingQueueTarget.reset()
+        super.tearDown()
+    }
+
+    // MARK: helpers
+
+    private func registerRecordSoup(_ soupName: String, idPath: String = "Id", extraPaths: [String] = []) throws {
+        let paths = [idPath, "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] + extraPaths
+        let indices = paths.compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: soupName, withIndices: indices)
+    }
+
+    private func allRecords(_ soupName: String) throws -> [[String: Any]] {
+        let querySpec = try XCTUnwrap(QuerySpec.buildAllQuerySpec(soupName: soupName, orderPath: SmartStore.soupEntryId, order: .ascending, pageSize: 1000))
+        return try XCTUnwrap(store.query(using: querySpec, startingFromPageIndex: 0) as? [[String: Any]])
+    }
+
+    private func record(_ soupName: String, _ id: String, idField: String = "Id") throws -> [String: Any]? {
+        return try allRecords(soupName).first { $0[idField] as? String == id }
+    }
+
+    private func queueEntries() throws -> [[String: Any]] {
+        return try allRecords(SyncQueue.soupName).sorted { ($0["sequence"] as? Int ?? 0) < ($1["sequence"] as? Int ?? 0) }
+    }
+
+    /// "soup/recordId/kind/status" of each entry, in sequence order.
+    private func entryLabels() throws -> [String] {
+        return try queueEntries().map { "\($0["soupName"] as? String ?? "?")/\($0["recordId"] as? String ?? "?")/\($0["kind"] as? String ?? "?")/\($0["status"] as? String ?? "?")" }
+    }
+
+    @discardableResult
+    private func seedServerRecord(_ soupName: String, id: String, type: String, idField: String = "Id", fields: [String: Any] = [:]) throws -> [String: Any] {
+        var record = fields
+        record[idField] = id
+        record["attributes"] = ["type": type]
+        for name in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] {
+            record[name] = false
+        }
+        return try XCTUnwrap(store.upsert(entries: [record], forSoupNamed: soupName).first as? [String: Any])
+    }
+
+    /// A record as the server sends it.
+    private func serverAccount(_ id: String, _ name: String, idField: String = "Id") -> [String: Any] {
+        return [idField: id, "Name": name, "attributes": ["type": "Account"]]
+    }
+
+    private func edit(_ soupName: String, _ id: String, _ name: String) throws {
+        try syncManager.updateLocal(soupName: soupName, id: id, changes: ["Name": name])
+    }
+
+    private func parkAll() throws {
+        let ids = try queueEntries().compactMap { $0[SmartStore.soupEntryId] as? NSNumber }
+        try store.performTransaction { transaction in
+            do { try SyncQueue.park(entryIds: ids, in: transaction) } catch { transaction.fail(with: error as NSError) }
+        }
+    }
+
+    private func isClean(_ record: [String: Any]?) -> Bool {
+        return [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].allSatisfy { (record?[$0] as? NSNumber)?.boolValue == false }
+    }
+
+    private func name(_ record: [String: Any]?) -> String? {
+        return record?["Name"] as? String
+    }
+
+    @discardableResult
+    private func runSyncDown(_ target: SyncDownTarget, soupName: String = QueueSyncDownTests.accounts, mergeMode: SyncMergeMode, file: StaticString = #filePath, line: UInt = #line) throws -> SyncState {
+        let expectation = self.expectation(description: "sync down finished")
+        var finished = false
+        let options = SyncOptions.newSyncOptions(forSyncDown: mergeMode)
+        let started = try syncManager.syncDown(target: target, options: options, soupName: soupName, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+        let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started, file: file, line: line).syncId)), file: file, line: line)
+        XCTAssertEqual(sync.status, .done, file: file, line: line)
+        return sync
+    }
+
+    // MARK: AC17 overwrite
+
+    func test_givenPendingAndParkedEntries_whenSyncDownOverwrite_thenRecordOverwrittenAndItsEntriesDropped() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old1"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old2"])
+        try edit(QueueSyncDownTests.accounts, "a1", "local1")
+        try edit(QueueSyncDownTests.accounts, "a2", "local2")
+        try edit(QueueSyncDownTests.accounts, "a1", "local1b")
+        // the first two entries are parked, the last one stays pending
+        let firstTwo = try queueEntries().prefix(2).compactMap { $0[SmartStore.soupEntryId] as? NSNumber }
+        try store.performTransaction { transaction in
+            do { try SyncQueue.park(entryIds: Array(firstTwo), in: transaction) } catch { transaction.fail(with: error as NSError) }
+        }
+        XCTAssertEqual(try entryLabels(), ["accounts/a1/UPDATE/PARKED", "accounts/a2/UPDATE/PARKED", "accounts/a1/UPDATE/PENDING"])
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server1")]]), mergeMode: .overwrite)
+
+        let a1 = try record(QueueSyncDownTests.accounts, "a1")
+        XCTAssertEqual(name(a1), "server1")
+        XCTAssertTrue(isClean(a1))
+        XCTAssertEqual(try entryLabels(), ["accounts/a2/UPDATE/PARKED"], "only the entries of the saved record are dropped")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2")
+    }
+
+    // MARK: AC18 leave if changed
+
+    func test_givenDirtyRecordWithEntry_whenSyncDownLeaveIfChanged_thenRecordAndEntryKeptAndCleanRecordSaved() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "dirty", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "clean", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "dirty", "local")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("dirty", "server"), serverAccount("clean", "server")]]), mergeMode: .leaveIfChanged)
+
+        let dirty = try record(QueueSyncDownTests.accounts, "dirty")
+        XCTAssertEqual(name(dirty), "local")
+        XCTAssertFalse(isClean(dirty))
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "clean")), "server")
+        XCTAssertEqual(try entryLabels(), ["accounts/dirty/UPDATE/PENDING"])
+    }
+
+    func test_givenDirtyRecordWithParkedEntry_whenSyncDownLeaveIfChanged_thenEntryKeptParked() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "dirty", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "dirty", "local")
+        try parkAll()
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("dirty", "server")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "dirty")), "local")
+        XCTAssertEqual(try entryLabels(), ["accounts/dirty/UPDATE/PARKED"])
+    }
+
+    // MARK: AC19 pending delete
+
+    func test_givenPendingDeleteEntry_whenSyncDownOverwrite_thenRecordUndeletedAndEntryDropped() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try syncManager.deleteLocal(soupName: QueueSyncDownTests.accounts, id: "a1")
+        XCTAssertEqual(try entryLabels(), ["accounts/a1/DELETE/PENDING"])
+        XCTAssertEqual((try record(QueueSyncDownTests.accounts, "a1")?[kSyncTargetLocallyDeleted] as? NSNumber)?.boolValue, true)
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server")]]), mergeMode: .overwrite)
+
+        let a1 = try record(QueueSyncDownTests.accounts, "a1")
+        XCTAssertEqual(name(a1), "server")
+        XCTAssertTrue(isClean(a1))
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenPendingDeleteEntry_whenSyncDownLeaveIfChanged_thenRecordAndEntryKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try syncManager.deleteLocal(soupName: QueueSyncDownTests.accounts, id: "a1")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual((try record(QueueSyncDownTests.accounts, "a1")?[kSyncTargetLocallyDeleted] as? NSNumber)?.boolValue, true)
+        XCTAssertEqual(try entryLabels(), ["accounts/a1/DELETE/PENDING"])
+    }
+
+    // MARK: AC20 parent-children and briefcase
+
+    private func parentChildrenTarget(trees: [[String: Any]]) throws -> StubParentChildrenSyncDownTarget {
+        let parentInfo = ParentInfo.new(withSObjectType: "Account", soupName: QueueSyncDownTests.accounts)
+        let childrenInfo = ChildrenInfo.new(withSObjectType: "Contact", sobjectTypePlural: "Contacts", soupName: QueueSyncDownTests.contacts, parentIdFieldName: "AccountId")
+        // the factory of the real target builds the real class: the stub is built from its dictionary
+        let real = ParentChildrenSyncDownTarget.newSyncTarget(with: parentInfo, parentFieldlist: ["Name"], parentSoqlFilter: "", childrenInfo: childrenInfo, childrenFieldlist: ["Name"], relationshipType: RelationshipType.relationpshipLookup)
+        var dict = try XCTUnwrap(real.asDict() as? [AnyHashable: Any])
+        dict["trees"] = trees
+        return StubParentChildrenSyncDownTarget(dict: dict)
+    }
+
+    private func tree(_ id: String, _ children: [String]) -> [String: Any] {
+        var tree = serverAccount(id, "serverParent")
+        tree["Contacts"] = children.map { ["Id": $0, "Name": "serverChild", "attributes": ["type": "Contact"]] as [String: Any] }
+        return tree
+    }
+
+    func test_givenEntriesOfParentAndChildren_whenParentChildrenSyncDownOverwrite_thenEntriesDroppedInTheirSoups() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p2", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c2", type: "Contact", fields: ["Name": "old", "AccountId": "p2"])
+        try edit(QueueSyncDownTests.accounts, "p1", "localP1")
+        try edit(QueueSyncDownTests.contacts, "c1", "localC1")
+        try edit(QueueSyncDownTests.accounts, "p2", "localP2")
+        try edit(QueueSyncDownTests.contacts, "c2", "localC2")
+        // same id as the child in the parent soup: must not be matched by the contacts drop
+        try edit(QueueSyncDownTests.accounts, "p2", "localP2b")
+
+        try runSyncDown(try parentChildrenTarget(trees: [tree("p1", ["c1"])]), mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "serverParent")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "serverChild")
+        XCTAssertEqual(try entryLabels(), ["accounts/p2/UPDATE/PENDING", "contacts/c2/UPDATE/PENDING", "accounts/p2/UPDATE/PENDING"])
+    }
+
+    func test_givenDirtyChild_whenParentChildrenSyncDownLeaveIfChanged_thenParentChildrenAndEntriesKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p2", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c2", type: "Contact", fields: ["Name": "old", "AccountId": "p2"])
+        try edit(QueueSyncDownTests.contacts, "c1", "localC1")
+
+        try runSyncDown(try parentChildrenTarget(trees: [tree("p1", ["c1"]), tree("p2", ["c2"])]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "localC1", "a dirty child protects its tree")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "old")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p2")), "serverParent")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c2")), "serverChild")
+        XCTAssertEqual(try entryLabels(), ["contacts/c1/UPDATE/PENDING"])
+    }
+
+    func test_givenEntriesInTwoSoups_whenBriefcaseSaveOfBothSoups_thenEntriesDroppedPerSoup() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c2", type: "Contact", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "localA1")
+        try edit(QueueSyncDownTests.contacts, "c1", "localC1")
+        try edit(QueueSyncDownTests.contacts, "c2", "localC2")
+        let accountInfo = BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])
+        let contactInfo = BriefcaseObjectInfo(soupName: QueueSyncDownTests.contacts, sobjectType: "Contact", fieldlist: ["Name"])
+        let target = BriefcaseSyncDownTarget(infos: [accountInfo, contactInfo])
+        let records: [[String: Any]] = [serverAccount("a1", "serverA1"),
+                                        ["Id": "c1", "Name": "serverC1", "attributes": ["type": "Contact"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, records: records, syncId: NSNumber(value: 1))
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "serverA1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "serverC1")
+        XCTAssertEqual(try entryLabels(), ["contacts/c2/UPDATE/PENDING"])
+    }
+
+    func test_givenDirtyRecordInSecondSoup_whenBriefcaseLeaveIfChangedSavesPage_thenDirtyEntryKeptAndSavedRecordEntryDropped() throws {
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c3", type: "Contact", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.contacts, "c1", "localC1")
+        // stale entry of a clean record (e.g. left by a crash between a save and the drop)
+        _ = try store.upsert(entries: [SyncQueue.buildEntry(sequence: 50, soupName: QueueSyncDownTests.contacts, recordId: "c3", sobjectType: "Contact", kind: .update, changes: ["Name": "n"])], forSoupNamed: SyncQueue.soupName)
+        let accountInfo = BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])
+        let contactInfo = BriefcaseObjectInfo(soupName: QueueSyncDownTests.contacts, sobjectType: "Contact", fieldlist: ["Name"])
+        let target = BriefcaseSyncDownTarget(infos: [accountInfo, contactInfo])
+        // leave-if-changed removes the ids to skip before saving
+        let toSkip = target.getIdsToSkip(syncManager, soupName: QueueSyncDownTests.contacts)
+        XCTAssertTrue(toSkip.contains("c1"))
+        XCTAssertFalse(toSkip.contains("c3"))
+        let page: [[String: Any]] = [["Id": "c1", "Name": "serverC1", "attributes": ["type": "Contact"]],
+                                     ["Id": "c3", "Name": "serverC3", "attributes": ["type": "Contact"]]]
+        let toSave = page.filter { !toSkip.contains($0["Id"] as Any) }
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.contacts, records: toSave, syncId: NSNumber(value: 1))
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "localC1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c3")), "serverC3")
+        XCTAssertEqual(try entryLabels(), ["contacts/c1/UPDATE/PENDING"])
+    }
+
+    // MARK: AC21 other soup
+
+    func test_givenSameRecordIdInAnotherSoup_whenSyncDownOverwrite_thenOtherSoupEntryKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "same", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "same", type: "Contact", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "same", "localA")
+        try edit(QueueSyncDownTests.contacts, "same", "localC")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("same", "server")]]), mergeMode: .overwrite)
+
+        XCTAssertEqual(try entryLabels(), ["contacts/same/UPDATE/PENDING"])
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "same")), "localC")
+    }
+
+    // MARK: AC22 no queue soup
+
+    func test_givenStoreWithoutQueueSoup_whenSyncDown_thenRecordsSavedAndNoQueueSoupCreated() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        store.removeSoup(SyncQueue.soupName)
+        XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName))
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server"), serverAccount("a2", "server2")]]), mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
+        XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName), "sync down does not create the queue soup")
+    }
+
+    // MARK: AC23 more than a chunk
+
+    func test_givenMoreIdsThanChunk_whenSyncDownOverwrite_thenAllEntriesDropped() throws {
+        let count = SyncQueue.dropChunkSize + 120
+        let ids = (0..<count).map { "bulk\($0)" }
+        let seeded = ids.map { id -> [String: Any] in
+            var record: [String: Any] = ["Id": id, "Name": "old", "attributes": ["type": "Account"]]
+            for name in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] { record[name] = false }
+            return record
+        }
+        _ = try store.upsert(entries: seeded, forSoupNamed: QueueSyncDownTests.accounts)
+        let entries = ids.enumerated().map { SyncQueue.buildEntry(sequence: $0.offset + 1, soupName: QueueSyncDownTests.accounts, recordId: $0.element, sobjectType: "Account", kind: .update, changes: ["Name": "n"]) }
+        _ = try store.upsert(entries: entries + [SyncQueue.buildEntry(sequence: count + 1, soupName: QueueSyncDownTests.accounts, recordId: "kept", sobjectType: "Account", kind: .update, changes: ["Name": "n"])], forSoupNamed: SyncQueue.soupName)
+
+        try runSyncDown(StubSyncDownTarget(pages: [ids.map { serverAccount($0, "server") }]), mergeMode: .overwrite)
+
+        XCTAssertEqual(try entryLabels(), ["accounts/kept/UPDATE/PENDING"])
+    }
+
+    // MARK: ids with quotes, custom id field
+
+    func test_givenQuotedIdAndCustomIdField_whenSyncDownOverwrite_thenEntriesDropped() throws {
+        let quoted = "o'neil\"; DROP--"
+        try seedServerRecord(QueueSyncDownTests.accounts, id: quoted, type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.custom, id: "x1", type: "Custom__c", idField: "ExtId", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.custom, id: "x2", type: "Custom__c", idField: "ExtId", fields: ["Name": "old"])
+        try syncManager.updateLocal(soupName: QueueSyncDownTests.accounts, id: quoted, changes: ["Name": "local"])
+        let customEntries = ["x1", "x2"].enumerated().map { SyncQueue.buildEntry(sequence: 10 + $0.offset, soupName: QueueSyncDownTests.custom, recordId: $0.element, sobjectType: "Custom__c", kind: .update, changes: ["Name": "n"]) }
+        _ = try store.upsert(entries: customEntries, forSoupNamed: SyncQueue.soupName)
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount(quoted, "server")]]), mergeMode: .overwrite)
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("x1", "server", idField: "ExtId")]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom, mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, quoted)), "server")
+        XCTAssertEqual(try entryLabels(), ["customs/x2/UPDATE/PENDING"])
+    }
+
+    // MARK: AC24 ghosts
+
+    func test_givenDirtyRecordWithEntryAndCleanGhost_whenCleanGhosts_thenOnlyCleanGhostDeleted() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "dirty", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "ghost", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "dirty", "local")
+        let target = try XCTUnwrap(TestSyncDownTarget(prefix: "remote", numberOfRecords: 1, numberOfRecordsPerPage: 1, sleepPerFetch: 0))
+        let expectation = self.expectation(description: "ghosts cleaned")
+
+        target.cleanGhosts(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, syncId: NSNumber(value: 1), onFail: { _ in XCTFail("clean ghosts failed"); expectation.fulfill() }, onComplete: { _ in expectation.fulfill() })
+        wait(for: [expectation], timeout: 30)
+
+        XCTAssertNil(try record(QueueSyncDownTests.accounts, "ghost"))
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "dirty")), "local")
+        XCTAssertEqual(try entryLabels(), ["accounts/dirty/UPDATE/PENDING"])
+    }
+
+    // MARK: AC25 stale list in a running replay
+
+    func test_givenReplayRunning_whenSyncDownOverwritesLaterRecord_thenReplaySkipsDroppedEntry() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "local1")
+        try edit(QueueSyncDownTests.accounts, "a2", "local2")
+        // the entry list of the replay is read at the start: a2 is dropped while a1 is being sent
+        let target = StubSyncDownTarget()
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.objectId == "a1" {
+                target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, records: [serverAccount("a2", "server2")], syncId: NSNumber(value: 1))
+            }
+        }
+        let expectation = self.expectation(description: "queue sync finished")
+        var finished = false
+        let started = try syncManager.syncUp(target: RecordingQueueTarget(), options: SyncOptions.newSyncOptions(forSyncUp: [], mergeMode: .overwrite), soupName: SyncQueue.soupName, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+
+        let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.map { $0.label }, ["PATCH Account/a1"], "the dropped entry is skipped: no request for a2")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    // MARK: edit during sync down
+
+    func test_givenRecordEditedBetweenPages_whenSyncDownOverwrite_thenLaterPageOverwritesEditAndDropsEntry() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        let target = StubSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")]])
+        // the user edits a2 before the second page is saved
+        try edit(QueueSyncDownTests.accounts, "a2", "local2")
+
+        try runSyncDown(target, mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
+        XCTAssertEqual(try queueEntries().count, 0, "overwrite wins: record and entry are consistent")
+    }
+
+    // MARK: edit during a sync down (LEAVE_IF_CHANGED re-checks inside the save transaction)
+
+    func test_givenRecordEditedAfterSnapshotBeforeItsPageSaved_whenSyncDownLeaveIfChanged_thenEditAndEntryKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        StubSyncDownTarget.beforePage = { [self] index in
+            // the snapshot of the dirty ids was taken before the first page: the user edits a2 before its page is saved
+            if index == 1 { try? edit(QueueSyncDownTests.accounts, "a2", "local2") }
+        }
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1", "the clean record is saved")
+        let a2 = try record(QueueSyncDownTests.accounts, "a2")
+        XCTAssertEqual(name(a2), "local2", "the edit made during the sync down is not overwritten")
+        XCTAssertFalse(isClean(a2))
+        XCTAssertEqual(try entryLabels(), ["accounts/a2/UPDATE/PENDING"], "and its entry is still there to replay")
+    }
+
+    func test_givenTargetOverridingOnlyTheOriginalSave_whenSyncDownInEitherMergeMode_thenItsOverrideIsUsed() throws {
+        for mode in [SyncMergeMode.overwrite, .leaveIfChanged] {
+            LegacySaveSyncDownTarget.saveCalls = 0
+            try store.clearSoup(QueueSyncDownTests.accounts)
+            try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+
+            try runSyncDown(LegacySaveSyncDownTarget(pages: [[serverAccount("a1", "server1"), serverAccount("dropped", "x")]]), mergeMode: mode)
+
+            XCTAssertEqual(LegacySaveSyncDownTarget.saveCalls, 1, "\(mode)")
+            XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1", "\(mode)")
+            XCTAssertNil(try record(QueueSyncDownTests.accounts, "dropped"), "the override's routing must apply (\(mode))")
+        }
+    }
+
+    func test_givenOverrideHandingTheSaveToAnotherThread_whenSyncDownLeaveIfChanged_thenLocalEditKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        StubSyncDownTarget.beforePage = { [self] index in
+            if index == 1 { try? edit(QueueSyncDownTests.accounts, "a2", "local2") }
+        }
+
+        try runSyncDown(CrossThreadSaveSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "the merge mode must follow the save to the other thread")
+        XCTAssertEqual(try queueEntries().count, 1)
+    }
+
+    func test_givenTargetOverridingGetIdsToSkip_whenSavedWithLeaveIfChanged_thenItsOwnSkipPolicyApplies() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        let target = PolicySkipSyncDownTarget()
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts,
+                                               records: [serverAccount("a1", "server1"), serverAccount("a2", "server2")],
+                                               syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "old", "the override of getIdsToSkip must still decide")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
+    }
+
+    func test_givenStoreBackedGetIdsToSkipOverride_whenRecordEditedBeforeItsPageSaved_thenOwnPolicyAndLateEditBothKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a3", type: "Account", fields: ["Name": "old"])
+        StubSyncDownTarget.beforePage = { [self] index in
+            if index == 1 { try? edit(QueueSyncDownTests.accounts, "a2", "local2") }
+        }
+
+        try runSyncDown(StoreBackedSkipSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")], [serverAccount("a3", "server3")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "old", "the override's own policy applies")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "an edit made after the snapshot is still protected")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a3")), "server3")
+    }
+
+    func test_givenRecordEditedAfterSnapshotBeforeItsPageSaved_whenSyncDownOverwrite_thenServerVersionWinsAndEntryDropped() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        StubSyncDownTarget.beforePage = { [self] index in
+            if index == 1 { try? edit(QueueSyncDownTests.accounts, "a2", "local2") }
+        }
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")]]), mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenChildEditedAfterSnapshotBeforeTreesSaved_whenParentChildrenSyncDownLeaveIfChanged_thenWholeTreeAndEntryKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p2", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c2", type: "Contact", fields: ["Name": "old", "AccountId": "p2"])
+        StubParentChildrenSyncDownTarget.beforeServe = { [self] in try? edit(QueueSyncDownTests.contacts, "c1", "localC1") }
+
+        try runSyncDown(try parentChildrenTarget(trees: [tree("p1", ["c1"]), tree("p2", ["c2"])]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "localC1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "old", "the parent of a dirty child is not saved")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p2")), "serverParent")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c2")), "serverChild")
+        XCTAssertEqual(try entryLabels(), ["contacts/c1/UPDATE/PENDING"])
+    }
+
+    func test_givenParentEditedAfterSnapshotBeforeTreesSaved_whenParentChildrenSyncDownLeaveIfChanged_thenChildrenNotSavedEither() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        StubParentChildrenSyncDownTarget.beforeServe = { [self] in try? edit(QueueSyncDownTests.accounts, "p1", "localP1") }
+
+        try runSyncDown(try parentChildrenTarget(trees: [tree("p1", ["c1"])]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "localP1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "old")
+        XCTAssertEqual(try entryLabels(), ["accounts/p1/UPDATE/PENDING"])
+    }
+
+    func test_givenRecordEditedAfterSnapshot_whenBriefcaseLeaveIfChangedSavesPage_thenEditAndEntryKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c2", type: "Contact", fields: ["Name": "old"])
+        let accountInfo = BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])
+        let contactInfo = BriefcaseObjectInfo(soupName: QueueSyncDownTests.contacts, sobjectType: "Contact", fieldlist: ["Name"])
+        let target = BriefcaseSyncDownTarget(infos: [accountInfo, contactInfo])
+        // nothing is dirty when the page is fetched; the user edits c1 (second soup) before the page is saved
+        try edit(QueueSyncDownTests.contacts, "c1", "localC1")
+        let records: [[String: Any]] = [serverAccount("a1", "serverA1"),
+                                        ["Id": "c1", "Name": "serverC1", "attributes": ["type": "Contact"]],
+                                        ["Id": "c2", "Name": "serverC2", "attributes": ["type": "Contact"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, records: records, syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "serverA1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "localC1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c2")), "serverC2")
+        XCTAssertEqual(try entryLabels(), ["contacts/c1/UPDATE/PENDING"])
+    }
+
+    func test_givenFailureOnAChild_whenParentChildrenSyncDownOverwrite_thenParentRolledBackToo() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        try edit(QueueSyncDownTests.accounts, "p1", "localP1")
+        // a second row with the same Id makes the upsert of the child fail (ambiguous match)
+        _ = try store.upsert(entries: [["Id": "c1", "Name": "dup"]], forSoupNamed: QueueSyncDownTests.contacts)
+        let expectation = self.expectation(description: "sync down finished")
+        var finished = false
+        let started = try syncManager.syncDown(target: try parentChildrenTarget(trees: [tree("p1", ["c1"])]), options: SyncOptions.newSyncOptions(forSyncDown: .overwrite), soupName: QueueSyncDownTests.accounts, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+
+        let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "localP1", "the parent is saved with its children or not at all")
+        XCTAssertEqual(try entryLabels(), ["accounts/p1/UPDATE/PENDING"])
+    }
+
+    // MARK: save and drop are atomic
+
+    func test_givenSaveFails_whenSyncDownOverwrite_thenSyncFailsAndEntriesAndRecordsUntouched() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "local1")
+        try edit(QueueSyncDownTests.accounts, "a2", "local2")
+        // a second row with the same Id makes the upsert of a1 fail (ambiguous match): the whole transaction rolls back
+        _ = try store.upsert(entries: [["Id": "a1", "Name": "dup"]], forSoupNamed: QueueSyncDownTests.accounts)
+        let expectation = self.expectation(description: "sync down finished")
+        var finished = false
+        let started = try syncManager.syncDown(target: StubSyncDownTarget(pages: [[serverAccount("a2", "server2"), serverAccount("a1", "server1")]]), options: SyncOptions.newSyncOptions(forSyncDown: .overwrite), soupName: QueueSyncDownTests.accounts, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+
+        let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+        XCTAssertEqual(sync.status, .failed, "a save that failed must not be reported as synced")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "nothing of the page was saved")
+        XCTAssertEqual(try entryLabels(), ["accounts/a1/UPDATE/PENDING", "accounts/a2/UPDATE/PENDING"], "no entry dropped without its save")
+    }
+}

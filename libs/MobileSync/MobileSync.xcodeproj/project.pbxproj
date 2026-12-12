@@ -160,6 +160,7 @@
 		A1B2C3D4E5F6A7B8C9D0E102 /* SyncQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E101 /* SyncQueue.swift */; };
 		A1B2C3D4E5F6A7B8C9D0E104 /* SyncManager+LocalWrite.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E103 /* SyncManager+LocalWrite.swift */; };
 		A1B2C3D4E5F6A7B8C9D0E106 /* SyncQueueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E105 /* SyncQueueTests.swift */; };
+		A1B2C3D4E5F6A7B8C9D0E302 /* QueueSyncDownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E301 /* QueueSyncDownTests.swift */; };
 		A1B2C3D4E5F6A7B8C9D0E108 /* LocalWriteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E107 /* LocalWriteTests.swift */; };
 		A1B2C3D4E5F6A7B8C9D0E202 /* QueueSyncUpTarget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E201 /* QueueSyncUpTarget.swift */; };
 		A1B2C3D4E5F6A7B8C9D0E204 /* QueueSyncUpTask.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F6A7B8C9D0E203 /* QueueSyncUpTask.swift */; };
@@ -467,6 +468,7 @@
 		A1B2C3D4E5F6A7B8C9D0E205 /* QueueSyncUpTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueSyncUpTests.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6A7B8C9D0E103 /* SyncManager+LocalWrite.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SyncManager+LocalWrite.swift"; sourceTree = "<group>"; };
 		A1B2C3D4E5F6A7B8C9D0E105 /* SyncQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncQueueTests.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F6A7B8C9D0E301 /* QueueSyncDownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueSyncDownTests.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F6A7B8C9D0E107 /* LocalWriteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalWriteTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -732,6 +734,7 @@
 				1575119BECB345208028621F /* QueueSyncUpOrgTests.swift */,
 				A1B2C3D4E5F6A7B8C9D0E107 /* LocalWriteTests.swift */,
 				A1B2C3D4E5F6A7B8C9D0E105 /* SyncQueueTests.swift */,
+				A1B2C3D4E5F6A7B8C9D0E301 /* QueueSyncDownTests.swift */,
 				A1B2C3D4E5F6A7B8C9D0E205 /* QueueSyncUpTests.swift */,
 				4FAA9B782255D6320006810D /* SyncUpTargetTests.h */,
 				4F307E401EC273AB0040CFC4 /* SyncManagerTestCase.h */,
@@ -1279,6 +1282,7 @@
 				E678DEA68AE2463781C56E5B /* QueueSyncUpOrgTests.swift in Sources */,
 				A1B2C3D4E5F6A7B8C9D0E108 /* LocalWriteTests.swift in Sources */,
 				A1B2C3D4E5F6A7B8C9D0E106 /* SyncQueueTests.swift in Sources */,
+				A1B2C3D4E5F6A7B8C9D0E302 /* QueueSyncDownTests.swift in Sources */,
 				A1B2C3D4E5F6A7B8C9D0E206 /* QueueSyncUpTests.swift in Sources */,
 				4F9732D61A816C2D006E2A86 /* SyncManagerTests.m in Sources */,
 				4FB685ED28413EBC00FB76E2 /* CollectionSyncUpTargetTests.m in Sources */,

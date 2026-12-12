@@ -233,4 +233,74 @@ class SyncQueueTests: XCTestCase {
         XCTAssertNil(entry["changes"])
         XCTAssertNil(entry["sobjectType"])
     }
+
+    // MARK: park, unpark, drop
+
+    private func insert(_ entries: [[String: Any]]) throws {
+        _ = try XCTUnwrap(store.upsert(entries: entries, forSoupNamed: SyncQueue.soupName))
+    }
+
+    func test_givenEntries_whenParkedAndUnparked_thenStatusChangesAndErrorAndAttemptsKept() throws {
+        _ = try XCTUnwrap(SyncManager.sharedInstance(store: store))
+        var withError = SyncQueue.buildEntry(sequence: 1, soupName: "accounts", recordId: "a", sobjectType: "Account", kind: .update, changes: ["Name": "n"])
+        withError["attempts"] = 2
+        withError["lastError"] = ["error": "boom"]
+        try insert([withError,
+                    SyncQueue.buildEntry(sequence: 2, soupName: "accounts", recordId: "b", sobjectType: "Account", kind: .update, changes: ["Name": "n"]),
+                    SyncQueue.buildEntry(sequence: 3, soupName: "accounts", recordId: "c", sobjectType: "Account", kind: .update, changes: ["Name": "n"])])
+        let ids = try queueEntries().compactMap { $0[SmartStore.soupEntryId] as? NSNumber }
+
+        try store.performTransaction { transaction in
+            do { try SyncQueue.park(entryIds: Array(ids.prefix(2)), in: transaction) } catch { transaction.fail(with: error as NSError) }
+        }
+        XCTAssertEqual(try queueEntries().map { $0["status"] as? String }, ["PARKED", "PARKED", "PENDING"])
+
+        try SyncQueue.unpark(store: store, entryIds: [ids[1]])
+        XCTAssertEqual(try queueEntries().map { $0["status"] as? String }, ["PARKED", "PENDING", "PENDING"])
+
+        try SyncQueue.unpark(store: store)
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["status"] as? String }, ["PENDING", "PENDING", "PENDING"])
+        XCTAssertEqual(entries[0]["attempts"] as? Int, 2)
+        XCTAssertEqual((entries[0]["lastError"] as? [String: Any])?["error"] as? String, "boom")
+    }
+
+    func test_givenEntriesOfSeveralSoupsAndStatuses_whenDropped_thenOnlyMatchingSoupAndIdsRemoved() throws {
+        _ = try XCTUnwrap(SyncManager.sharedInstance(store: store))
+        var parked = SyncQueue.buildEntry(sequence: 2, soupName: "accounts", recordId: "a1", sobjectType: "Account", kind: .update, changes: ["Name": "p"])
+        parked["status"] = "PARKED"
+        try insert([SyncQueue.buildEntry(sequence: 1, soupName: "accounts", recordId: "a1", sobjectType: "Account", kind: .update, changes: ["Name": "n"]),
+                    parked,
+                    SyncQueue.buildEntry(sequence: 3, soupName: "accounts", recordId: "a2", sobjectType: "Account", kind: .delete, changes: nil),
+                    SyncQueue.buildEntry(sequence: 4, soupName: "other", recordId: "a1", sobjectType: "Account", kind: .update, changes: ["Name": "n"]),
+                    SyncQueue.buildEntry(sequence: 5, soupName: "accounts", recordId: "local_9", sobjectType: "Account", kind: .create, changes: ["Name": "n"])])
+
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ["a1", "a3", 7])
+
+        XCTAssertEqual(try queueEntries().map { $0["sequence"] as? Int }, [3, 4, 5])
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: [])
+        XCTAssertEqual(try queueEntries().count, 3)
+    }
+
+    func test_givenMoreThanChunkIdsAndQuotes_whenDropped_thenAllMatchingEntriesRemoved() throws {
+        _ = try XCTUnwrap(SyncManager.sharedInstance(store: store))
+        let count = SyncQueue.dropChunkSize * 2 + 37
+        var ids = (0..<count).map { "id\($0)" }
+        ids.append("o'brien")
+        ids.append("with \"double\" and ' single")
+        try insert(ids.enumerated().map { SyncQueue.buildEntry(sequence: $0.offset + 1, soupName: "accounts", recordId: $0.element, sobjectType: "Account", kind: .update, changes: ["Name": "n"]) }
+                   + [SyncQueue.buildEntry(sequence: count + 10, soupName: "accounts", recordId: "kept", sobjectType: "Account", kind: .update, changes: ["Name": "n"])])
+
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ids)
+
+        XCTAssertEqual(try queueEntries().compactMap { $0["recordId"] as? String }, ["kept"])
+    }
+
+    func test_givenStoreWithoutQueueSoup_whenDropped_thenNothingHappens() throws {
+        XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName))
+
+        try SyncQueue.dropEntries(in: store, soupName: "accounts", ids: ["a1"])
+
+        XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName), "the drop does not create the queue soup")
+    }
 }
