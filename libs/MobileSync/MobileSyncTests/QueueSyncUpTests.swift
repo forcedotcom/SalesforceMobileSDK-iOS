@@ -3035,6 +3035,20 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnUpdateRecreated_whenLaterCreateUsesOldServerIdAsExternalId_thenStillSentAsUpsert() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("other", extra: ["ExtId__c": "acc1"]))
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+
+        let sync = try runQueueSync(target: target, options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.map { $0.method }, ["PATCH", "RECREATE", "UPSERT"], "an old server id is a valid external id: the create stays an upsert")
+    }
+
     func test_given404OnUpdateOfDependantWhoseParentWasRecreated_whenSynced_thenRecreateCarriesNewParentId() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try seedServerRecord(QueueSyncUpTests.contacts, id: "con1", type: "Contact", fields: ["Name": "c", "ExtId__c": "acc1"])

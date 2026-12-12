@@ -882,7 +882,8 @@ public class QueueSyncUpTask: SFSyncTask {
                 let own = (raw[SyncQueue.soupNameField] as? String) == replayed.soupName ? [localId: serverId] : [:]
                 if var mapped = QueueSyncUpTarget.remapped(raw, own: own, refs: [localId: serverId]) {
                     // A local id in the external id field means a plain create: the remapped value must not make it an upsert
-                    if raw[SyncQueue.kindField] as? String == SyncQueue.Kind.create.rawValue, let field = externalField,
+                    // (the old server id of a re-created record is a valid external id: that create stays an upsert)
+                    if SyncTarget.isLocalId(localId), raw[SyncQueue.kindField] as? String == SyncQueue.Kind.create.rawValue, let field = externalField,
                        (raw[SyncQueue.changesField] as? [String: Any])?[field] as? String == localId {
                         mapped[SyncQueue.plainCreateField] = true
                     }
