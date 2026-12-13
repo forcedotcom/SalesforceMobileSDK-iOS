@@ -80,9 +80,9 @@ public enum QueuePermanentErrorPolicy: String {
 /// one at a time, building each request from the entry (not from the dirty flags of the record).
 ///
 /// Use it with `SyncManager.syncUp` and `soupName` set to `SyncQueue.soupName`; the record soup of each entry
-/// is the one named by the entry. `fieldlist`, `createFieldlist`, `updateFieldlist` and `mergeMode` of the sync
-/// are ignored (the changes recorded in the entry decide what is sent); `externalIdFieldName` is honored for
-/// creates. Syncs are replayed by `QueueSyncUpTask`, which `SyncManager` picks for this target.
+/// is the one named by the entry. `createFieldlist` and `updateFieldlist` are ignored (the changes recorded in the
+/// entry decide what is sent); `fieldlist` and `mergeMode` of the sync are read only by the 404-on-update recovery
+/// of an UPDATE; `externalIdFieldName` is honored for creates. Syncs are replayed by `QueueSyncUpTask`, which `SyncManager` picks for this target.
 ///
 /// A record soup must use either the queue or flag-based sync up, never both.
 @objc(SFQueueSyncUpTarget)
