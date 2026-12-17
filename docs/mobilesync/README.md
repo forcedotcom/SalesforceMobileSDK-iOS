@@ -583,7 +583,7 @@ SFParentChildrenSyncUpTarget *target =
 
 The sync manager can record local changes in an ordered queue, one entry per change, for any number of record soups. `QueueSyncUpTarget` replays the queue in the order the changes were made, sending only the fields that changed. The flag-based sync-up targets do not read the queue, and apps that never call the write API are unaffected.
 
-Behavior of the queue (replay, error policy, ordering, upserts, remapping, 404 handling, sync-down consistency) is described in docs/mobilesync/sync-up-change-queue.md of the SalesforceMobileSDK-Workspace repo. This section covers the iOS API surface and the iOS-specific details only.
+
 
 ### Queue Soup (`mobilesync_queue`)
 
@@ -696,7 +696,16 @@ Summary of the replay:
 - Everything else (no network, cancelled, OAuth errors, 401, 5xx, 408, 429) is a **transport** error.
 - A failing destination lookup after an upsert is a transport error whatever its status (300, 4xx or 5xx), and so is a 2xx answer without a usable id. Internally these use `QueueSyncUpTarget.unresolvedUpsertDomain`, and the entry gets `acceptedUnresolved`.
 
-Behavior of the queue (replay, error policy, ordering, upserts, remapping, 404 handling, sync-down consistency) is described in docs/mobilesync/sync-up-change-queue.md of the SalesforceMobileSDK-Workspace repo.
+### Temp-id remapping
+
+When a `CREATE` of local id `L` returns server id `S`, one transaction (together with removing the replayed entry):
+
+1. Rewrites the record in place by soup entry id (`Id` = `S`, flags cleared). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
+2. Replaces `recordId` = `L` by `S` in the entries of **the same soup** only (pending and parked).
+3. In entries of **any soup**, replaces `parentRef` and the **top-level** `changes` values that are exactly `L` (a lookup field to the new record). Nested values and substrings are not touched. Matching uses decoded values, so ids that need JSON escaping are remapped too.
+4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key.
+
+The 15- and 18-character forms of a server id are one record. The `(soupName, localId) -> serverId` map of the run is applied to later requests of the same run; it is not persisted, because the rewrite above already persisted every completed `CREATE`. Local ids are unique store-wide, because references are rewritten across soups: `createLocal` rejects a caller-supplied id already used by a record or an entry of another soup.
 
 ### Error policy and parked entries
 
@@ -711,7 +720,7 @@ target.maxAttempts = 3               // JSON "maxAttempts": 0 (default) means ne
 - The throwing initializer rejects a negative `maxAttempts`.
 - A persisted target with an unknown policy, or a negative or non-numeric `maxAttempts`, still loads: the defaults are used and a warning is logged.
 
-Summary of the behavior (details in the Workspace doc):
+Summary of the behavior:
 
 | Class of error | Result |
 |---|---|
@@ -777,7 +786,11 @@ iOS details:
 - Ghost cleanup removes only clean records, so it can leave an entry for a record it deleted. That entry is parked later as "record missing".
 - Not covered yet: parent/children trees (`parentRef`), per-field conflicts, batching, coalescing, the inspection, retry and discard API, `type: "queue"` in the JSON sync config, and Cordova / React Native bridges.
 
-Behavior of the queue (replay, error policy, ordering, upserts, remapping, 404 handling, sync-down consistency) is described in docs/mobilesync/sync-up-change-queue.md of the SalesforceMobileSDK-Workspace repo. The rest of the limitations (in-flight race, cross-soup duplicates, interrupted `CREATE`, `OVERWRITE` window) are listed there.
+- **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
+- **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run.
+- **Cross-soup copies:** copies of the same server id in other soups are not rewritten by the 404 re-create; under `OVERWRITE` each gets its own re-create, which can create a duplicate.
+- **`OVERWRITE` window:** an edit made between the page snapshot and its save is overwritten and its entries are dropped (the server wins, by design).
+- **Crash between a send and its commit:** a crash after a successful send leaves the entry, which is replayed on the next run.
 
 ---
 
