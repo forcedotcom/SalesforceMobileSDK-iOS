@@ -23,6 +23,7 @@
  */
 
 #import "SFSwiftDetectUtil.h"
+#import <dlfcn.h>
 
 // Swift mangling prefixes:
 // _T       Swift 3 to 4.1
@@ -37,6 +38,17 @@ static NSArray<NSString *> *SFSwiftPrefixes(void) {
     return prefixes;
 }
 
+// Call stack lines look like: "3   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"
+// The image name can contain spaces ("My App"), so the frame is parsed relative to the hex address.
+static NSRegularExpression *SFFrameRegex(void) {
+    static NSRegularExpression *regex;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        regex = [NSRegularExpression regularExpressionWithPattern:@"^\\s*\\d+\\s+(.+?)\\s+(0x[0-9a-fA-F]+)\\s+(\\S.*?)(?:\\s+\\+\\s+\\d+)?\\s*$" options:0 error:nil];
+    });
+    return regex;
+}
+
 @implementation SFSwiftDetectUtil
 
 +(BOOL)isSwiftSymbol:(NSString *)symbol {
@@ -48,26 +60,44 @@ static NSArray<NSString *> *SFSwiftPrefixes(void) {
     return NO;
 }
 
-+(BOOL)containsSwiftSymbol:(NSArray<NSString *> *)symbols {
-    for (NSString *symbol in symbols) {
-        if ([self isSwiftSymbol:symbol]) {
++(BOOL)parseCallStackFrame:(NSString *)frame image:(NSString * _Nullable * _Nullable)image address:(uintptr_t *)address symbol:(NSString * _Nullable * _Nullable)symbol {
+    NSTextCheckingResult *match = [SFFrameRegex() firstMatchInString:frame options:0 range:NSMakeRange(0, frame.length)];
+    if (!match) {
+        return NO;
+    }
+    if (image) {
+        *image = [frame substringWithRange:[match rangeAtIndex:1]];
+    }
+    if (address) {
+        *address = (uintptr_t)strtoull([[frame substringWithRange:[match rangeAtIndex:2]] UTF8String], NULL, 16);
+    }
+    if (symbol) {
+        *symbol = [frame substringWithRange:[match rangeAtIndex:3]];
+    }
+    return YES;
+}
+
+// "System" images are the OS and the Swift runtime. Their Swift frames say nothing about the app's language.
+// Covers device paths (/System, /usr/lib) and the simulator runtime (…/RuntimeRoot/…).
++(BOOL)isSystemImagePath:(NSString *)path {
+    return [path hasPrefix:@"/System/"] || [path hasPrefix:@"/usr/"] || [path hasPrefix:@"/Library/"]
+        || [path containsString:@"/RuntimeRoot/"];
+}
+
+// Single pass with early exit: stops at the first Swift frame that belongs to a non-system image.
+// isSystemImage tells whether the frame's image is a system image (only asked for Swift frames).
++(BOOL)callStackContainsAppSwiftSymbol:(NSArray<NSString *> *)callStackSymbols isSystemImage:(BOOL (^)(NSString *image, uintptr_t address))isSystemImage {
+    for (NSString *frame in callStackSymbols) {
+        NSString *image = nil;
+        NSString *symbol = nil;
+        uintptr_t address = 0;
+        if ([self parseCallStackFrame:frame image:&image address:&address symbol:&symbol]
+            && [self isSwiftSymbol:symbol]
+            && !isSystemImage(image, address)) {
             return YES;
         }
     }
     return NO;
-}
-
-// Call stack lines look like: "3   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"
-// so the symbol name is the 4th whitespace separated component.
-+(NSArray<NSString *> *)symbolsFromCallStack:(NSArray<NSString *> *)callStackSymbols {
-    NSMutableArray<NSString *> *symbols = [NSMutableArray new];
-    for (NSString* callStackSymbol in callStackSymbols) {
-        NSArray *components = [[callStackSymbol componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]];
-        if (components.count >= 4) {
-            [symbols addObject:components[3]];
-        }
-    }
-    return symbols;
 }
 
 +(BOOL)isSwiftApp{
@@ -75,8 +105,15 @@ static NSArray<NSString *> *SFSwiftPrefixes(void) {
     /*
      Detects swift app based on Swift name mangling pattern:
      See: https://en.wikipedia.org/wiki/Name_mangling#Swift
+     Swift frames from system images (OS frameworks, Swift runtime) are ignored.
      */
-    return [self containsSwiftSymbol:[self symbolsFromCallStack:[NSThread callStackSymbols]]];
+    return [self callStackContainsAppSwiftSymbol:[NSThread callStackSymbols] isSystemImage:^BOOL(NSString *image, uintptr_t address) {
+        Dl_info info;
+        if (dladdr((const void *)address, &info) && info.dli_fname) {
+            return [self isSystemImagePath:[NSString stringWithUTF8String:info.dli_fname]];
+        }
+        return NO;
+    }];
 }
 
 @end

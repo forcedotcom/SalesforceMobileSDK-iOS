@@ -28,8 +28,9 @@
 // Implementation details of SFSwiftDetectUtil, declared here rather than in its (public) header
 @interface SFSwiftDetectUtil (Testing)
 + (BOOL)isSwiftSymbol:(NSString *)symbol;
-+ (BOOL)containsSwiftSymbol:(NSArray<NSString *> *)symbols;
-+ (NSArray<NSString *> *)symbolsFromCallStack:(NSArray<NSString *> *)callStackSymbols;
++ (BOOL)parseCallStackFrame:(NSString *)frame image:(NSString * _Nullable * _Nullable)image address:(uintptr_t *)address symbol:(NSString * _Nullable * _Nullable)symbol;
++ (BOOL)isSystemImagePath:(NSString *)path;
++ (BOOL)callStackContainsAppSwiftSymbol:(NSArray<NSString *> *)callStackSymbols isSystemImage:(BOOL (^)(NSString *image, uintptr_t address))isSystemImage;
 @end
 
 @interface SFSwiftDetectUtilTests : XCTestCase
@@ -60,36 +61,81 @@
     XCTAssertFalse([SFSwiftDetectUtil isSwiftSymbol:@""]);
 }
 
-- (void)testContainsSwiftSymbol {
-    // Arrays are built outside the XCTAssert macros since commas in literals would split macro arguments
-    NSArray *mixedModern = @[@"-[Foo bar]", @"$s1t3fooyyF", @"main"];
-    NSArray *mixedLegacy = @[@"main", @"_TFC5MyApp3Foo3barfT_T_"];
-    NSArray *objcOnly = @[@"-[Foo bar]", @"main"];
-    NSArray *empty = @[];
-    XCTAssertTrue([SFSwiftDetectUtil containsSwiftSymbol:mixedModern]);
-    XCTAssertTrue([SFSwiftDetectUtil containsSwiftSymbol:mixedLegacy]);
-    XCTAssertFalse([SFSwiftDetectUtil containsSwiftSymbol:objcOnly]);
-    XCTAssertFalse([SFSwiftDetectUtil containsSwiftSymbol:empty]);
+- (void)testParseFrameExtractsImageAddressAndSymbol {
+    NSString *image = nil, *symbol = nil;
+    uintptr_t address = 0;
+    XCTAssertTrue([SFSwiftDetectUtil parseCallStackFrame:@"1   MyApp                 0x0000000100a1b2c4 $s5MyApp3fooyyF + 52" image:&image address:&address symbol:&symbol]);
+    XCTAssertEqualObjects(image, @"MyApp");
+    XCTAssertEqual(address, (uintptr_t)0x0000000100a1b2c4);
+    XCTAssertEqualObjects(symbol, @"$s5MyApp3fooyyF");
 }
 
-- (void)testSymbolsFromCallStackExtractsFourthComponent {
-    NSArray *stack = @[@"0   SalesforceSDKCommon   0x0000000100a1b2c4 +[SFSwiftDetectUtil isSwiftApp] + 52",
-                       @"1   MyApp                 0x0000000100a1b2c4 $s5MyApp3fooyyF + 52",
-                       @"2   libdispatch.dylib     0x000000018a1b2c4d _dispatch_call_block_and_release + 32"];
-    NSArray *expected = @[@"+[SFSwiftDetectUtil", @"$s5MyApp3fooyyF", @"_dispatch_call_block_and_release"];
-    XCTAssertEqualObjects([SFSwiftDetectUtil symbolsFromCallStack:stack], expected);
+- (void)testParseFrameWithMultiWordImageName {
+    NSString *image = nil, *symbol = nil;
+    uintptr_t address = 0;
+    XCTAssertTrue([SFSwiftDetectUtil parseCallStackFrame:@"2   My App   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52" image:&image address:&address symbol:&symbol]);
+    XCTAssertEqualObjects(image, @"My App");
+    XCTAssertEqualObjects(symbol, @"$s5MyApp3fooyyF");
 }
 
-- (void)testSymbolsFromCallStackSkipsShortLines {
-    NSArray *stack = @[@"", @"1 MyApp 0x1", @"2   MyApp   0x0000000100a1b2c4 main + 1"];
-    XCTAssertEqualObjects([SFSwiftDetectUtil symbolsFromCallStack:stack], @[@"main"]);
+- (void)testParseFrameKeepsObjcSymbolWithSpaces {
+    NSString *symbol = nil;
+    XCTAssertTrue([SFSwiftDetectUtil parseCallStackFrame:@"0   MyApp   0x0000000100a1b2c4 -[Foo bar] + 4" image:nil address:nil symbol:&symbol]);
+    XCTAssertEqualObjects(symbol, @"-[Foo bar]");
 }
 
-- (void)testCallStackWithModernSwiftFrameIsDetected {
+- (void)testParseFrameRejectsMalformedLines {
+    XCTAssertFalse([SFSwiftDetectUtil parseCallStackFrame:@"" image:nil address:nil symbol:nil]);
+    XCTAssertFalse([SFSwiftDetectUtil parseCallStackFrame:@"1 MyApp 0x1" image:nil address:nil symbol:nil]);
+    XCTAssertFalse([SFSwiftDetectUtil parseCallStackFrame:@"not a frame" image:nil address:nil symbol:nil]);
+}
+
+- (void)testSystemImagePaths {
+    XCTAssertTrue([SFSwiftDetectUtil isSystemImagePath:@"/usr/lib/swift/libswiftCore.dylib"]);
+    XCTAssertTrue([SFSwiftDetectUtil isSystemImagePath:@"/System/Library/Frameworks/SwiftUI.framework/SwiftUI"]);
+    XCTAssertTrue([SFSwiftDetectUtil isSystemImagePath:@"/Users/me/Library/Developer/CoreSimulator/Devices/X/data/RuntimeRoot/System/Library/Frameworks/UIKit"]);
+    XCTAssertFalse([SFSwiftDetectUtil isSystemImagePath:@"/private/var/containers/Bundle/Application/X/My.app/My"]);
+    XCTAssertFalse([SFSwiftDetectUtil isSystemImagePath:@"/private/var/containers/Bundle/Application/X/My.app/Frameworks/Dep.framework/Dep"]);
+}
+
+- (void)testAppSwiftFrameIsDetected {
     NSArray *swiftStack = @[@"0   MyApp   0x0000000100a1b2c4 -[Foo bar] + 4", @"1   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"];
+    XCTAssertTrue([SFSwiftDetectUtil callStackContainsAppSwiftSymbol:swiftStack isSystemImage:^BOOL(NSString *image, uintptr_t address) { return NO; }]);
+}
+
+- (void)testObjcOnlyStackIsNotSwift {
     NSArray *objcStack = @[@"0   MyApp   0x0000000100a1b2c4 -[Foo bar] + 4", @"1   MyApp   0x0000000100a1b2c4 main + 52"];
-    XCTAssertTrue([SFSwiftDetectUtil containsSwiftSymbol:[SFSwiftDetectUtil symbolsFromCallStack:swiftStack]]);
-    XCTAssertFalse([SFSwiftDetectUtil containsSwiftSymbol:[SFSwiftDetectUtil symbolsFromCallStack:objcStack]]);
+    XCTAssertFalse([SFSwiftDetectUtil callStackContainsAppSwiftSymbol:objcStack isSystemImage:^BOOL(NSString *image, uintptr_t address) { return NO; }]);
+}
+
+- (void)testSwiftFrameInMultiWordImageIsDetected {
+    NSArray *stack = @[@"0   My App   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"];
+    XCTAssertTrue([SFSwiftDetectUtil callStackContainsAppSwiftSymbol:stack isSystemImage:^BOOL(NSString *image, uintptr_t address) { return NO; }]);
+}
+
+- (void)testSwiftFramesFromSystemImagesAreIgnored {
+    // An Objective-C app whose stack only has Swift frames from the OS / Swift runtime must not report SW
+    NSArray *stack = @[@"0   MyApp          0x0000000100a1b2c4 -[Foo bar] + 4",
+                       @"1   SwiftUI        0x000000018a1b2c4d $s7SwiftUI4ViewPAAE4bodyyyF + 32",
+                       @"2   libswiftCore   0x000000018a1b2c4e $sSS5countSivg + 8"];
+    BOOL (^isSystem)(NSString *, uintptr_t) = ^BOOL(NSString *image, uintptr_t address) {
+        return [image isEqualToString:@"SwiftUI"] || [image isEqualToString:@"libswiftCore"];
+    };
+    XCTAssertFalse([SFSwiftDetectUtil callStackContainsAppSwiftSymbol:stack isSystemImage:isSystem]);
+}
+
+- (void)testSwiftFrameFromAppImageIsDetectedEvenWithSystemSwiftFrames {
+    NSArray *stack = @[@"0   SwiftUI   0x000000018a1b2c4d $s7SwiftUI4ViewPAAE4bodyyyF + 32",
+                       @"1   MyApp     0x0000000100a1b2c4 $s5MyApp3fooyyF + 52"];
+    BOOL (^isSystem)(NSString *, uintptr_t) = ^BOOL(NSString *image, uintptr_t address) { return [image isEqualToString:@"SwiftUI"]; };
+    XCTAssertTrue([SFSwiftDetectUtil callStackContainsAppSwiftSymbol:stack isSystemImage:isSystem]);
+}
+
+- (void)testStopsAtFirstSwiftFrame {
+    NSArray *stack = @[@"0   MyApp   0x0000000100a1b2c4 $s5MyApp3fooyyF + 52", @"1   MyApp   0x0000000100a1b2c4 main + 4"];
+    __block NSUInteger asked = 0;
+    XCTAssertTrue([SFSwiftDetectUtil callStackContainsAppSwiftSymbol:stack isSystemImage:^BOOL(NSString *image, uintptr_t address) { asked++; return NO; }]);
+    XCTAssertEqual(asked, 1u);
 }
 
 @end
