@@ -3049,6 +3049,44 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(RecordingQueueTarget.calls.map { $0.method }, ["PATCH", "RECREATE", "UPSERT"], "an old server id is a valid external id: the create stays an upsert")
     }
 
+    func test_givenRejectedUpsertAndRecreateGivingItsExternalId_whenLaterEditOfRecreatedRecord_thenEditWaitsAndWinsAfterRetry() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001B", type: "Account", fields: ["Name": "b"])
+        // U: a local upsert that will be rejected; its destination lookup answers 404 (nothing there yet)
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "X"]))
+        // Only assigns the external id of U to B: sent, B is gone (404), re-created under OVERWRITE with the external id
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001B", changes: ["ExtId__c": "X"])
+        // Newer edit of B: remapped to the re-created record, which is now U's destination
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001B", changes: ["Name": "newer"])
+        var recreated = false
+        RecordingQueueTarget.lookupResponder = { _ in recreated ? .success(["id": "srv_1"]) : .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            switch call.label {
+            case "RECREATE Account": recreated = true; return .success(nil)
+            case "PATCH Account/001B": return .failure(self.notFound())
+            default: return call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil)
+            }
+        }
+        let options = recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c"])
+
+        let first = try runQueueSync(target: accountsUpsertTarget(), options: options)
+
+        XCTAssertEqual(first.status, .done)
+        XCTAssertFalse(labels().contains("PATCH Account/srv_1"), "the newer edit must not be sent before U: it stays queued behind it: \(labels())")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+
+        // U repaired and unparked: the older Name is sent first, then the newer one wins
+        RecordingQueueTarget.reset()
+        try SyncQueue.unpark(store: store)
+        let second = try runQueueSync(target: accountsUpsertTarget(), options: options)
+
+        XCTAssertEqual(second.status, .done)
+        let sent = RecordingQueueTarget.calls.filter { $0.method != "LOOKUP" }
+        XCTAssertEqual(sent.map { $0.label }, ["UPSERT Account", "PATCH Account/srv_1"])
+        XCTAssertEqual(sent[0].externalId, "X")
+        XCTAssertEqual(sent[1].fields["Name"] as? String, "newer")
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
     func test_given404OnUpdateOfDependantWhoseParentWasRecreated_whenSynced_thenRecreateCarriesNewParentId() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try seedServerRecord(QueueSyncUpTests.contacts, id: "con1", type: "Contact", fields: ["Name": "c", "ExtId__c": "acc1"])

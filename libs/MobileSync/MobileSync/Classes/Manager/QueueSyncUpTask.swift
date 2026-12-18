@@ -379,12 +379,17 @@ public class QueueSyncUpTask: SFSyncTask {
         }
     }
 
+    /// A write changed the server and may have moved an external id: the cached destinations are dropped and the deferred
+    /// upserts are looked up again before an entry that could target them is considered.
+    private func serverWritten() {
+        destinations.removeAll()
+        staleUpserts.formUnion(deferredUpserts.map { $0.entryId })
+    }
+
     private func send(_ entry: QueueEntry, next: Int) {
         guard let target = queueTarget else { return }
         target.sendRequest(syncManager, entry: entry, onComplete: { [self] response in
-            // The write changed the server: an earlier answer of a destination lookup may be stale
-            destinations.removeAll()
-            staleUpserts.formUnion(deferredUpserts.map { $0.entryId })
+            serverWritten()
             if handle(complete(entry, response: response), entry: entry) {
                 replay(from: next)
             }
@@ -449,7 +454,8 @@ public class QueueSyncUpTask: SFSyncTask {
             return
         }
         target.recreateOnServer(type, fields: fields as NSDictionary, completionBlock: { [self] response in
-            destinations.removeAll()
+            // A re-create under overwrite may give an external id to another record, like any write
+            serverWritten()
             switch completeRecreate(entry, response: response) {
             case .done:
                 replay(from: next)

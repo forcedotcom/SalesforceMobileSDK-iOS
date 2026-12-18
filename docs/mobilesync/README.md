@@ -700,7 +700,7 @@ Summary of the replay:
 
 When a `CREATE` of local id `L` returns server id `S`, one transaction (together with removing the replayed entry):
 
-1. Rewrites the record in place by soup entry id (`Id` = `S`, flags cleared). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
+1. Rewrites the record in place by soup entry id (`Id` = `S`; the dirty flags are recomputed from the entries that remain for the record, so `__local__` and `__locally_updated__` stay true while a pending or parked entry, such as a queued `UPDATE`, is left for it, and are cleared only when none is). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
 2. Replaces `recordId` = `L` by `S` in the entries of **the same soup** only (pending and parked).
 3. In entries of **any soup**, replaces `parentRef` and the **top-level** `changes` values that are exactly `L` (a lookup field to the new record). Nested values and substrings are not touched. Matching uses decoded values, so ids that need JSON escaping are remapped too.
 4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key.
