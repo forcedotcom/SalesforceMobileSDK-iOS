@@ -645,6 +645,26 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
+    func test_givenParkedUpsertDiscardedDuringItsDestinationLookup_whenLookupFailsWithTransportError_thenNoFailureAndReplayGoesOn() throws {
+        let target = RecordingQueueTarget()
+        let upsertSequence = try parkUpsert(target)
+        try seedServerRecord(Self.accounts, id: "acc2", type: "Account", fields: ["Name": "n"])
+        try update("acc2", "later")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in
+            do { try self.syncManager.discardParkedEntries([NSNumber(value: upsertSequence)]) } catch { XCTFail("discard failed: \(error)") }
+            return .failure(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet, userInfo: nil))
+        }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels().filter { $0.hasPrefix("PATCH") }, ["PATCH Account/acc2"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
     func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {
         try parkedScenario()
         let before = try snapshot()

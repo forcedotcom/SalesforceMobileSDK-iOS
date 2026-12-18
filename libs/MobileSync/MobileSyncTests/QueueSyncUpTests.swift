@@ -590,8 +590,13 @@ class QueueSyncUpTests: XCTestCase {
             return .success(nil)
         }
 
+        var nestedRejections = 0
+        QueueSyncUpTask.onUnresolvedCreateLookupFailed = { _ in nestedRejections += 1 }
+        defer { QueueSyncUpTask.onUnresolvedCreateLookupFailed = nil }
+
         _ = try runQueueSync(target: target)
 
+        XCTAssertEqual(nestedRejections, 0, "the blocker probes must use the transaction of the caller (SmartStore rejects a nested one)")
         let statuses = try queueEntries().map { $0[SyncQueue.statusField] as? String }
         XCTAssertEqual(statuses, ["PENDING", "PENDING", "PENDING"], "A, the upsert and the delete all wait for the next run")
         XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })

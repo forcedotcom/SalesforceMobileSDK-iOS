@@ -55,6 +55,8 @@ private let idField = "Id"
 public class QueueSyncUpTask: SFSyncTask {
     /// Test hook: called right after the startup snapshot of the queue is taken
     static var afterStartupSnapshot: (() -> Void)?
+    /// Test hook: called when the lookup of an unresolved create fails and the conservative answer is used (it must not happen inside a transaction)
+    static var onUnresolvedCreateLookupFailed: ((Error) -> Void)?
     private let queueSync: SyncState
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
@@ -325,7 +327,11 @@ public class QueueSyncUpTask: SFSyncTask {
         // The record never reached the server and a delete of it is queued: that delete drops the upsert, which then needs no destination
         // (read now, not when the upsert was parked: the delete may have been queued since)
         if SyncTarget.isLocalId(entry.recordId), pendingLocalDelete(of: entry) { return then(.notFound) }
+        // The entry may have been discarded (a parked upsert) since the replay read it: no lookup for it, and no failure from
+        // the lookup of an entry that is gone
+        if entryIsGone(entry) { return then(.notFound) }
         let fail: (NSError) -> Void = { [self] error in
+            if entryIsGone(entry) { return then(.notFound) }
             if bump {
                 transportFailure(entry, error: error, message: "Id lookup failed for queue entry \(entry.sequence)")
             } else {
@@ -348,6 +354,19 @@ public class QueueSyncUpTask: SFSyncTask {
             destinations[key] = destination
             then(destination)
         })
+    }
+
+    /// Whether the queue no longer has `entry` (it was discarded or removed): its row is read again.
+    private func entryIsGone(_ entry: QueueEntry) -> Bool {
+        var gone = false
+        do {
+            try transact { transaction in
+                gone = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] == nil
+            }
+        } catch {
+            return false
+        }
+        return gone
     }
 
     /// The destination of an upsert that is deferred or rejected: later entries addressing it wait.
@@ -772,6 +791,7 @@ public class QueueSyncUpTask: SFSyncTask {
             try transact { transaction in found = try hasAcceptedUnresolvedCreate(entry, in: transaction) }
         } catch {
             // Cannot tell: the safe answer is that the record may exist on the server
+            QueueSyncUpTask.onUnresolvedCreateLookupFailed?(error)
             return true
         }
         return found
