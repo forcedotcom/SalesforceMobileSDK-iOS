@@ -75,6 +75,12 @@ class QueueInspectionTests: QueueStoreTestCase {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
+    private func setAttempts(_ sequence: Int, _ attempts: Int) throws {
+        var raw = try XCTUnwrap(try entry(sequence))
+        raw["attempts"] = attempts
+        _ = try store.upsert(entries: [raw], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
+    }
+
     private func seq(_ values: [Int]) -> [NSNumber] { return values.map { NSNumber(value: $0) } }
 
     // MARK: 18 list
@@ -106,7 +112,10 @@ class QueueInspectionTests: QueueStoreTestCase {
 
     func test_givenParkedRootWithDependant_whenRetried_thenBothPendingAttemptsResetAndSentInOrderUnchecked() throws {
         try parkedScenario()
+        try setAttempts(2, 3)
+        try setAttempts(1, 2)
         let before = try XCTUnwrap(try entry(1))
+        XCTAssertEqual(try entry(2)?["attempts"] as? Int, 3)
 
         try syncManager.retryParkedEntries(seq([1]))
 
@@ -834,6 +843,119 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertThrowsError(try syncManager.discardParkedEntries([NSNumber(value: 1)]))
 
         XCTAssertEqual(try snapshot(), before)
+    }
+
+    // MARK: second-pass additions
+
+    /// An upsert parked only because its resolved destination (srvS) is the record of a parked update: the queue alone does not link them.
+    private func parkUpsertBehindParkedUpdate(_ target: RecordingQueueTarget) throws -> (root: Int, upsert: Int) {
+        target.externalIdFieldName = "ExtId__c"
+        try seedServerRecord(Self.accounts, id: "srvS", type: "Account", fields: ["Name": "a", "ExtId__c": "e1"])
+        try update("srvS", "edit")
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "u", "ExtId__c": "e1"])
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(400)) : .success(nil) }
+        try runQueueSync(target: target)
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED"])
+        XCTAssertEqual(entries.map { $0["kind"] as? String }.count, 2)
+        XCTAssertFalse(labels().contains("UPSERT Account"), "the upsert is not sent")
+        let root = try XCTUnwrap(entries[0]["sequence"] as? Int)
+        let upsert = try XCTUnwrap(entries[1]["sequence"] as? Int)
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        return (root, upsert)
+    }
+
+    func test_givenUpsertParkedOnlyThroughItsDestination_whenRootRetried_thenUpsertStaysParkedUntilRetriedItself() throws {
+        let target = RecordingQueueTarget()
+        let (root, upsert) = try parkUpsertBehindParkedUpdate(target)
+
+        try syncManager.retryParkedEntries(seq([root]))
+
+        XCTAssertEqual(status(try XCTUnwrap(try entry(root))), "PENDING")
+        XCTAssertEqual(status(try XCTUnwrap(try entry(upsert))), "PARKED", "an upsert external-id dependant is not in the closure of the root")
+
+        try runQueueSync(target: target)
+        XCTAssertEqual(labels().filter { $0.hasPrefix("UPSERT") || $0.hasPrefix("PATCH") }, ["PATCH Account/srvS"])
+        XCTAssertEqual(try queueEntries().map { $0["sequence"] as? Int }, [upsert])
+        XCTAssertEqual(status(try XCTUnwrap(try entry(upsert))), "PARKED")
+
+        try syncManager.retryParkedEntries(seq([upsert]))
+        try runQueueSync(target: target)
+
+        XCTAssertTrue(labels().contains("UPSERT Account"), "the explicit retry sends it")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenUpsertParkedOnlyThroughItsDestination_whenRootDiscarded_thenUpsertStaysParkedUntilRetriedItself() throws {
+        let target = RecordingQueueTarget()
+        let (root, upsert) = try parkUpsertBehindParkedUpdate(target)
+
+        try syncManager.discardParkedEntries(seq([root]))
+
+        XCTAssertNil(try entry(root))
+        XCTAssertEqual(status(try XCTUnwrap(try entry(upsert))), "PARKED")
+
+        try syncManager.retryParkedEntries(seq([upsert]))
+        try runQueueSync(target: target)
+
+        XCTAssertTrue(labels().contains("UPSERT Account"), "the explicit retry sends it")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenEntryRemovedByAnotherThreadAtAPageBoundary_whenQueueRead_thenNoEntryIsSkipped() throws {
+        for id in ["acc1", "acc2", "acc3", "acc4", "acc5"] {
+            try seedServerRecord(Self.accounts, id: id, type: "Account", fields: ["Name": "n"])
+            try update(id, "x")
+        }
+        try runQueueSync()
+        for id in ["acc1", "acc2", "acc3", "acc4", "acc5"] { try update(id, "y") }
+        let sequences = try queueEntries().compactMap { $0["sequence"] as? Int }
+        XCTAssertEqual(sequences.count, 5)
+        SyncQueue.entriesPageSize = 2
+        let removed = DispatchSemaphore(value: 0)
+        var fired = false
+        SyncQueue.afterEntriesPage = {
+            if !fired {
+                fired = true
+                // The first page (the two first entries) was read: another thread removes the first one of them
+                DispatchQueue.global().async {
+                    try? self.store.remove(entryIds: [self.firstQueueRowId()], forSoupNamed: SyncQueue.soupName)
+                    removed.signal()
+                }
+                _ = removed.wait(timeout: .now() + 0.5)
+            }
+        }
+        defer { SyncQueue.entriesPageSize = 1000; SyncQueue.afterEntriesPage = nil }
+
+        let read = try SyncQueue.entries(in: store).map { $0.sequence }
+        SyncQueue.afterEntriesPage = nil
+
+        XCTAssertEqual(read, sequences, "the read is one snapshot: no entry is skipped or repeated")
+        _ = removed.wait(timeout: .now() + 10)
+        XCTAssertEqual(try queueEntries().count, 4)
+    }
+
+    private func firstQueueRowId() -> NSNumber {
+        let rows = (try? queueEntries()) ?? []
+        return (rows.first?[SmartStore.soupEntryId] as? NSNumber) ?? 0
+    }
+
+    func test_givenWriteFailsAfterTheEntriesWereUpdated_whenParkedEntriesRetried_thenNothingChanges() throws {
+        try parkedScenario()
+        let before = try snapshot()
+        struct Boom: Error {}
+        SyncQueue.afterRetryWrite = { throw Boom() }
+        defer { SyncQueue.afterRetryWrite = nil }
+
+        XCTAssertThrowsError(try syncManager.retryParkedEntries(seq([1, 4])))
+
+        SyncQueue.afterRetryWrite = nil
+        XCTAssertEqual(try snapshot(), before, "the retry is all or nothing")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED", "PARKED"])
     }
 }
 

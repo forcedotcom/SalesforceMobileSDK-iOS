@@ -326,6 +326,8 @@ public final class SyncQueue: NSObject {
 
     static var entriesPageSize: UInt = 1000
     static var afterEntriesPage: (() -> Void)?
+    /// Test hook: runs inside the transaction of `retry`, after the entries were written (a throwing hook rolls the retry back).
+    static var afterRetryWrite: (() throws -> Void)?
 
     /// The entries of the queue with the given status (any status if nil), in `sequence` order, read from the store in one
     /// transaction: a snapshot that an entry written meanwhile (by another thread) cannot enter.
@@ -447,6 +449,7 @@ public final class SyncQueue: NSObject {
             if saved.count != updated.count {
                 throw LocalWriteError.storeFailure.error("The queue entries were not saved")
             }
+            try afterRetryWrite?()
         }
     }
 

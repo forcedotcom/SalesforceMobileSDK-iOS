@@ -188,7 +188,8 @@ class QueueConflictTests: QueueStoreTestCase {
         try seedAccount("acc2", modified: newer)
         try syncManager.deleteLocal(soupName: Self.accounts, id: "acc1")
         try syncManager.deleteLocal(soupName: Self.accounts, id: "acc2")
-        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.newer]) }
+        // acc1: server newer than local (conflict); acc2: server strictly older than local (passes)
+        RecordingQueueTarget.retrieveResponder = { call in .success(["LastModifiedDate": call.objectId == "acc1" ? self.newer : self.older]) }
 
         let sync = try runQueueSync(mergeMode: .leaveIfChanged)
 
@@ -326,6 +327,8 @@ class QueueConflictTests: QueueStoreTestCase {
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(labels(), ["RETRIEVE Account/acc1", "PATCH Account/acc1", "PATCH Account/acc1"])
+        let payloads = RecordingQueueTarget.calls.filter { $0.method == "PATCH" }.map { $0.fields["Name"] as? String }
+        XCTAssertEqual(payloads, ["a1", "a2"], "the two updates are sent in queue order")
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
@@ -388,7 +391,9 @@ class QueueConflictTests: QueueStoreTestCase {
             XCTAssertEqual(sync.status, .failed)
             XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING", "PENDING"])
         }
-        XCTAssertEqual(try queueEntries()[0]["attempts"] as? Int, 2)
+        let entries = try queueEntries()
+        XCTAssertEqual(entries[0]["attempts"] as? Int, 2, "one attempt per run for the entry that failed")
+        XCTAssertEqual(entries[1]["attempts"] as? Int, 0, "the entry behind it was never tried")
         XCTAssertEqual(labels().filter { $0.hasPrefix("PATCH") }.count, 0)
     }
 
@@ -402,7 +407,7 @@ class QueueConflictTests: QueueStoreTestCase {
         let sync = try runQueueSync(mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertTrue(labels().contains("PATCH Account/acc1"))
+        XCTAssertEqual(labels(), ["PATCH Account/acc1"], "no retrieve is sent when there is no local date")
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
@@ -527,4 +532,60 @@ class QueueConflictTests: QueueStoreTestCase {
         XCTAssertEqual(labels(), ["RETRIEVE Account/acc1"])
         XCTAssertTrue(try queueEntries().isEmpty)
     }
+
+    // MARK: second-pass additions
+
+    func test_givenRetrieveAnswers2xxWithoutTheDate_whenUpdateReplayed_thenCountsAsConflict() throws {
+        try seedAccount("acc1", modified: older)
+        try update("acc1", "a1")
+        RecordingQueueTarget.retrieveResponder = { _ in .success([:]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["RETRIEVE Account/acc1"])
+        let entries = try queueEntries()
+        XCTAssertEqual(status(entries[0]), "PARKED")
+        XCTAssertTrue(lastErrorText(entries[0]).contains("Server record changed since the last sync down"))
+    }
+
+    func test_givenRetrieveAnswers404WithAnotherCode_whenDeleteReplayed_thenRecordLevelPermanentErrorAndNothingCompletedLocally() throws {
+        try seedAccount("acc1", modified: older)
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "acc1")
+        RecordingQueueTarget.retrieveResponder = { _ in .failure(self.notFound("INVALID_TYPE")) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["RETRIEVE Account/acc1"], "no DELETE is sent")
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(status(entries[0]), "PARKED")
+        XCTAssertTrue(lastErrorText(entries[0]).contains("INVALID_TYPE"))
+        XCTAssertNotNil(try record(Self.accounts, "acc1"), "the delete is not completed locally")
+    }
+
+    func test_givenRetrieveAnswers404WithAnotherCode_whenUpdateReplayed_thenParkedAsPermanentErrorNotAsDeletedOnServer() throws {
+        try seedAccount("acc1", modified: older)
+        try update("acc1", "a1")
+        RecordingQueueTarget.retrieveResponder = { _ in .failure(self.notFound("INVALID_TYPE")) }
+
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        let entries = try queueEntries()
+        XCTAssertEqual(status(entries[0]), "PARKED")
+        XCTAssertFalse(lastErrorText(entries[0]).contains("Server record was deleted"))
+    }
+
+    func test_givenTarget_whenRetrieveRequestBuilt_thenGetOfTheRecordWithTheModificationDateFieldOnly() throws {
+        let target = QueueSyncUpTarget()
+        let request = target.modificationDateRequest("Account", objectId: "acc1")
+        XCTAssertEqual(request.method, .GET)
+        XCTAssertTrue(request.path.hasSuffix("/sobjects/Account/acc1"), request.path)
+        XCTAssertEqual(request.queryParams?["fields"] as? String, "LastModifiedDate")
+
+        target.modificationDateFieldName = "ModX"
+        XCTAssertEqual(target.modificationDateRequest("Account", objectId: "acc1").queryParams?["fields"] as? String, "ModX")
+    }
+
 }

@@ -776,7 +776,7 @@ With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry tri
 
 ### JSON sync config
 
-`type: "queue"` in a sync-up config maps to `QueueSyncUpTarget`. `soupName` defaults to `mobilesync_queue`; `onPermanentError`, `maxAttempts` and `externalIdFieldName` are read from the target dict.
+`type: "queue"` in a sync-up config maps to `QueueSyncUpTarget`. `soupName` defaults to `mobilesync_queue`; `onPermanentError`, `maxAttempts` and `externalIdFieldName` are read from the target dict. The same default applies to an `iOSImpl` target that is a queue target. A malformed entry (unknown or non-string `type`, non-string `iOSImpl`, unknown class, missing soup name) is logged and skipped; the other entries of the file still load.
 
 ```json
 { "syncName": "queueSyncUp", "syncType": "syncUp", "target": {"type": "queue"}, "options": {"mergeMode": "LEAVE_IF_CHANGED"} }

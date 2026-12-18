@@ -295,13 +295,18 @@ public class QueueSyncUpTarget: SyncUpTarget {
         }
     }
 
+    /// The request of `retrieveModificationDate`.
+    func modificationDateRequest(_ objectType: String, objectId: String) -> RestRequest {
+        return RestClient.shared.requestForRetrieve(withObjectType: objectType, objectId: objectId, fieldList: modificationDateFieldName, apiVersion: nil)
+    }
+
     /// `GET /sobjects/<type>/<id>?fields=<modificationDateFieldName>`: the modification date of a server record, for the conflict
     /// check. Calls `onComplete` with the response, `onFail` with the error (a `404` is an error: the record is gone).
     func retrieveModificationDate(_ objectType: String,
                                   objectId: String,
                                   onComplete: @escaping ([AnyHashable: Any]?) -> Void,
                                   onFail: @escaping (NSError) -> Void) {
-        let request = RestClient.shared.requestForRetrieve(withObjectType: objectType, objectId: objectId, fieldList: modificationDateFieldName, apiVersion: nil)
+        let request = modificationDateRequest(objectType, objectId: objectId)
         NetworkUtils.sendRequest(withMobileSyncUserAgent: request) { _, error, _ in
             onFail((error ?? QueueSyncUpTarget.recordError("The modification date lookup failed")) as NSError)
         } successBlock: { response, _ in
