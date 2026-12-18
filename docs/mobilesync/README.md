@@ -591,7 +591,7 @@ The sync manager can record local changes in an ordered queue, one entry per cha
 
 - **The name is not reserved.** If a soup with that name already exists with different index paths or types, it is assumed to be an older queue and is altered with re-indexing. **If an app owns a soup with that name, its indexes are replaced and its data is re-indexed, so do not use that name.**
 - **No visible effect without the write API:** the soup stays empty.
-- **`sequence`** is allocated inside the write transaction as `MAX(sequence) + 1` (1 for an empty queue). It is unique and monotonic across record soups, and a rolled-back write does not use a number.
+- **`sequence`** is allocated inside the write transaction as one more than the highest ever allocated: a mark kept in the `mobilesync_queue_state` soup, or for a store that has no mark yet the maximum sequence in the queue. It is unique and monotonic across record soups, is never reused after the queue drains (a sequence listed earlier cannot designate a newer entry), and a rolled-back write does not use a number.
 
 | Path | Index type | Content |
 |---|---|---|
@@ -743,6 +743,7 @@ try syncManager.discardParkedEntries([NSNumber(value: 12)])
 - `listParkedEntries` returns the `PARKED` entries: `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts`, `sequence` and, when the replay wrote an error, `lastError` (a server error or a local one, such as a record missing from its soup). Entries with a `lastError` are the root causes; a dependant parked before any send has none. The record's local edits are still in its soup (a root cause's record carries `__last_error__`).
 - `retryParkedEntries` unparks the given roots and their parked dependants, resets `attempts` to 0 and marks the roots `skipConflictCheck`, so the next replay sends them without the conflict check (the user chose to overwrite the server).
 - `discardParkedEntries` removes the given roots and their dependants. A record left with no entries is reverted: a locally created record is deleted; any other record gets its dirty flags and `__last_error__` cleared and keeps its values. Discarding a root `CREATE` of a local id removes all entries of that record.
+- If a retry happens while a replay runs, the entries that depend on the retried entry are left `PENDING` by that replay (not parked), so the next run sends them after it.
 - All three fail with `LocalWriteError.entryNotParked` (915) if a sequence does not exist or is not `PARKED`; nothing is changed.
 - Dependants are computed with the same blocking rules as the replay, except that upsert-key dependants cannot be resolved without a target (see limitations).
 
@@ -765,7 +766,7 @@ An `UPDATE` answered with HTTP 404 and error code `NOT_FOUND` or `ENTITY_IS_DELE
 
 ### Conflict check
 
-With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry triggers one classified fetch of the record's modification date before it is sent, once per record per run. If the server record is newer than the local copy (same comparison as the flag-based sync up), or was deleted, the entry is parked with its dependants (`lastError`: "Server record changed since the last sync down" or "Server record was deleted"). A transport error on the fetch ends the sync `FAILED` as for any transient error; other errors are record-level permanent errors. A `DELETE` of a record already deleted on the server completes locally with no request.
+With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry triggers one classified fetch of the record's modification date before it is sent, once per record per run. If the server record is newer than the local copy (same comparison as the flag-based sync up), or was deleted, the entry is parked with its dependants (`lastError`: "Server record changed since the last sync down" or "Server record was deleted"). A transport error on the fetch ends the sync `FAILED` as for any transient error; other errors are record-level permanent errors. A `DELETE` of a record already deleted on the server completes locally with no request. The entry is read again when the answer arrives: if a sync down dropped it meanwhile, nothing is sent or written.
 
 - `OVERWRITE` never checks. `CREATE` and local-id `DELETE` are never checked, and records created or re-created in the same run are exempt.
 - The fetch is skipped when the local copy has no modification date.

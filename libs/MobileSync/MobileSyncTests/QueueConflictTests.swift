@@ -497,4 +497,34 @@ class QueueConflictTests: QueueStoreTestCase {
         XCTAssertEqual(labels().filter { $0.hasPrefix("RETRIEVE") }.count, 2)
     }
 
+
+    func test_givenEntryDroppedWhileConflictLookupInFlight_whenLookupPasses_thenNothingIsSent() throws {
+        try seedAccount("acc1", modified: older)
+        try update("acc1", "a1")
+        RecordingQueueTarget.retrieveResponder = { _ in
+            // An overwriting sync down saves the record and drops its entries while the request is in flight
+            try? SyncQueue.dropEntries(in: self.store, soupName: Self.accounts, ids: ["acc1"])
+            return .success(["LastModifiedDate": self.older])
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["RETRIEVE Account/acc1"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenEntryDroppedWhileConflictLookupInFlight_whenLookupFindsConflict_thenEntryNotResurrected() throws {
+        try seedAccount("acc1", modified: older)
+        try update("acc1", "a1")
+        RecordingQueueTarget.retrieveResponder = { _ in
+            try? SyncQueue.dropEntries(in: self.store, soupName: Self.accounts, ids: ["acc1"])
+            return .success(["LastModifiedDate": self.newer])
+        }
+
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(labels(), ["RETRIEVE Account/acc1"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
 }

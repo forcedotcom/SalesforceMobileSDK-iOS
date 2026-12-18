@@ -100,6 +100,13 @@ public final class SyncQueue: NSObject {
         return specs.compactMap { SoupIndex(path: $0.0, indexType: $0.1, columnName: nil) }
     }
 
+    /// Soup that holds the high-water mark of the sequence (one row, `key` = `sequence`): sequences are never reused, even when the
+    /// queue drains. An older store has no mark: the first allocation falls back to the maximum sequence of the queue.
+    static let stateSoupName = "mobilesync_queue_state"
+    private static let stateKeyField = "key"
+    private static let stateValueField = "value"
+    private static let sequenceKey = "sequence"
+
     // MARK: Registration
 
     /// Registers the queue soup in the given store if it is missing. If it exists with index paths or index
@@ -107,6 +114,10 @@ public final class SyncQueue: NSObject {
     /// - Parameter store: the store that holds the queue soup.
     @objc(setupQueueSoupIfNeeded:)
     public static func setupQueueSoupIfNeeded(_ store: SmartStore) {
+        if !store.soupExists(forName: stateSoupName), let keyIndex = SoupIndex(path: stateKeyField, indexType: kSoupIndexTypeString, columnName: nil),
+           let valueIndex = SoupIndex(path: stateValueField, indexType: kSoupIndexTypeInteger, columnName: nil) {
+            try? store.registerSoup(withName: stateSoupName, withIndices: [keyIndex, valueIndex])
+        }
         let specs = indexSpecs
         let exists = store.soupExists(forName: soupName)
         if exists && hasExpectedIndexes(store.indices(forSoupNamed: soupName), expected: specs) {
@@ -126,17 +137,28 @@ public final class SyncQueue: NSObject {
 
     // MARK: Sequence and entries
 
-    /// Allocates the next sequence number: the maximum existing one plus one, or 1 when the queue is empty.
-    /// Must be called inside the transaction that inserts the entry (it sees the transaction's own writes).
+    /// Allocates the next sequence number: one more than the highest ever allocated (the persisted mark, or for a store written
+    /// before the mark existed the maximum sequence still in the queue). A sequence is never reused, so a sequence that a caller
+    /// listed earlier cannot designate a newer entry. Must be called inside the transaction that inserts the entry: the mark is
+    /// written there, so a rolled-back write does not use a number.
     static func nextSequence(in transaction: SmartStore.Transaction) throws -> Int {
-        let smartSql = "SELECT MAX({\(soupName):\(sequenceField)}) FROM {\(soupName)}"
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1) else {
+        let maxSql = "SELECT MAX({\(soupName):\(sequenceField)}) FROM {\(soupName)}"
+        let markSql = "SELECT {\(stateSoupName):\(stateValueField)} FROM {\(stateSoupName)} WHERE {\(stateSoupName):\(stateKeyField)} = '\(sequenceKey)'"
+        guard let maxSpec = QuerySpec.buildSmartQuerySpec(smartSql: maxSql, pageSize: 1),
+              let markSpec = QuerySpec.buildSmartQuerySpec(smartSql: markSql, pageSize: 1) else {
             throw LocalWriteError.storeFailure.error("Could not build the sequence query")
         }
-        let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: nil)
         // MAX of no rows still returns one row holding NULL
-        let max = ((rows.first as? [Any])?.first as? NSNumber)?.intValue ?? 0
-        return max + 1
+        let rows = try transaction.query(using: maxSpec, startingFromPageIndex: 0, whereArgs: nil)
+        let queueMax = ((rows.first as? [Any])?.first as? NSNumber)?.intValue ?? 0
+        let markRows = try transaction.query(using: markSpec, startingFromPageIndex: 0, whereArgs: nil)
+        let mark = ((markRows.first as? [Any])?.first as? NSNumber)?.intValue ?? 0
+        let next = Swift.max(queueMax, mark) + 1
+        let saved = try transaction.upsert(entries: [[stateKeyField: sequenceKey, stateValueField: next]], forSoupNamed: stateSoupName, withExternalIdPath: stateKeyField)
+        if saved.count != 1 {
+            throw LocalWriteError.storeFailure.error("The sequence mark was not saved")
+        }
+        return next
     }
 
     // MARK: Parking and dropping
@@ -317,22 +339,30 @@ public final class SyncQueue: NSObject {
 
     // MARK: Inspection (list, retry, discard)
 
+    /// Page size of `entries(in:status:)`, and a hook called after each page (tests).
+    static var entriesPageSize: UInt = 1000
+    static var afterEntriesPage: (() -> Void)?
+
     /// The entries of the queue with the given status (any status if nil), in `sequence` order, read from the store.
+    /// Pages by key (`sequence` greater than the last one read), not by offset: an entry removed between two pages cannot make
+    /// the next page skip another one. Sequences are unique and never reused.
     static func entries(in store: SmartStore, status: Status? = nil) throws -> [QueueEntry] {
         let queue = soupName
-        let filter = status.map { " WHERE {\(queue):\(statusField)} = '\($0.rawValue)'" } ?? ""
-        let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)}\(filter) ORDER BY {\(queue):\(sequenceField)} ASC"
-        let pageSize: UInt = 1000
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
-            throw LocalWriteError.storeFailure.error("Could not build the queue query")
-        }
+        let filter = status.map { " AND {\(queue):\(statusField)} = '\($0.rawValue)'" } ?? ""
         var entries: [QueueEntry] = []
-        var page: UInt = 0
+        var last = Int.min
         while true {
-            let rows = try store.query(using: querySpec, startingFromPageIndex: page) as? [[Any]] ?? []
-            entries.append(contentsOf: rows.compactMap { ($0.first as? [String: Any]).flatMap { QueueEntry($0) } })
-            if rows.count < pageSize { return entries }
-            page += 1
+            let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(sequenceField)} > \(last)\(filter) ORDER BY {\(queue):\(sequenceField)} ASC"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: entriesPageSize) else {
+                throw LocalWriteError.storeFailure.error("Could not build the queue query")
+            }
+            let rows = try store.query(using: querySpec, startingFromPageIndex: 0) as? [[Any]] ?? []
+            let page = rows.compactMap { ($0.first as? [String: Any]).flatMap { QueueEntry($0) } }
+            entries.append(contentsOf: page)
+            if rows.count < Int(entriesPageSize) { return entries }
+            guard let lastSequence = page.last?.sequence, lastSequence > last else { return entries }
+            last = lastSequence
+            afterEntriesPage?()
         }
     }
 

@@ -293,7 +293,61 @@ class QueueInspectionTests: QueueStoreTestCase {
         try runQueueSync(mergeMode: .leaveIfChanged)
 
         XCTAssertFalse(labels().contains("PATCH Account/acc1"), "the newer update must not be sent while the older one is not")
-        XCTAssertEqual(try queueEntries().count, 2)
+        // The newer entry waits for the next run: it is left pending, not parked
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING"])
+
+        QueueSyncUpTask.afterStartupSnapshot = nil
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc1"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenSequenceListedBefore_whenQueueDrainsAndNewEntryParks_thenOldSequenceRejectedAndNewEntryUntouched() throws {
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n", "LastModifiedDate": older])
+        try update("acc1", "a1")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        try runQueueSync(mergeMode: .leaveIfChanged)
+        let listed = try syncManager.listParkedEntries()
+        let oldSequence = try XCTUnwrap((listed.first?["sequence"] as? NSNumber))
+        try syncManager.discardParkedEntries([oldSequence])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        try update("acc1", "a2")
+        try runQueueSync(mergeMode: .leaveIfChanged)
+        let before = try snapshot()
+        XCTAssertEqual(try queueEntries().count, 1)
+        XCTAssertEqual(status(try XCTUnwrap(try queueEntries().first)), "PARKED")
+
+        XCTAssertThrowsError(try syncManager.retryParkedEntries([oldSequence])) { error in
+            XCTAssertEqual((error as NSError).code, LocalWriteError.entryNotParked.rawValue)
+        }
+        XCTAssertThrowsError(try syncManager.discardParkedEntries([oldSequence]))
+
+        XCTAssertEqual(try snapshot(), before)
+        XCTAssertNotEqual(try queueEntries().first?["sequence"] as? Int, oldSequence.intValue)
+    }
+
+    func test_givenEntriesRemovedBetweenPages_whenQueueRead_thenNoEntrySkipped() throws {
+        for id in ["acc1", "acc2", "acc3", "acc4", "acc5"] {
+            try seedServerRecord(Self.accounts, id: id, type: "Account", fields: ["Name": "n"])
+            try update(id, "x")
+        }
+        let first = try XCTUnwrap(try queueEntries().first?[SmartStore.soupEntryId] as? NSNumber)
+        SyncQueue.entriesPageSize = 2
+        var removed = false
+        SyncQueue.afterEntriesPage = {
+            if !removed {
+                removed = true
+                try? self.store.remove(entryIds: [first], forSoupNamed: SyncQueue.soupName)
+            }
+        }
+        defer { SyncQueue.entriesPageSize = 1000; SyncQueue.afterEntriesPage = nil }
+
+        let sequences = try SyncQueue.entries(in: store).map { $0.sequence }
+
+        XCTAssertEqual(sequences, [1, 2, 3, 4, 5])
     }
 
     func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {

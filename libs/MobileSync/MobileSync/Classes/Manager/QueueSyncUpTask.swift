@@ -62,6 +62,9 @@ public class QueueSyncUpTask: SFSyncTask {
     private(set) var idMap: [RecordKey: String] = [:]
     /// What is blocked in this run: the records with a rejected or deferred entry, and what depends on them.
     private let blocks = QueueBlocks()
+    /// Records behind parked entries that were retried after the start of the run: their later entries wait for the next run (left
+    /// `PENDING`, not parked), so the retried entry is sent first then.
+    private let retriedBlocks = QueueBlocks()
     /// Records whose conflict check is settled in this run: checked once (the first `UPDATE` / `DELETE` entry that the replay reaches),
     /// created or re-created by the run (the server record was just written), or sent after a retry (no check).
     private var conflictDecided = Set<ConflictKey>()
@@ -143,6 +146,8 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         queueTarget = target
         blocks.target = target
+        retriedBlocks.target = target
+        retriedBlocks.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
         blocks.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
         SyncQueue.setupQueueSoupIfNeeded(store)
         do {
@@ -244,6 +249,12 @@ public class QueueSyncUpTask: SFSyncTask {
                 }
             }
 
+            // Behind an entry that was retried since the start of the run (and is not sent in this run): wait for the next run
+            if !isDeferred(entry), retriedBlocks.isDeferred(entry) {
+                retriedBlocks.block(entry)
+                index += 1
+                continue
+            }
             if isDeferred(entry) {
                 if upsertKey(of: entry) != nil { return deferUpsert(entry, next: index + 1) }
                 if !parkDependant(entry) { return }
@@ -460,9 +471,22 @@ public class QueueSyncUpTask: SFSyncTask {
             return send(entry, next: next)
         }
         let local = RecordModDate(timestamp: timestamp, isDeleted: entry.kind == .delete)
+        // The entry may have been removed (an overwriting sync down) or parked while the request was in flight: nothing is sent or
+        // written for it then. Returns the current entry, or nil after going on (or failing).
+        let revalidate: () -> QueueEntry? = { [self] in
+            if shouldStop() { return nil }
+            do {
+                if let current = try load(entryId: entry.entryId)?.entry { return current }
+            } catch {
+                failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+                return nil
+            }
+            replay(from: next)
+            return nil
+        }
         let decide: (RecordModDate) -> Void = { [self] remote in
             // The answer came after a stop or a cancellation: no new request
-            if shouldStop() { return }
+            guard let entry = revalidate() else { return }
             if target.isNewerThanServer(local, remoteModDate: remote) {
                 conflictDecided.insert(key)
                 if entry.kind == .delete && remote.isDeleted {
@@ -485,7 +509,10 @@ public class QueueSyncUpTask: SFSyncTask {
         }, onFail: { [self] error in
             if QueueSyncUpTarget.isRecordGone(error) {
                 decide(RecordModDate(timestamp: nil, isDeleted: true))
-            } else if QueueSyncUpTarget.isTransportError(error) {
+                return
+            }
+            guard let entry = revalidate() else { return }
+            if QueueSyncUpTarget.isTransportError(error) {
                 transportFailure(entry, error: error, message: "Conflict check failed for queue entry \(entry.sequence)")
             } else if permanentFailure(entry, error: error) {
                 replay(from: next)
@@ -1177,13 +1204,17 @@ public class QueueSyncUpTask: SFSyncTask {
             let snapshot = parkedSeeds[seedIndex]
             // The row is read again: a create replayed since the snapshot (or since this entry was parked) rewrote its record id
             // and references, and it is the current ones that block the later entries
-            var current: QueueEntry?
+            var currentRaw: [String: Any]?
             try transact { transaction in
-                if let raw = try transaction.retrieve(usingSoupEntryIds: [snapshot.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] {
-                    current = QueueEntry(raw)
-                }
+                currentRaw = try transaction.retrieve(usingSoupEntryIds: [snapshot.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
             }
-            guard let seed = current else {
+            guard let raw = currentRaw, let seed = QueueEntry(raw) else {
+                seedIndex += 1
+                continue
+            }
+            // The seed may have been retried since the snapshot: it is not sent in this run, so what depends on it waits
+            if raw[SyncQueue.statusField] as? String != SyncQueue.Status.parked.rawValue {
+                retriedBlocks.block(seed)
                 seedIndex += 1
                 continue
             }
