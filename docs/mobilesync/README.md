@@ -730,16 +730,21 @@ Summary of the behavior:
 | 404 on `DELETE` | Success |
 | 404 on `UPDATE` | See [404 on update](#404-on-update) |
 
-**Inspecting parked entries.** There is no public inspection, retry or discard API yet, and `SyncQueue.unpark` is internal. Until an API ships, query the queue soup with SmartStore:
+### Inspecting, retrying and discarding parked entries
+
+Three synchronous calls on `SyncManager` (`SFMobileSyncSyncManager`), keyed by the entry `sequence`. Each runs in one SmartStore transaction and is all-or-nothing. They are not blocked by a running replay.
 
 ```swift
-let sql = "SELECT {mobilesync_queue:_soup} FROM {mobilesync_queue} WHERE {mobilesync_queue:status} = 'PARKED' ORDER BY {mobilesync_queue:sequence}"
-let spec = QuerySpec.buildSmartQuerySpec(smartSql: sql, pageSize: 100)
+let parked = try syncManager.listParkedEntries()        // [[String: Any]], ordered by sequence
+try syncManager.retryParkedEntries([NSNumber(value: 12)])
+try syncManager.discardParkedEntries([NSNumber(value: 12)])
 ```
 
-- Each entry has `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts` and `sequence`. `lastError` (a server error or a local one, such as a record missing from its soup) is present only when the replay wrote an error: a parked root cause has one (its record carries `__last_error__`), a dependant that was parked before any send has none.
-- Entries with a `lastError` are the root causes. Dependants have none.
-- The record's local edits are still in its soup.
+- `listParkedEntries` returns the `PARKED` entries: `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts`, `sequence` and, when the replay wrote an error, `lastError` (a server error or a local one, such as a record missing from its soup). Entries with a `lastError` are the root causes; a dependant parked before any send has none. The record's local edits are still in its soup (a root cause's record carries `__last_error__`).
+- `retryParkedEntries` unparks the given roots and their parked dependants, resets `attempts` to 0 and marks the roots `skipConflictCheck`, so the next replay sends them without the conflict check (the user chose to overwrite the server).
+- `discardParkedEntries` removes the given roots and their dependants. A record left with no entries is reverted: a locally created record is deleted; any other record gets its dirty flags and `__last_error__` cleared and keeps its values. Discarding a root `CREATE` of a local id removes all entries of that record.
+- All three fail with `LocalWriteError.entryNotParked` (915) if a sequence does not exist or is not `PARKED`; nothing is changed.
+- Dependants are computed with the same blocking rules as the replay, except that upsert-key dependants cannot be resolved without a target (see limitations).
 
 ### 404 on update
 
@@ -757,6 +762,22 @@ An `UPDATE` answered with HTTP 404 and error code `NOT_FOUND` or `ENTITY_IS_DELE
 - A cached-row field that holds a reference to a record that is parked, blocked or not created yet is neither sent nor left out of the re-create body (the record would be re-created unlinked and marked clean): the update is parked with the error "not re-created: references a record that is parked or not yet created", and the re-create happens on a later run. A reference is such when it is still a local id, the id of a record that has a parked entry, or an id that a parked or rejected upsert resolved to in the run (the lookups of the upserts that a write of the run made stale are refreshed first). Ids are compared in their canonical form (15 and 18 characters match). A reference to a record created earlier in the run is replaced by its server id. The external id field is a key, not a reference: it is never rewritten with the id map. The values of the replayed entry as it is when the answer comes (a sync down may have remapped them since the request) win over the cached row.
 - The re-create body never holds the read-only modification date (`modificationDateFieldName`, like the field builder of a normal sync up) or the id field. A later pending edit of the same record that sets a reference to a record that is parked, blocked or not created yet also parks the update (its other fields are in the cached row and would reach the server before that edit is parked).
 - If the cached row holds the external id of an older upsert that is rejected or deferred (and this entry does not assign it), the record is not re-created: the entry is parked as a dependant of that upsert, so the repaired upsert cannot overwrite the newer edit.
+
+### Conflict check
+
+With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry triggers one classified fetch of the record's modification date before it is sent, once per record per run. If the server record is newer than the local copy (same comparison as the flag-based sync up), or was deleted, the entry is parked with its dependants (`lastError`: "Server record changed since the last sync down" or "Server record was deleted"). A transport error on the fetch ends the sync `FAILED` as for any transient error; other errors are record-level permanent errors. A `DELETE` of a record already deleted on the server completes locally with no request.
+
+- `OVERWRITE` never checks. `CREATE` and local-id `DELETE` are never checked, and records created or re-created in the same run are exempt.
+- The fetch is skipped when the local copy has no modification date.
+- Resolve a parked conflict with `retryParkedEntries` (overwrite the server) or `discardParkedEntries` (take the server's version at the next sync down).
+
+### JSON sync config
+
+`type: "queue"` in a sync-up config maps to `QueueSyncUpTarget`. `soupName` defaults to `mobilesync_queue`; `onPermanentError`, `maxAttempts` and `externalIdFieldName` are read from the target dict.
+
+```json
+{ "syncName": "queueSyncUp", "syncType": "syncUp", "target": {"type": "queue"}, "options": {"mergeMode": "LEAVE_IF_CHANGED"} }
+```
 
 ### Sync Down Consistency
 
@@ -785,13 +806,14 @@ iOS details:
 
 ### Known Limitations (iOS)
 
-- `mergeMode` is used only by the 404-on-update rule, and `fieldlist` only for the re-create there. There is no conflict check yet.
+- `mergeMode` drives the conflict check and the 404-on-update rule; `fieldlist` is used only for the re-create there.
+- The inspection API cannot resolve dependants that are blocked only through an upsert key (it has no target); such entries stay parked and must be listed and retried or discarded explicitly.
 - Lookup fields in the **record soup copies** of later, still-unsent records keep the local id until the next sync down. The queue entries are remapped, so what the server receives is correct.
 - `mobilesync_queue` and `syncs_soup` are not reserved names: setup alters the indexes of an existing soup with one of these names if its schema differs. An app that owns a soup with one of these names must rename it.
 - Field names containing `.` are treated as JSON paths by the request builder.
 - A plain `CREATE` or a 404 re-create is a `POST`: if the server commits it but the answer or the local commit is lost, a retry creates a second record. Set `externalIdFieldName` to a **Unique** External Id field with a stable value to make the CREATE an upsert.
 - Ghost cleanup removes only clean records, so it can leave an entry for a record it deleted. That entry is parked later as "record missing".
-- Not covered yet: parent/children trees (`parentRef`), per-field conflicts, batching, coalescing, the inspection, retry and discard API, `type: "queue"` in the JSON sync config, and Cordova / React Native bridges.
+- Not covered yet: parent/children trees (`parentRef`), per-field conflicts, batching, coalescing, and Cordova / React Native bridges.
 
 - **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
 - **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run, unless a sync down with a custom `idFieldName` replaced the local row by that key: the replaced row's entries are then dropped, and the entries that referred to the local id are rewritten to the server id. A queued `CREATE` whose external id field held the replaced local id stays a plain create (the fields that held the local id are recorded in the entry, so a create that only referenced the local id in a lookup field is still sent as an upsert if it has an external id). A 404 on an update is not re-created, and the entry is parked, when the record's external id matches an older rejected upsert, when this entry or a later one of the record assigns the external id field, or when the entry was dropped by a sync down while the update was in flight (then nothing is written). A subclass that overrides `getIdsToSkip` keeps its full result for the leave-if-changed skip.
@@ -947,7 +969,7 @@ xcodebuild test -workspace SalesforceMobileSDK-iOS.xcworkspace \
     -scheme MobileSyncTests -destination 'platform=iOS Simulator,...'
 ```
 
-Key test files: `SyncManagerTestCase.m`, `SyncDownTests.m`, `SyncUpTests.m`, `ParentChildrenSyncTests.m`, `BriefcaseSyncDownTests.swift`, `SyncQueueTests.swift`, `LocalWriteTests.swift`.
+Key test files: `SyncManagerTestCase.m`, `SyncDownTests.m`, `SyncUpTests.m`, `ParentChildrenSyncTests.m`, `BriefcaseSyncDownTests.swift`, `SyncQueueTests.swift`, `LocalWriteTests.swift`, `QueueConflictTests.swift`, `QueueInspectionTests.swift`.
 
 `SyncQueueTests`, `LocalWriteTests` and `QueueSyncUpTests` need no network or org login: plain `XCTestCase`s on a global store. `QueueSyncUpTests` intercepts the REST helper methods with a `QueueSyncUpTarget` subclass (`RecordingQueueTarget`).
 
