@@ -210,6 +210,31 @@
         "fieldlist":[],
         "mergeMode":"LEAVE_IF_CHANGED"
       }
+    },
+    {
+      "syncName": "queueSyncUp",
+      "syncType": "syncUp",
+      "target": {
+        "type": "queue",
+        "onPermanentError": "STOP",
+        "maxAttempts": 3
+      },
+      "options": {
+        "fieldlist": [],
+        "mergeMode": "LEAVE_IF_CHANGED"
+      }
+    },
+    {
+      "syncName": "queueSyncUpWithSoup",
+      "syncType": "syncUp",
+      "soupName": "my_queue",
+      "target": {
+        "type": "queue"
+      },
+      "options": {
+        "fieldlist": [],
+        "mergeMode": "OVERWRITE"
+      }
     }
   ]
 }

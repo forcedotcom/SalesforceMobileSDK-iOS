@@ -372,4 +372,54 @@
     expectedTotalSize:-1];
 }
 
+- (void) testQueueSyncUpFromConfig {
+    [self.sdkManager setupUserSyncsFromDefaultConfig];
+
+    SFSyncState* sync = [self.syncManager getSyncStatusByName:@"queueSyncUp"];
+    XCTAssertNotNil(sync);
+    XCTAssertEqual(sync.type, SFSyncStateSyncTypeUp);
+    XCTAssertEqualObjects(sync.soupName, @"mobilesync_queue");
+    XCTAssertTrue([sync.target isKindOfClass:[SFQueueSyncUpTarget class]]);
+    SFQueueSyncUpTarget* target = (SFQueueSyncUpTarget*) sync.target;
+    // the options are Swift-only: read them through the persisted form
+    XCTAssertEqualObjects([target asDict][@"onPermanentError"], @"STOP");
+    XCTAssertEqualObjects([target asDict][@"maxAttempts"], @3);
+    XCTAssertEqual(sync.options.mergeMode, SFSyncStateMergeModeLeaveIfChanged);
+    XCTAssertEqual(sync.status, SFSyncStateStatusNew);
+}
+
+- (void) testQueueSyncUpFromConfigWithSoupNameAndDefaults {
+    [self.sdkManager setupUserSyncsFromDefaultConfig];
+
+    SFSyncState* sync = [self.syncManager getSyncStatusByName:@"queueSyncUpWithSoup"];
+    XCTAssertNotNil(sync);
+    XCTAssertEqualObjects(sync.soupName, @"my_queue");
+    XCTAssertTrue([sync.target isKindOfClass:[SFQueueSyncUpTarget class]]);
+    SFQueueSyncUpTarget* target = (SFQueueSyncUpTarget*) sync.target;
+    XCTAssertEqualObjects([target asDict][@"onPermanentError"], @"PARK");
+    XCTAssertEqualObjects([target asDict][@"maxAttempts"], @0);
+}
+
+- (void) testQueueSyncUpFromConfigIsIdempotentAndImplKeyFormStillWorks {
+    [self.sdkManager setupUserSyncsFromDefaultConfig];
+    NSInteger syncId = [self.syncManager getSyncStatusByName:@"queueSyncUp"].syncId;
+    [self.sdkManager setupUserSyncsFromDefaultConfig];
+    XCTAssertEqual([self.syncManager getSyncStatusByName:@"queueSyncUp"].syncId, syncId);
+
+    SFSyncUpTarget* viaImpl = [SFSyncUpTarget newFromDict:@{@"iOSImpl": @"SFQueueSyncUpTarget"}];
+    XCTAssertTrue([viaImpl isKindOfClass:[SFQueueSyncUpTarget class]]);
+    SFSyncUpTarget* viaType = [SFSyncUpTarget newFromDict:@{@"type": @"queue"}];
+    XCTAssertTrue([viaType isKindOfClass:[SFQueueSyncUpTarget class]]);
+}
+
+- (void) testRestAndCustomSyncUpConfigsUnchangedByQueueType {
+    SFSyncUpTarget* rest = [SFSyncUpTarget newFromDict:@{@"type": @"rest"}];
+    XCTAssertTrue([rest isKindOfClass:[SFCollectionSyncUpTarget class]]);
+    XCTAssertFalse([rest isKindOfClass:[SFQueueSyncUpTarget class]]);
+    SFSyncUpTarget* none = [SFSyncUpTarget newFromDict:nil];
+    XCTAssertTrue([none isKindOfClass:[SFCollectionSyncUpTarget class]]);
+    SFSyncUpTarget* custom = [SFSyncUpTarget newFromDict:@{@"iOSImpl": @"SFParentChildrenSyncUpTarget"}];
+    XCTAssertTrue([custom isKindOfClass:[SFParentChildrenSyncUpTarget class]]);
+}
+
 @end

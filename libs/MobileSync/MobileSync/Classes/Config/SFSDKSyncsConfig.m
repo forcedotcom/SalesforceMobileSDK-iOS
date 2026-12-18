@@ -34,6 +34,9 @@ static NSString *const kSyncsConfigSyncType = @"syncType";
 static NSString *const kSyncsConfigOptions = @"options";
 static NSString *const kSyncsConfigSoupName = @"soupName";
 static NSString *const kSyncsConfigTarget = @"target";
+static NSString *const kSyncsConfigTargetType = @"type";
+static NSString *const kSyncsConfigQueueTargetType = @"queue";
+static NSString *const kSyncsConfigQueueSoupName = @"mobilesync_queue";
 
 @interface SFSDKSyncsConfig ()
 
@@ -72,6 +75,12 @@ static NSString *const kSyncsConfigTarget = @"target";
         SFSyncStateSyncType syncType = [SFSyncState syncTypeFromString:syncConfig[kSyncsConfigSyncType]];
         SFSyncOptions * syncOptions = [SFSyncOptions newFromDict:syncConfig[kSyncsConfigOptions]];
         NSString* soupName = syncConfig[kSyncsConfigSoupName];
+        // A queue sync up replays the queue soup: no soupName needed in the config
+        NSDictionary *targetConfig = syncConfig[kSyncsConfigTarget];
+        if (soupName == nil && syncType == SFSyncStateSyncTypeUp && [targetConfig isKindOfClass:[NSDictionary class]]
+            && [targetConfig[kSyncsConfigTargetType] isEqualToString:kSyncsConfigQueueTargetType]) {
+            soupName = kSyncsConfigQueueSoupName;
+        }
         [SFSDKMobileSyncLogger d:[self class] format:@"Creating sync: %@", syncName];
 
         switch (syncType) {
