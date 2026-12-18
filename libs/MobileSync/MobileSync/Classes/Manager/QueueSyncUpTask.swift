@@ -1071,7 +1071,18 @@ public class QueueSyncUpTask: SFSyncTask {
     private func dependants(of root: QueueEntry) throws -> [QueueEntry] {
         block(root)
         guard let position = entryIds.firstIndex(of: root.entryId), position + 1 < entryIds.count else { return [] }
+        // The dependants block each other (transitive) while the closure is computed, but the block of a dependant applies only
+        // to the entries after it: the sets are restored, and each dependant joins the parked seeds that the replay activates
+        // when it passes their sequence (an earlier independent entry of the same record must still be sent)
+        let saved = (blockedRecords, blockedIds, blockedServerIds, blockedUpserts)
         var result: [QueueEntry] = []
+        defer {
+            (blockedRecords, blockedIds, blockedServerIds, blockedUpserts) = saved
+            for child in result {
+                let at = parkedSeeds[seedIndex...].firstIndex { $0.sequence > child.sequence } ?? parkedSeeds.endIndex
+                parkedSeeds.insert(child, at: at)
+            }
+        }
         for entryId in entryIds[(position + 1)...] {
             // An upsert create has a destination to look up before it is parked: the replay loop handles it
             guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry) == nil, isDeferred(loaded.entry) else { continue }

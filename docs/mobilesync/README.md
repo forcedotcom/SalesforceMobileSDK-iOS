@@ -768,7 +768,7 @@ iOS save paths:
 | Layout and metadata targets | None (they do not save app records) |
 
 iOS details:
-- **Matching:** ids are matched on `(soupName, recordId)`, in chunks of 500. Queue entries are keyed by the record's `Id`: with a target whose `idFieldName` is another field, the entries dropped are those of the `Id` of the row that the save replaces (read in the transaction before the save; none for a new row), not those of the id field's value, which can be the `Id` of an unrelated row. If the store has no queue soup, nothing happens and nothing is created.
+- **Matching:** ids are matched on `(soupName, recordId)`, in chunks of 500. Queue entries are keyed by the record's `Id`: with a target whose `idFieldName` is another field, the entries dropped are those of the `Id` of the row that the save replaces (read in the transaction before the save; none for a new row), not those of the id field's value, which can be the `Id` of an unrelated row. A dotted id field (`Parent.Id`) is followed the way SmartStore follows it when it upserts. If the store has no queue soup, nothing happens and nothing is created.
 - **`LEAVE_IF_CHANGED` re-check:** dirtiness is read again inside the save transaction, so an edit made while the sync down runs is never overwritten. A parent-children sync skips the whole tree when the parent or any child is dirty. A briefcase sync uses the dirty ids of all its soups.
 - **Failure:** if the transaction fails, the sync down fails (status `failed`) and the page is not reported as saved.
 - **Internal API:** the entries are removed through `SyncQueue.dropEntries` (not public).

@@ -517,6 +517,21 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try queueEntries().first?["changes"] as? [String: String], ["Name": "edit-for-B"])
     }
 
+    func test_givenNestedCustomIdPath_whenSyncDownOverwrite_thenEntriesOfReplacedRowDropped() throws {
+        // SmartStore follows dotted paths: the row of Parent.Id = P is replaced, its Id (A) is the queue key
+        let indices = ["Id", "Parent.Id", "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: "nested", withIndices: indices)
+        try seedServerRecord("nested", id: "A", type: "Thing", fields: ["Parent": ["Id": "P"], "Name": "old"])
+        try seedServerRecord("nested", id: "B", type: "Thing", fields: ["Parent": ["Id": "Q"], "Name": "old"])
+        try edit("nested", "A", "localA")
+        try edit("nested", "B", "localB")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[["Id": "A", "Parent": ["Id": "P"], "Name": "server", "attributes": ["type": "Thing"]]]], idFieldName: "Parent.Id"), soupName: "nested", mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record("nested", "A")), "server")
+        XCTAssertEqual(try entryLabels(), ["nested/B/UPDATE/PENDING"], "the stale edit of the replaced row is dropped, the other one stays")
+    }
+
     // MARK: AC24 ghosts
 
     func test_givenDirtyRecordWithEntryAndCleanGhost_whenCleanGhosts_thenOnlyCleanGhostDeleted() throws {
@@ -715,6 +730,22 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "localC1")
         XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c2")), "serverC2")
         XCTAssertEqual(try entryLabels(), ["contacts/c1/UPDATE/PENDING"])
+    }
+
+    func test_givenDirtyRowWithIdAndOtherIdField_whenBriefcaseLeaveIfChangedSavesPage_thenRowAndEntryKept() throws {
+        // Row Id=A, MyId=B is dirty; the briefcase object is configured with MyId as its id field
+        let indices = ["Id", "MyId", "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: "briefs", withIndices: indices)
+        try seedServerRecord("briefs", id: "A", type: "Thing", fields: ["MyId": "B", "Name": "old"])
+        try syncManager.updateLocal(soupName: "briefs", id: "A", changes: ["Name": "local"])
+        let info = BriefcaseObjectInfo(soupName: "briefs", sobjectType: "Thing", fieldlist: ["Name"], idFieldName: "MyId", modificationDateFieldName: nil)
+        let target = BriefcaseSyncDownTarget(infos: [info])
+        let records: [[String: Any]] = [["Id": "A", "MyId": "B", "Name": "server", "attributes": ["type": "Thing"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: "briefs", records: records, syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record("briefs", "A")), "local")
+        XCTAssertEqual(try entryLabels(), ["briefs/A/UPDATE/PENDING"])
     }
 
     func test_givenFailureOnAChild_whenParentChildrenSyncDownOverwrite_thenParentRolledBackToo() throws {

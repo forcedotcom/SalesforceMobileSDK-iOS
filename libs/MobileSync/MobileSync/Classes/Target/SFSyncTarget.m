@@ -28,6 +28,7 @@
 #import "SFMetadataSyncDownTarget.h"
 #import "SFMobileSyncConstants.h"
 #import "SFMobileSyncSyncManager.h"
+#import <SalesforceSDKCommon/SFJsonUtils.h>
 #import <SmartStore/SFQuerySpec.h>
 #import <SmartStore/SFSmartStore.h>
 #import <MobileSync/MobileSync-Swift.h>
@@ -307,8 +308,9 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             [self addSyncId:mutableRecord syncId:syncId];
             [self addLastError:mutableRecord lastError:lastError];
             [prepared addObject:mutableRecord];
-            if (dropQueueEntries && [record[batch.idFieldName] isKindOfClass:[NSString class]]) {
-                [allIds addObject:record[batch.idFieldName]];
+            id idValue = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
+            if (dropQueueEntries && [idValue isKindOfClass:[NSString class]]) {
+                [allIds addObject:idValue];
             }
         }
         [preparedBatches addObject:prepared];
@@ -336,7 +338,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             NSMutableArray *recordsFromServer = [NSMutableArray new];
             NSMutableArray *idsToDrop = drop ? [NSMutableArray new] : nil;
             for (NSDictionary *record in preparedBatches[i]) {
-                id skipValue = batch.skipFieldName ? record[batch.skipFieldName] : nil;
+                id skipValue = batch.skipFieldName ? [SFJsonUtils projectIntoJson:record path:batch.skipFieldName] : nil;
                 if (skipValue && [idsToSkip containsObject:skipValue]) {
                     continue; // dirty: record and queue entries stay as they are
                 }
@@ -388,8 +390,10 @@ NSString * const kSyncTargetLastError = @"__last_error__";
         queueId = record[@"Id"];
     } else {
         NSNumber *soupEntryId = record[SOUP_ENTRY_ID];
-        if (!soupEntryId && [record[batch.idFieldName] isKindOfClass:[NSString class]]) {
-            soupEntryId = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:batch.idFieldName fieldValue:record[batch.idFieldName] error:error];
+        // The id field is a path that SmartStore follows when it upserts (`Parent.Id`): resolved the same way
+        id idValue = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
+        if (!soupEntryId && [idValue isKindOfClass:[NSString class]]) {
+            soupEntryId = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:batch.idFieldName fieldValue:idValue error:error];
         }
         if (!soupEntryId) return nil;
         NSDictionary *existing = [transaction retrieveEntries:@[soupEntryId] fromSoup:batch.soupName error:error].firstObject;

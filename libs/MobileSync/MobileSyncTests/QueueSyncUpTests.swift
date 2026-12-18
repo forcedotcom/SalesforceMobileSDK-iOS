@@ -1259,6 +1259,23 @@ class QueueSyncUpTests: XCTestCase {
         assertClean(try record(QueueSyncUpTests.accounts, "acc2"))
     }
 
+    func test_givenRejectedEditOfA_whenLaterEditOfBReferencesA_thenEarlierIndependentEditOfBStillSent() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "b"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "b1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["ParentId": "acc1"])
+        RecordingQueueTarget.responder = { call in call.objectId == "acc1" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc2"], "the name change of B comes before the reference to A: only the later entry waits")
+        XCTAssertEqual(RecordingQueueTarget.calls.dropFirst().first?.fields["Name"] as? String, "b1")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["acc1", "acc2"])
+    }
+
     func test_givenServerDeleteSucceeds_whenSynced_thenAllOtherEntriesOfTheRecordAreRemoved() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
