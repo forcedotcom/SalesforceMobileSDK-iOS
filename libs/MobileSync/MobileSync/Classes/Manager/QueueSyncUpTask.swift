@@ -323,36 +323,42 @@ public class QueueSyncUpTask: SFSyncTask {
     /// its attempt (not when it already got one from the rejection that led here); `then` is not called.
     private func lookupDestination(_ entry: QueueEntry, bump: Bool, then: @escaping (Destination) -> Void) {
         guard let target = queueTarget, let key = upsertKey(of: entry) else { return then(.notFound) }
-        if let known = destinations[key] { return then(known) }
+        // The entry may have been discarded (a parked upsert) since the replay read it. Every outcome (cached answer, success,
+        // inconclusive, record-level error, transport error) goes through `deliver`, which reads the entry again: for an entry
+        // that is gone nothing is cached, blocked or failed, and the replay goes on.
+        let deliver: (Destination?, NSError?) -> Void = { [self] destination, error in
+            if entryIsGone(entry) { return then(.notFound) }
+            if let destination = destination {
+                destinations[key] = destination
+                return then(destination)
+            }
+            let failure = error ?? QueueSyncUpTarget.recordError("The id lookup of the upsert destination failed")
+            if bump {
+                transportFailure(entry, error: failure, message: "Id lookup failed for queue entry \(entry.sequence)")
+            } else {
+                failSync(queueSync, failureMessage: "Id lookup failed for queue entry \(entry.sequence)", error: failure)
+            }
+        }
+        if let known = destinations[key] {
+            if entryIsGone(entry) { return then(.notFound) }
+            return then(known)
+        }
+        if entryIsGone(entry) { return then(.notFound) }
         // The record never reached the server and a delete of it is queued: that delete drops the upsert, which then needs no destination
         // (read now, not when the upsert was parked: the delete may have been queued since)
         if SyncTarget.isLocalId(entry.recordId), pendingLocalDelete(of: entry) { return then(.notFound) }
-        // The entry may have been discarded (a parked upsert) since the replay read it: no lookup for it, and no failure from
-        // the lookup of an entry that is gone
-        if entryIsGone(entry) { return then(.notFound) }
-        let fail: (NSError) -> Void = { [self] error in
-            if entryIsGone(entry) { return then(.notFound) }
-            if bump {
-                transportFailure(entry, error: error, message: "Id lookup failed for queue entry \(entry.sequence)")
-            } else {
-                failSync(queueSync, failureMessage: "Id lookup failed for queue entry \(entry.sequence)", error: error)
-            }
-        }
-        target.lookupIdOnServer(key.sobjectType, externalIdField: key.field, externalId: key.value, onComplete: { [self] response in
+        target.lookupIdOnServer(key.sobjectType, externalIdField: key.field, externalId: key.value, onComplete: { response in
             if let id = response?[kCreatedId] as? String, QueueSyncUpTarget.isNonBlank(id) {
-                destinations[key] = .found(id)
-                then(.found(id))
+                deliver(.found(id), nil)
             } else {
-                fail(QueueSyncUpTarget.recordError("The id lookup of the upsert destination returned no usable id"))
+                deliver(nil, QueueSyncUpTarget.recordError("The id lookup of the upsert destination returned no usable id"))
             }
-        }, onFail: { [self] error in
+        }, onFail: { error in
             if QueueSyncUpTarget.isTransportError(error) {
-                fail(error)
-                return
+                deliver(nil, error)
+            } else {
+                deliver(QueueSyncUpTarget.isNotFound(error) ? .notFound : .inconclusive, nil)
             }
-            let destination: Destination = QueueSyncUpTarget.isNotFound(error) ? .notFound : .inconclusive
-            destinations[key] = destination
-            then(destination)
         })
     }
 

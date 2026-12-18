@@ -665,6 +665,26 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
+    func test_givenParkedUpsertDiscardedDuringItsDestinationLookup_whenLookupInconclusive_thenUnrelatedUpdateOfSameTypeSentInSameRun() throws {
+        let target = RecordingQueueTarget()
+        let upsertSequence = try parkUpsert(target)
+        try seedServerRecord(Self.accounts, id: "acc2", type: "Account", fields: ["Name": "n"])
+        try update("acc2", "later")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in
+            do { try self.syncManager.discardParkedEntries([NSNumber(value: upsertSequence)]) } catch { XCTFail("discard failed: \(error)") }
+            return .failure(self.restError(400))
+        }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels().filter { $0.hasPrefix("PATCH") }, ["PATCH Account/acc2"], "no blocker may come from a discarded entry")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
     func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {
         try parkedScenario()
         let before = try snapshot()
