@@ -92,6 +92,7 @@ typedef void (^SFSyncUpRecordModDateBlock)(SFRecordModDate *remoteModDate);
 
 + (instancetype)newFromDict:(NSDictionary*)dict {
     // Malformed values (not strings) are rejected, never raised on
+    if (![SFSyncTarget hasWellTypedValues:dict]) return nil;
     id implValue = dict[kSFSyncTargetiOSImplKey];
     if (implValue != nil && ![implValue isKindOfClass:[NSString class]]) {
         [SFSDKMobileSyncLogger e:[self class] format:@"%@ Invalid implementation class (not a string).", NSStringFromSelector(_cmd)];

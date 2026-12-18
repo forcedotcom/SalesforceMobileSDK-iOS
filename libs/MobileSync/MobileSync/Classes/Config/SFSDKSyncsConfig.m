@@ -103,7 +103,11 @@ static NSString *const kSyncsConfigQueueSoupName = @"mobilesync_queue";
         }
         // The target is resolved first: an invalid target type (unknown, not a string, null) is rejected, not crashed on
         id soupNameValue = syncConfig[kSyncsConfigSoupName];
-        NSString* soupName = [soupNameValue isKindOfClass:[NSString class]] ? soupNameValue : nil;
+        if (soupNameValue != nil && ![soupNameValue isKindOfClass:[NSString class]]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid soupName in sync config %@ - skipping", syncName];
+            continue;
+        }
+        NSString* soupName = soupNameValue;
         SFSyncTarget *target = syncType == SFSyncStateSyncTypeUp ? [SFSyncUpTarget newFromDict:targetConfig] : [SFSyncDownTarget newFromDict:targetConfig];
         if (target == nil) {
             [SFSDKMobileSyncLogger e:[self class] format:@"Invalid target in sync config %@ - skipping", syncName];

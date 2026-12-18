@@ -427,6 +427,12 @@
     NSArray* entries = @[
         [NSNull null],
         @"not a dictionary",
+        @{@"syncName": @"badModDateField", @"syncType": @"syncUp", @"target": @{@"type": @"queue", @"modificationDateFieldName": @42}, @"options": options},
+        @{@"syncName": @"badIdField", @"syncType": @"syncUp", @"target": @{@"type": @"queue", @"idFieldName": @7}, @"options": options},
+        @{@"syncName": @"badExternalIdField", @"syncType": @"syncUp", @"target": @{@"type": @"rest", @"externalIdFieldName": @[]}, @"options": options},
+        @{@"syncName": @"badFieldlist", @"syncType": @"syncUp", @"target": @{@"type": @"rest", @"createFieldlist": @"Name"}, @"options": options},
+        @{@"syncName": @"badSoupNameType", @"syncType": @"syncUp", @"soupName": @[], @"target": @{@"type": @"queue"}, @"options": options},
+        @{@"syncName": @"badDownQuery", @"syncType": @"syncDown", @"soupName": @"accounts", @"target": @{@"type": @"soql", @"query": @5}, @"options": options},
         @{@"syncName": @"badNullOptions", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": [NSNull null]},
         @{@"syncName": @"badStringOptions", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": @"x"},
         @{@"syncName": @"badNumberMergeMode", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": @{@"mergeMode": @3}},
@@ -444,7 +450,7 @@
 
     XCTAssertNoThrow([config createSyncs:self.store]);
 
-    for (NSString* name in @[@"badNullOptions", @"badStringOptions", @"badNumberMergeMode", @"badUnknownType", @"badNumberType", @"badNullType", @"badNumberImpl", @"badNotAClass", @"badNoSoup"]) {
+    for (NSString* name in @[@"badModDateField", @"badIdField", @"badExternalIdField", @"badFieldlist", @"badSoupNameType", @"badDownQuery", @"badNullOptions", @"badStringOptions", @"badNumberMergeMode", @"badUnknownType", @"badNumberType", @"badNullType", @"badNumberImpl", @"badNotAClass", @"badNoSoup"]) {
         XCTAssertNil([self.syncManager getSyncStatusByName:name], @"%@ must be rejected", name);
     }
     SFSyncState* queueSync = [self.syncManager getSyncStatusByName:@"queueImplNoSoup"];

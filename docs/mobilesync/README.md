@@ -964,7 +964,7 @@ Call these from the SDK post-launch action.
 }
 ```
 
-Target `type` values: `soql`, `sosl`, `mru`, `refresh`, `briefcase`, `parent_children`, `layout`, `metadata`, `custom`, and `queue` (sync up only: a `QueueSyncUpTarget`; `soupName` defaults to `mobilesync_queue`).
+Target `type` values: `soql`, `sosl`, `mru`, `refresh`, `briefcase`, `parent_children`, `layout`, `metadata`, `custom`, for sync down; for sync up, `rest` (the default) and `queue` (a `QueueSyncUpTarget`; `soupName` defaults to `mobilesync_queue`). A target whose string or list values have the wrong type (for example `"modificationDateFieldName": 42`) is invalid: the entry is logged and skipped.
 
 For custom targets, add `"iOSImpl": "MyTargetClassName"` — the class must extend `SFSyncDownTarget` or `SFSyncUpTarget`.
 
