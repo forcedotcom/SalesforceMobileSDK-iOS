@@ -47,6 +47,8 @@ struct QueueEntry {
     let plainCreate: Bool
     /// `changes` fields that held a local id replaced by a sync down (see `SyncQueue.localIdFieldsField`)
     let localIdFields: [String]
+    /// Set by `retryParkedEntries`: the entry is sent without the conflict check (see `SyncQueue.skipConflictCheckField`)
+    let skipConflictCheck: Bool
 
     init?(_ raw: [String: Any]) {
         guard let entryId = raw[SmartStore.soupEntryId] as? NSNumber,
@@ -68,6 +70,7 @@ struct QueueEntry {
         self.impreciseFields = raw[SyncQueue.impreciseFieldsField] as? [String] ?? []
         self.plainCreate = raw[SyncQueue.plainCreateField] as? Bool ?? false
         self.localIdFields = raw[SyncQueue.localIdFieldsField] as? [String] ?? []
+        self.skipConflictCheck = raw[SyncQueue.skipConflictCheckField] as? Bool ?? false
     }
 }
 
@@ -289,6 +292,20 @@ public class QueueSyncUpTarget: SyncUpTarget {
             } else {
                 onComplete(response as? [AnyHashable: Any])
             }
+        }
+    }
+
+    /// `GET /sobjects/<type>/<id>?fields=<modificationDateFieldName>`: the modification date of a server record, for the conflict
+    /// check. Calls `onComplete` with the response, `onFail` with the error (a `404` is an error: the record is gone).
+    func retrieveModificationDate(_ objectType: String,
+                                  objectId: String,
+                                  onComplete: @escaping ([AnyHashable: Any]?) -> Void,
+                                  onFail: @escaping (NSError) -> Void) {
+        let request = RestClient.shared.requestForRetrieve(withObjectType: objectType, objectId: objectId, fieldList: modificationDateFieldName, apiVersion: nil)
+        NetworkUtils.sendRequest(withMobileSyncUserAgent: request) { _, error, _ in
+            onFail((error ?? QueueSyncUpTarget.recordError("The modification date lookup failed")) as NSError)
+        } successBlock: { response, _ in
+            onComplete(response as? [AnyHashable: Any])
         }
     }
 

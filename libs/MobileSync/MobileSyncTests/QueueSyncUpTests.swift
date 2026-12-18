@@ -55,6 +55,9 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
     static var upsertCreates = true
     /// Answer of the id lookup that follows a 204 upsert (the external id value is in `externalId`).
     static var lookupResponder: (Call) -> Response = { _ in .success(["id": "existing_1"]) }
+    /// Answer of the modification date retrieve of the conflict check (`RETRIEVE` calls): a record with the date fields.
+    /// The default is a record much older than any local date.
+    static var retrieveResponder: (Call) -> Response = { _ in .success(["LastModifiedDate": "2000-01-01T00:00:00.000+0000"]) }
 
     static var calls: [Call] {
         lock.lock(); defer { lock.unlock() }
@@ -70,6 +73,7 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
         holdAnswer = { _ in nil }
         upsertCreates = true
         lookupResponder = { _ in .success(["id": "existing_1"]) }
+        retrieveResponder = { _ in .success(["LastModifiedDate": "2000-01-01T00:00:00.000+0000"]) }
     }
 
     private func handle(_ call: Call, _ complete: @escaping ([AnyHashable: Any]?) -> Void, _ fail: @escaping (NSError?) -> Void) {
@@ -110,6 +114,18 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
         Self.lock.lock()
         Self.recorded.append(call)
         let responder = Self.lookupResponder
+        Self.lock.unlock()
+        switch responder(call) {
+        case .failure(let error): onFail(error)
+        case .success(let response): onComplete(response)
+        }
+    }
+
+    override func retrieveModificationDate(_ objectType: String, objectId: String, onComplete: @escaping ([AnyHashable: Any]?) -> Void, onFail: @escaping (NSError) -> Void) {
+        let call = Call(method: "RETRIEVE", objectType: objectType, objectId: objectId, externalId: nil, fields: [:])
+        Self.lock.lock()
+        Self.recorded.append(call)
+        let responder = Self.retrieveResponder
         Self.lock.unlock()
         switch responder(call) {
         case .failure(let error): onFail(error)

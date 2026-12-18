@@ -40,6 +40,7 @@ enum LocalWriteError: Int {
     case recordAlreadyDeleted = 912
     case invalidChanges = 913
     case storeFailure = 914
+    case entryNotParked = 915
 
     func error(_ message: String) -> NSError {
         return NSError(domain: kSFMobileSyncErrorDomain, code: rawValue, userInfo: [NSLocalizedDescriptionKey: message])
@@ -247,6 +248,45 @@ extension SyncManager {
             try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, kind: .delete, changes: nil)
             return saved
         }
+    }
+
+    // MARK: - Queue inspection
+
+    /// Lists the parked entries of the sync-up queue, in `sequence` order. An entry is parked when the replay could not send it (the server
+    /// rejected it, or the server record changed under `LEAVE_IF_CHANGED`) or it depends on one that was. Each entry is the JSON object as
+    /// stored in the queue: `sequence`, `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `lastError`, `attempts`, ...
+    ///
+    /// - Returns: the parked entries; empty if there are none or the store has no queue.
+    /// - Throws: the SmartStore error if the queue cannot be read.
+    @objc(listParkedEntriesWithError:)
+    public func listParkedEntries() throws -> [[String: Any]] {
+        guard store.soupExists(forName: SyncQueue.soupName) else { return [] }
+        return try SyncQueue.entries(in: store, status: .parked).map { $0.raw }
+    }
+
+    /// Puts parked entries back in the queue: each given entry and the parked entries that depend on it become `PENDING` with `attempts` 0
+    /// (`lastError` is kept until the next failure). The given entries are sent by the next sync up without the conflict check.
+    /// Does not run a sync: call `syncUp` or `reSync` afterwards. Not blocked by a running replay (the next run picks the entries up).
+    ///
+    /// - Parameter sequences: the `sequence` of the parked entries to retry. Empty does nothing.
+    /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` if a sequence is not a parked entry (missing or pending), or the SmartStore
+    ///   error. Nothing is changed in that case: it is all or nothing, in one transaction.
+    @objc(retryParkedEntries:error:)
+    public func retryParkedEntries(_ sequences: [NSNumber]) throws {
+        try SyncQueue.retry(store: store, sequences: sequences)
+    }
+
+    /// Removes parked entries and all the entries that depend on them (any status), and reverts their records: a created record is deleted
+    /// from its soup; for an update or a delete the dirty flags and `__last_error__` are cleared when no other entry for the record remains
+    /// (the edited values stay until the next sync down). Records that still have other entries stay dirty.
+    /// Not blocked by a running replay: a replay that already read its list skips the removed entries.
+    ///
+    /// - Parameter sequences: the `sequence` of the parked entries to discard. Empty does nothing.
+    /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` if a sequence is not a parked entry (missing or pending), or the SmartStore
+    ///   error. Nothing is changed in that case: it is all or nothing, in one transaction.
+    @objc(discardParkedEntries:error:)
+    public func discardParkedEntries(_ sequences: [NSNumber]) throws {
+        try SyncQueue.discard(store: store, sequences: sequences)
     }
 
     // MARK: - Helpers
