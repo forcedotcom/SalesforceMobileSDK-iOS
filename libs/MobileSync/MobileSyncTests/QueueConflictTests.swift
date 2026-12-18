@@ -553,6 +553,43 @@ class QueueConflictTests: QueueStoreTestCase {
     }
 
 
+    // MARK: caller-supplied date on a create
+
+    func test_givenCreateWithCallerDate_whenReplayedThenUpdatedAfterServerChange_thenCallerDateIsNotKeptAndUpdateIsSentWithoutCheck() throws {
+        let created = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "n", "LastModifiedDate": "2999-01-01T00:00:00.000+0000"])
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        try runQueueSync(mergeMode: .leaveIfChanged)
+        XCTAssertNil(try record(Self.accounts, "srv_1")?["LastModifiedDate"], "the caller value must not become the last-synced time")
+        XCTAssertNil(try record(Self.accounts, localId))
+
+        RecordingQueueTarget.reset()
+        try update("srv_1", "n1")
+        serverDate(newer)
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(labels(), ["PATCH Account/srv_1"], "no local date: no fetch, sent")
+    }
+
+    func test_givenUpsertCreateOntoCachedRecord_whenReplayedThenUpdatedAfterServerChange_thenCachedDateIsTheBaselineAndConflictDetected() throws {
+        try seedServerRecord(Self.accounts, id: "srvS", type: "Account", fields: ["Name": "cached", "LastModifiedDate": older])
+        try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "up", "ExtId__c": "X1", "LastModifiedDate": "2999-01-01T00:00:00.000+0000"])
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+        XCTAssertEqual(try record(Self.accounts, "srvS")?["LastModifiedDate"] as? String, older, "the cached sync-down value wins over the caller value")
+
+        RecordingQueueTarget.reset()
+        try update("srvS", "n1")
+        serverDate(newer)
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(labels(), ["RETRIEVE Account/srvS"])
+        XCTAssertEqual(status(try queueEntries()[0]), "PARKED")
+    }
+
     func test_givenRetrieveAnswers2xxWithoutTheDate_whenUpdateReplayed_thenCountsAsConflict() throws {
         try seedAccount("acc1", modified: older)
         try update("acc1", "a1")

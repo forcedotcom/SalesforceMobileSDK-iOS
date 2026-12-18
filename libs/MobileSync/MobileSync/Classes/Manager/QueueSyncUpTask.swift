@@ -1140,10 +1140,14 @@ public class QueueSyncUpTask: SFSyncTask {
                 for (name, value) in cached ?? [:] where record[name] == nil && !name.hasPrefix("_soup") && name != kSyncTargetLastError {
                     record[name] = value
                 }
+                // The last-synced time is the cached one, never a value the caller put in the create
+                if let field = queueTarget?.modificationDateFieldName { record[field] = cached?[field] }
                 try transaction.remove(entryIds: [existing], forSoupNamed: entry.soupName)
                 duplicate = true
             }
             record[idField] = serverId
+            // A created record has no sync-down value: a caller-supplied date is dropped, so that a later update is sent without a check
+            if !duplicate, let field = queueTarget?.modificationDateFieldName { record[field] = nil }
             if duplicate {
                 // The later edits queued for the server record were made on the removed row: apply them, in queue
                 // order, over the surviving one

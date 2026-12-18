@@ -197,19 +197,20 @@ extension SyncManager {
     @objc(updateLocalInSoup:id:changes:error:)
     @discardableResult
     public func updateLocal(soupName: String, id: String, changes: [String: Any]) throws -> [String: Any] {
+        // Validated before anything is touched (the queue soup is registered by the first write call)
+        guard !changes.isEmpty else {
+            throw LocalWriteError.invalidChanges.error("changes must not be empty")
+        }
+        if let field = changes.keys.sorted().first(where: isInternalField) {
+            throw LocalWriteError.invalidChanges.error("changes must not contain the internal field \(field)")
+        }
+        if changes[modificationDateField] != nil {
+            throw LocalWriteError.invalidChanges.error("changes must not contain \(modificationDateField): the modification date is set by sync down")
+        }
+        guard JSONSerialization.isValidJSONObject(changes) else {
+            throw LocalWriteError.invalidChanges.error("changes cannot be serialized to JSON")
+        }
         return try performLocalWrite(soupName: soupName) { transaction in
-            guard !changes.isEmpty else {
-                throw LocalWriteError.invalidChanges.error("changes must not be empty")
-            }
-            if let field = changes.keys.sorted().first(where: isInternalField) {
-                throw LocalWriteError.invalidChanges.error("changes must not contain the internal field \(field)")
-            }
-            if changes[modificationDateField] != nil {
-                throw LocalWriteError.invalidChanges.error("changes must not contain \(modificationDateField): the modification date is set by sync down")
-            }
-            guard JSONSerialization.isValidJSONObject(changes) else {
-                throw LocalWriteError.invalidChanges.error("changes cannot be serialized to JSON")
-            }
             var record = try Self.existingRecord(transaction, soupName, id)
             if isFlagSet(record, kSyncTargetLocallyDeleted) {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
