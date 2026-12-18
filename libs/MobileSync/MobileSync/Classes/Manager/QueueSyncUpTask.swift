@@ -1410,10 +1410,10 @@ public class QueueSyncUpTask: SFSyncTask {
         // The dependants block each other (transitive) while the closure is computed, but the block of a dependant applies only
         // to the entries after it: the sets are restored, and each dependant joins the parked seeds that the replay activates
         // when it passes their sequence (an earlier independent entry of the same record must still be sent)
-        let saved = (blockedRecords, blockedIds, blockedServerIds, blockedUpserts)
+        let saved = (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries)
         var result: [QueueEntry] = []
         defer {
-            (blockedRecords, blockedIds, blockedServerIds, blockedUpserts) = saved
+            (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries) = saved
             for child in result {
                 let at = parkedSeeds[seedIndex...].firstIndex { $0.sequence > child.sequence } ?? parkedSeeds.endIndex
                 parkedSeeds.insert(child, at: at)
@@ -1449,8 +1449,8 @@ public class QueueSyncUpTask: SFSyncTask {
         let lastError = QueueSyncUpTarget.lastError(error)
         let children = try park ? dependants(of: entry) : []
         var written = false
+        // (a child left pending because a blocker was retried blocks the later entries as a retried seed, when the replay passes it)
         var waiting: [QueueEntry] = []
-        defer { for child in waiting { retryBlock(child) } }
         try transact { transaction in
             // Re-read in the transaction: the entry may be gone, or rewritten (its references remapped) since it was read for the replay.
             // Only the failure fields are updated, on the current row.
