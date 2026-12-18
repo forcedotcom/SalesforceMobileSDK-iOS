@@ -422,59 +422,48 @@
     XCTAssertTrue([custom isKindOfClass:[SFParentChildrenSyncUpTarget class]]);
 }
 
-- (void) testMalformedSyncUpEntriesAreRejectedWithoutRaisingAndTheNextValidEntryLoads {
+- (void) testQueueTargetFormsDefaultToTheQueueSoup {
     NSDictionary* options = @{@"fieldlist": @[], @"mergeMode": @"OVERWRITE"};
-    NSArray* entries = @[
-        [NSNull null],
-        @"not a dictionary",
-        @{@"syncName": @"badSoupNameType", @"syncType": @"syncUp", @"soupName": @[], @"target": @{@"type": @"queue"}, @"options": options},
-        @{@"syncName": @"badNullOptions", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": [NSNull null]},
-        @{@"syncName": @"badStringOptions", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": @"x"},
-        @{@"syncName": @"badNumberMergeMode", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": @{@"mergeMode": @3}},
-        @{@"syncName": @"badUnknownType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"bogus"}, @"options": options},
-        @{@"syncName": @"badNumberType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @42}, @"options": options},
-        @{@"syncName": @"badNullType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": [NSNull null]}, @"options": options},
-        @{@"syncName": @"badNumberImpl", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"iOSImpl": @7}, @"options": options},
-        @{@"syncName": @"badNotAClass", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"iOSImpl": @"NoSuchClassAnywhere"}, @"options": options},
-        @{@"syncName": @"badNoSoup", @"syncType": @"syncUp", @"target": @{@"type": @"rest"}, @"options": options},
-        @{@"syncName": @"queueImplNoSoup", @"syncType": @"syncUp", @"target": @{@"iOSImpl": @"SFQueueSyncUpTarget"}, @"options": options},
-        @{@"syncName": @"validAfterBad", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options}
-    ];
     SFSDKSyncsConfig* config = [[SFSDKSyncsConfig alloc] init];
-    [config setValue:entries forKey:@"syncConfigs"];
+    [config setValue:@[
+        @{@"syncName": @"byType", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": options},
+        @{@"syncName": @"byImpl", @"syncType": @"syncUp", @"target": @{@"iOSImpl": @"SFQueueSyncUpTarget"}, @"options": options},
+        @{@"syncName": @"explicitSoup", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"queue"}, @"options": options}
+    ] forKey:@"syncConfigs"];
 
-    XCTAssertNoThrow([config createSyncs:self.store]);
+    [config createSyncs:self.store];
 
-    for (NSString* name in @[@"badSoupNameType", @"badNullOptions", @"badStringOptions", @"badNumberMergeMode", @"badUnknownType", @"badNumberType", @"badNullType", @"badNumberImpl", @"badNotAClass", @"badNoSoup"]) {
-        XCTAssertNil([self.syncManager getSyncStatusByName:name], @"%@ must be rejected", name);
+    for (NSString* name in @[@"byType", @"byImpl"]) {
+        SFSyncState* sync = [self.syncManager getSyncStatusByName:name];
+        XCTAssertNotNil(sync, @"%@", name);
+        XCTAssertEqualObjects(sync.soupName, @"mobilesync_queue");
+        XCTAssertTrue([sync.target isKindOfClass:[SFQueueSyncUpTarget class]]);
     }
-    SFSyncState* queueSync = [self.syncManager getSyncStatusByName:@"queueImplNoSoup"];
-    XCTAssertNotNil(queueSync);
-    XCTAssertEqualObjects(queueSync.soupName, @"mobilesync_queue");
-    XCTAssertTrue([queueSync.target isKindOfClass:[SFQueueSyncUpTarget class]]);
-    XCTAssertNotNil([self.syncManager getSyncStatusByName:@"validAfterBad"]);
+    XCTAssertEqualObjects([self.syncManager getSyncStatusByName:@"explicitSoup"].soupName, @"accounts");
 }
 
-- (void) testLegacyEntriesWithoutSyncNameStillCreateUnnamedSyncs {
+- (void) testLegacyDefaultsAreKept {
     NSDictionary* options = @{@"fieldlist": @[@"Name"], @"mergeMode": @"OVERWRITE"};
-    NSArray* entries = @[
-        @{@"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options},
-        @{@"syncType": @"syncDown", @"soupName": @"accounts", @"target": @{@"type": @"soql", @"query": @"SELECT Id FROM Account"}, @"options": options},
-        @{@"syncName": @5, @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options}
-    ];
     SFSDKSyncsConfig* config = [[SFSDKSyncsConfig alloc] init];
-    [config setValue:entries forKey:@"syncConfigs"];
+    [config setValue:@[
+        // no syncType: sync up, as before
+        @{@"syncName": @"noType", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options},
+        // iOSImpl wins over type
+        @{@"syncName": @"implWins", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"iOSImpl": @"SFQueueSyncUpTarget", @"type": @"rest"}, @"options": options},
+        // no syncName: an unnamed sync
+        @{@"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options}
+    ] forKey:@"syncConfigs"];
 
-    XCTAssertNoThrow([config createSyncs:self.store]);
+    [config createSyncs:self.store];
 
+    SFSyncState* noType = [self.syncManager getSyncStatusByName:@"noType"];
+    XCTAssertNotNil(noType);
+    XCTAssertEqual(noType.type, SFSyncStateSyncTypeUp);
+    XCTAssertTrue([[self.syncManager getSyncStatusByName:@"implWins"].target isKindOfClass:[SFQueueSyncUpTarget class]]);
     SFQuerySpec* query = [SFQuerySpec newAllQuerySpec:@"syncs_soup" withOrderPath:@"_soupEntryId" withOrder:kSFSoupQuerySortOrderAscending withPageSize:10];
     NSArray* rows = [self.store queryWithQuerySpec:query pageIndex:0 error:nil];
-    XCTAssertEqual(rows.count, 2u, @"the two unnamed entries are created, the one with a non-string name is not");
-    NSArray* types = [rows valueForKey:@"type"];
-    XCTAssertEqualObjects(types, (@[@"syncUp", @"syncDown"]));
-    for (NSDictionary* row in rows) {
-        XCTAssertNil(row[@"name"]);
-    }
+    XCTAssertEqual(rows.count, 3u);
+    XCTAssertNil(rows[2][@"name"]);
 }
 
 - (void) testTargetsWithNullFieldListsAndExtraNonStringValuesStillLoad {
