@@ -78,6 +78,10 @@ public class QueueSyncUpTask: SFSyncTask {
     /// (a write succeeded): they are looked up again before an edit of a record of their type is sent.
     private var deferredUpserts: [QueueEntry] = []
     private var staleUpserts = Set<NSNumber>()
+    /// Entry ids of `deferredUpserts` that were retried since the start of the run (their destination blocks `retriedBlocks`)
+    private var retriedUpserts = Set<NSNumber>()
+    /// The destinations blocked on behalf of an entry (`entryId`): the blocks depend on that entry staying parked
+    private var destinationBlocks: [NSNumber: [(type: String, destination: Destination)]] = [:]
     /// Entry ids of `deferredUpserts` that are parked ones (a failed refresh lookup must not count an attempt on them)
     private var parkedUpserts = Set<NSNumber>()
     /// Entry ids of `deferredUpserts` that were rejected (their attempt is already counted) rather than deferred
@@ -244,7 +248,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 guard let current else { continue }
                 let resume = index
                 return lookupDestination(current, bump: !parkedUpserts.contains(stale.entryId) && !rejectedUpserts.contains(stale.entryId)) { [self] destination in
-                    if let type = current.sobjectType { blockDestination(destination, type: type) }
+                    if let type = current.sobjectType { blockDestination(destination, type: type, into: retriedUpserts.contains(current.entryId) ? retriedBlocks : nil, source: current) }
                     replay(from: resume)
                 }
             }
@@ -337,8 +341,10 @@ public class QueueSyncUpTask: SFSyncTask {
     }
 
     /// The destination of an upsert that is deferred or rejected: later entries addressing it wait.
-    private func blockDestination(_ destination: Destination, type: String, into target: QueueBlocks? = nil) {
+    private func blockDestination(_ destination: Destination, type: String, into target: QueueBlocks? = nil, source: QueueEntry? = nil) {
         let blocks = target ?? self.blocks
+        // The entry that this block depends on: it is read again before an entry is parked because of it
+        if target == nil, let source = source { destinationBlocks[source.entryId, default: []].append((type, destination)) }
         switch destination {
         case .found(let id):
             blocks.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
@@ -381,7 +387,7 @@ public class QueueSyncUpTask: SFSyncTask {
             return
         }
         lookupDestination(entry, bump: true) { [self] destination in
-            blockDestination(destination, type: type)
+            blockDestination(destination, type: type, source: entry)
             if parkDependant(entry) { replay(from: next) }
         }
     }
@@ -398,7 +404,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 deferredUpserts.append(entry)
                 if parkDependant(entry) { replay(from: next) }
             case .inconclusive:
-                blockDestination(destination, type: type)
+                blockDestination(destination, type: type, source: entry)
                 block(entry)
                 deferredUpserts.append(entry)
                 if parkDependant(entry) { replay(from: next) }
@@ -1238,9 +1244,11 @@ public class QueueSyncUpTask: SFSyncTask {
     private func blockDestinations(of upserts: ArraySlice<(entry: QueueEntry, retried: Bool)>, then: @escaping () -> Void) {
         // Looked up like a deferred upsert: a successful write may move its external id to another record, so the
         // destination is looked up again before a later entry that could address it is sent
-        for (upsert, retried) in upserts where !retried {
+        for (upsert, retried) in upserts {
             deferredUpserts.append(upsert)
             parkedUpserts.insert(upsert.entryId)
+            // A retried upsert is not sent in this run: its destination (also after a refresh) only keeps later entries pending
+            if retried { retriedUpserts.insert(upsert.entryId) }
         }
         // Iterative: an answer that is already known (cached key) calls back synchronously, and a recursion through
         // thousands of parked upserts sharing a key would overflow the stack
@@ -1258,7 +1266,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 var answered = false
                 lookupDestination(upsert, bump: false) { [self] destination in
                     if shouldStop() { return }
-                    blockDestination(destination, type: type, into: retried ? retriedBlocks : nil)
+                    blockDestination(destination, type: type, into: retried ? retriedBlocks : nil, source: upsert)
                     answered = true
                     if !answeredInline { driving = false; drive() }
                 }
@@ -1324,6 +1332,8 @@ public class QueueSyncUpTask: SFSyncTask {
         let lastError = QueueSyncUpTarget.lastError(error)
         let children = try park ? dependants(of: entry) : []
         var written = false
+        var waiting: [QueueEntry] = []
+        defer { for child in waiting { retriedBlocks.block(child) } }
         try transact { transaction in
             // Re-read in the transaction: the entry may be gone, or rewritten (its references remapped) since it was read for the replay.
             // Only the failure fields are updated, on the current row.
@@ -1335,7 +1345,12 @@ public class QueueSyncUpTask: SFSyncTask {
             if park { raw[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue }
             try upsert(transaction, raw, into: SyncQueue.soupName)
             if park {
-                try SyncQueue.park(entryIds: children.map { $0.entryId }, in: transaction)
+                // The blockers are read again here: a child that waits for an entry retried meanwhile is left pending
+                var parkable: [QueueEntry] = []
+                for child in children {
+                    if try blockerNoLongerParked(for: child, in: transaction) { waiting.append(child) } else { parkable.append(child) }
+                }
+                try SyncQueue.park(entryIds: parkable.map { $0.entryId }, in: transaction)
             }
             if includeRecord,
                var record = try record(transaction, entry.soupName, entry.recordId),
@@ -1356,43 +1371,50 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Parks an entry that the replay reached while a parked root blocks it (status only: `lastError` and `attempts` stay).
     /// Returns false (and fails the sync) if the store cannot be written.
     private func parkDependant(_ entry: QueueEntry) -> Bool {
-        // A blocker may have been retried (or removed) since the replay read it: the entry then waits for the next run, pending
-        do {
-            if try blockerNoLongerParked(for: entry) {
-                retriedBlocks.block(entry)
-                return true
-            }
-        } catch {
-            failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
-            return false
-        }
-        block(entry)
-        blockers.append(entry)
+        // The blockers are read again in the transaction that parks: one that was retried (or removed) since the replay read it
+        // leaves the entry pending, to wait for the next run
+        var waits = false
         do {
             try transact { transaction in
-                try SyncQueue.park(entryIds: [entry.entryId], in: transaction)
+                if try blockerNoLongerParked(for: entry, in: transaction) {
+                    waits = true
+                } else {
+                    try SyncQueue.park(entryIds: [entry.entryId], in: transaction)
+                }
             }
         } catch {
             failSync(queueSync, failureMessage: "Could not park queue entry \(entry.sequence)", error: error as NSError)
             return false
         }
+        if waits {
+            retriedBlocks.block(entry)
+        } else {
+            block(entry)
+            blockers.append(entry)
+        }
         return true
     }
 
-    /// Whether a blocker that defers `entry` has been retried or removed since the replay read it (its status is read again).
-    private func blockerNoLongerParked(for entry: QueueEntry) throws -> Bool {
+    /// Whether a blocker that defers `entry` (a parked entry, or the destination that a parked upsert resolved to) has been
+    /// retried or removed since the replay read it: its status is read again, in the transaction of the caller.
+    private func blockerNoLongerParked(for entry: QueueEntry, in transaction: SmartStore.Transaction) throws -> Bool {
         for blocker in blockers where blocker.entryId != entry.entryId && blocker.sequence < entry.sequence {
             let probe = QueueBlocks()
             probe.target = queueTarget
             probe.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
             probe.block(blocker)
-            guard probe.isDeferred(entry) else { continue }
-            var current: String?
-            try transact { transaction in
-                let raw = try transaction.retrieve(usingSoupEntryIds: [blocker.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
-                current = raw?[SyncQueue.statusField] as? String
+            for (type, destination) in destinationBlocks[blocker.entryId] ?? [] {
+                switch destination {
+                case .found(let id):
+                    probe.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
+                    probe.ids.insert(QueueSyncUpTask.orderKey(id))
+                case .inconclusive: probe.conservativeTypes.insert(type)
+                case .notFound: break
+                }
             }
-            if current != SyncQueue.Status.parked.rawValue { return true }
+            guard probe.isDeferred(entry) else { continue }
+            let raw = try transaction.retrieve(usingSoupEntryIds: [blocker.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
+            if (raw?[SyncQueue.statusField] as? String) != SyncQueue.Status.parked.rawValue { return true }
         }
         return false
     }
