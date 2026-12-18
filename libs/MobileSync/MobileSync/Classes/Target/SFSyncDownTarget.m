@@ -52,7 +52,6 @@ NSString * const kSFSyncTargetQueryTypeBriefcase = @"briefcase";
 #pragma mark - Initialization and serialization methods
 
 + (SFSyncDownTarget*) newFromDict:(NSDictionary*)dict {
-    if (![SFSyncTarget hasWellTypedValues:dict]) return nil;
     // We should have an implementation class or a target type
     NSString* implClassName = dict[kSFSyncTargetiOSImplKey];
     if (implClassName.length > 0) {

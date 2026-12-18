@@ -48,10 +48,6 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 
 @interface SFSyncTarget ()
 
-/// YES if every value of the dictionary that the target constructors read as a string (or as a list) has that type. A target dictionary
-/// that does not is rejected by `newFromDict:` (nil) instead of raising in the constructors.
-+ (BOOL)hasWellTypedValues:(nullable NSDictionary *)dict;
-
 - (NSOrderedSet *)getIdsWithQuery:idsSql syncManager:(SFMobileSyncSyncManager *)syncManager;
 - (void) cleanRecord:(NSMutableDictionary*)record;
 - (NSString*) getDirtyRecordIdsSql:(NSString*)soupName idField:(NSString*)idField;

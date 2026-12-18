@@ -78,29 +78,6 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 
 #pragma mark - From/to dictionary
 
-+ (BOOL)hasWellTypedValues:(NSDictionary *)dict {
-    if (dict == nil) return YES;
-    if (![dict isKindOfClass:[NSDictionary class]]) return NO;
-    NSArray *stringKeys = @[kSFSyncTargetTypeKey, kSFSyncTargetiOSImplKey, kSFSyncTargetIdFieldNameKey, kSFSyncTargetModificationDateFieldNameKey,
-                            @"externalIdFieldName", @"query", @"sobjectType", @"formFactor", @"layoutType", @"mode", @"recordTypeId", @"soupName"];
-    NSArray *listKeys = @[@"createFieldlist", @"updateFieldlist", @"fieldlist"];
-    for (NSString *key in stringKeys) {
-        id value = dict[key];
-        if (value != nil && ![value isKindOfClass:[NSString class]]) {
-            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid target: '%@' must be a string", key];
-            return NO;
-        }
-    }
-    for (NSString *key in listKeys) {
-        id value = dict[key];
-        if (value != nil && ![value isKindOfClass:[NSArray class]]) {
-            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid target: '%@' must be a list", key];
-            return NO;
-        }
-    }
-    return YES;
-}
-
 - (instancetype)initWithDict:(NSDictionary *)dict {
     if (dict == nil) dict = @{};
     
