@@ -72,23 +72,47 @@ static NSString *const kSyncsConfigQueueSoupName = @"mobilesync_queue";
             continue;
         }
 
-        SFSyncStateSyncType syncType = [SFSyncState syncTypeFromString:syncConfig[kSyncsConfigSyncType]];
+        // Invalid entries are logged and skipped (never raise): the others still load
+        if (![syncConfig isKindOfClass:[NSDictionary class]]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync config (not a dictionary) - skipping"];
+            continue;
+        }
+        id syncTypeValue = syncConfig[kSyncsConfigSyncType];
+        if (![syncTypeValue isKindOfClass:[NSString class]]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync type in sync config %@ - skipping", syncName];
+            continue;
+        }
+        SFSyncStateSyncType syncType = [SFSyncState syncTypeFromString:syncTypeValue];
         SFSyncOptions * syncOptions = [SFSyncOptions newFromDict:syncConfig[kSyncsConfigOptions]];
-        NSString* soupName = syncConfig[kSyncsConfigSoupName];
-        // A queue sync up replays the queue soup: no soupName needed in the config
-        NSDictionary *targetConfig = syncConfig[kSyncsConfigTarget];
-        if (soupName == nil && syncType == SFSyncStateSyncTypeUp && [targetConfig isKindOfClass:[NSDictionary class]]
-            && [targetConfig[kSyncsConfigTargetType] isEqualToString:kSyncsConfigQueueTargetType]) {
+        id targetConfig = syncConfig[kSyncsConfigTarget];
+        if (targetConfig != nil && ![targetConfig isKindOfClass:[NSDictionary class]]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid target in sync config %@ - skipping", syncName];
+            continue;
+        }
+        // The target is resolved first: an invalid target type (unknown, not a string, null) is rejected, not crashed on
+        id soupNameValue = syncConfig[kSyncsConfigSoupName];
+        NSString* soupName = [soupNameValue isKindOfClass:[NSString class]] ? soupNameValue : nil;
+        SFSyncTarget *target = syncType == SFSyncStateSyncTypeUp ? [SFSyncUpTarget newFromDict:targetConfig] : [SFSyncDownTarget newFromDict:targetConfig];
+        if (target == nil) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid target in sync config %@ - skipping", syncName];
+            continue;
+        }
+        // A queue sync up replays the queue soup: no soupName needed in the config (type "queue" or an iOSImpl queue target)
+        if (soupName == nil && syncType == SFSyncStateSyncTypeUp && [target isKindOfClass:NSClassFromString(@"SFQueueSyncUpTarget")]) {
             soupName = kSyncsConfigQueueSoupName;
+        }
+        if (soupName.length == 0) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"No soupName in sync config %@ - skipping", syncName];
+            continue;
         }
         [SFSDKMobileSyncLogger d:[self class] format:@"Creating sync: %@", syncName];
 
         switch (syncType) {
             case SFSyncStateSyncTypeDown:
-                [syncManager createSyncDown:[SFSyncDownTarget newFromDict:syncConfig[kSyncsConfigTarget]] options:syncOptions soupName:soupName syncName:syncName];
+                [syncManager createSyncDown:(SFSyncDownTarget *)target options:syncOptions soupName:soupName syncName:syncName];
                 break;
             case SFSyncStateSyncTypeUp:
-                [syncManager createSyncUp:[SFSyncUpTarget newFromDict:syncConfig[kSyncsConfigTarget]] options:syncOptions soupName:soupName syncName:syncName];
+                [syncManager createSyncUp:(SFSyncUpTarget *)target options:syncOptions soupName:soupName syncName:syncName];
                 break;
         }
     }

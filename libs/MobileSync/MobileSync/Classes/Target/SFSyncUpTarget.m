@@ -91,6 +91,17 @@ typedef void (^SFSyncUpRecordModDateBlock)(SFRecordModDate *remoteModDate);
 }
 
 + (instancetype)newFromDict:(NSDictionary*)dict {
+    // Malformed values (not strings) are rejected, never raised on
+    id implValue = dict[kSFSyncTargetiOSImplKey];
+    if (implValue != nil && ![implValue isKindOfClass:[NSString class]]) {
+        [SFSDKMobileSyncLogger e:[self class] format:@"%@ Invalid implementation class (not a string).", NSStringFromSelector(_cmd)];
+        return nil;
+    }
+    id typeValue = dict[kSFSyncTargetTypeKey];
+    if (typeValue != nil && ![typeValue isKindOfClass:[NSString class]]) {
+        [SFSDKMobileSyncLogger e:[self class] format:@"%@ Invalid target type (not a string).", NSStringFromSelector(_cmd)];
+        return nil;
+    }
     // We should have an implementation class or a target type
     if (dict != nil && [dict[kSFSyncTargetiOSImplKey] length] > 0) {
         NSString* implClassName = dict[kSFSyncTargetiOSImplKey];
@@ -114,6 +125,11 @@ typedef void (^SFSyncUpRecordModDateBlock)(SFRecordModDate *remoteModDate);
                 return nil;
             }
             return [[queueClass alloc] initWithDict:dict];
+        }
+        // An unknown target type is invalid (only the implementation class makes a custom target)
+        if (![targetTypeString isEqualToString:kSFSyncUpTargetTypeRestStandard] && ![targetTypeString isEqualToString:kSFSyncUpTargetTypeCustom]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"%@ Unknown target type '%@'.", NSStringFromSelector(_cmd), targetTypeString];
+            return nil;
         }
         switch ([self targetTypeFromString:targetTypeString]) {
             case SFSyncUpTargetTypeRestStandard:

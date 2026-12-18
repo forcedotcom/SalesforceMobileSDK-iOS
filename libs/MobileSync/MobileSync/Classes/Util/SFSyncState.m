@@ -129,6 +129,10 @@ NSString * const kSFSyncStateMergeModeLeaveIfChanged = @"LEAVE_IF_CHANGED";
 #pragma mark - Factory methods
 
 + (SFSyncState *)newSyncDownWithOptions:(SFSyncOptions *)options target:(SFSyncDownTarget *)target soupName:(NSString *)soupName name:(NSString *)name store:(SFSmartStore *)store {
+    if (target == nil || soupName == nil || options == nil) {
+        [SFSDKMobileSyncLogger e:[self class] format:@"Failed to create sync down: target, soupName and options are required"];
+        return nil;
+    }
     NSMutableDictionary* dict = [NSMutableDictionary dictionaryWithDictionary:@{
             kSFSyncStateType: kSFSyncStateTypeDown,
             kSFSyncStateTarget: [target asDict],
@@ -160,6 +164,10 @@ NSString * const kSFSyncStateMergeModeLeaveIfChanged = @"LEAVE_IF_CHANGED";
 }
 
 + (SFSyncState *)newSyncUpWithOptions:(SFSyncOptions *)options target:(SFSyncUpTarget *)target soupName:(NSString *)soupName name:(NSString *)name store:(SFSmartStore *)store {
+    if (target == nil || soupName == nil || options == nil) {
+        [SFSDKMobileSyncLogger e:[self class] format:@"Failed to create sync up: target, soupName and options are required"];
+        return nil;
+    }
     NSMutableDictionary* dict = [NSMutableDictionary dictionaryWithDictionary:@{
             kSFSyncStateType: kSFSyncStateTypeUp,
             kSFSyncStateTarget: [target asDict],

@@ -422,4 +422,31 @@
     XCTAssertTrue([custom isKindOfClass:[SFParentChildrenSyncUpTarget class]]);
 }
 
+- (void) testMalformedSyncUpEntriesAreRejectedWithoutRaisingAndTheNextValidEntryLoads {
+    NSDictionary* options = @{@"fieldlist": @[], @"mergeMode": @"OVERWRITE"};
+    NSArray* entries = @[
+        @{@"syncName": @"badUnknownType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"bogus"}, @"options": options},
+        @{@"syncName": @"badNumberType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @42}, @"options": options},
+        @{@"syncName": @"badNullType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": [NSNull null]}, @"options": options},
+        @{@"syncName": @"badNumberImpl", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"iOSImpl": @7}, @"options": options},
+        @{@"syncName": @"badNotAClass", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"iOSImpl": @"NoSuchClassAnywhere"}, @"options": options},
+        @{@"syncName": @"badNoSoup", @"syncType": @"syncUp", @"target": @{@"type": @"rest"}, @"options": options},
+        @{@"syncName": @"queueImplNoSoup", @"syncType": @"syncUp", @"target": @{@"iOSImpl": @"SFQueueSyncUpTarget"}, @"options": options},
+        @{@"syncName": @"validAfterBad", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options}
+    ];
+    SFSDKSyncsConfig* config = [[SFSDKSyncsConfig alloc] init];
+    [config setValue:entries forKey:@"syncConfigs"];
+
+    XCTAssertNoThrow([config createSyncs:self.store]);
+
+    for (NSString* name in @[@"badUnknownType", @"badNumberType", @"badNullType", @"badNumberImpl", @"badNotAClass", @"badNoSoup"]) {
+        XCTAssertNil([self.syncManager getSyncStatusByName:name], @"%@ must be rejected", name);
+    }
+    SFSyncState* queueSync = [self.syncManager getSyncStatusByName:@"queueImplNoSoup"];
+    XCTAssertNotNil(queueSync);
+    XCTAssertEqualObjects(queueSync.soupName, @"mobilesync_queue");
+    XCTAssertTrue([queueSync.target isKindOfClass:[SFQueueSyncUpTarget class]]);
+    XCTAssertNotNil([self.syncManager getSyncStatusByName:@"validAfterBad"]);
+}
+
 @end
