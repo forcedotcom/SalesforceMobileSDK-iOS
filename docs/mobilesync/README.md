@@ -637,7 +637,7 @@ Rules:
 - The soup must exist and have an index on `Id`. The dirty-record query of a sync down reads the `__local__` index (the flag-based sync up reads the four flags: `__local__`, `__locally_created__`, `__locally_updated__`, `__locally_deleted__`), so index them as **string** indexes in the record soup, as in all MobileSync soups (the queue-based sync up does not read them). The write API stores the flags as booleans and does not check their indexes. As a safety net, `LEAVE_IF_CHANGED` also reads the row that the save replaces: a row with one of the four flags set (boolean, `"true"` or 1) or with an entry in the queue (same soup, same record id) is kept, whatever its indexes.
 - `createLocal` needs the object type in `attributes.type`. It rejects a record with an `Id` that is not a local id, with an `Id` that already exists, with a `_soup*` key, or with values that cannot be serialized to JSON. The dictionary passed in is not modified.
 - `updateLocal` and `deleteLocal` accept a locally created record or a record that came from sync down (server id). They fail (error 907, nothing written) if the stored record has no non-empty `attributes.type`, since the queue entry needs the object type; and they fail if the record does not exist or is already flagged deleted.
-- Internal fields are never part of `changes` and are rejected in the `changes` of `updateLocal`: `Id`, `attributes`, `_soup*` keys, the four dirty flags, `__last_error__`, `__sync_id__`, `__display__`. `changes` must not be empty. To clear a field, pass `NSNull()` (`[NSNull null]`).
+- Internal fields are never part of `changes` and are rejected in the `changes` of `updateLocal`: `Id`, `attributes`, `_soup*` keys, the four dirty flags, `__last_error__`, `__sync_id__`, `__display__`. `LastModifiedDate` is rejected too (error 913, nothing written): the modification date belongs to sync down, and the conflict check of the replay reads it from the record soup as the last-synced time, so an offline edit must not move it. `updateLocal` is the only call that merges into an existing record (`createLocal` may carry the field). The SDK cannot know a custom `modificationDateFieldName` of a target: the app must not write that field either. `changes` must not be empty. To clear a field, pass `NSNull()` (`[NSNull null]`).
 - A record soup must use either the queue or flag-based sync up, never both. The write API sets the same dirty flags that flag-based sync-up targets read, and `QueueSyncUpTarget` (below) replays the queue and ignores the flags, so mixing them on one soup gives inconsistent results (unsupported).
 - `__display__` is neither written nor refreshed.
 - The calls do not check whether the sync manager is stopped (they are local writes, not syncs). They block while holding the store, so do not use them from the main thread for large volumes.
@@ -654,7 +654,7 @@ Errors are `NSError`s in `kSFMobileSyncErrorDomain`, with a localized descriptio
 | 910 | Record not found |
 | 911 | More than one record with this `Id` |
 | 912 | Record is already flagged deleted |
-| 913 | Invalid `changes`: empty, internal field, or not serializable to JSON |
+| 913 | Invalid `changes`: empty, internal field, `LastModifiedDate`, or not serializable to JSON |
 | 914 | Store failure (the write did not produce a record) |
 
 Other failures (for example a SmartStore error that makes the transaction fail) are returned as the underlying `NSError`.

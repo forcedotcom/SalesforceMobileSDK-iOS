@@ -65,6 +65,11 @@ private let internalFields: Set<String> = [
     kSyncTargetLastError, kSyncTargetSyncId
 ]
 
+/// The default modification date field is owned by sync down: the conflict check of the replay reads it from the record soup as the
+/// last-synced timestamp, so an offline edit must not move it. Only `updateLocal` merges changes into an existing record.
+/// A custom `modificationDateFieldName` of a target cannot be known here: the app must not write it.
+private let modificationDateField = kLastModifiedDate
+
 private func isInternalField(_ field: String) -> Bool {
     return internalFields.contains(field) || field.hasPrefix(soupFieldPrefix)
 }
@@ -172,7 +177,8 @@ extension SyncManager {
     /// sync-up queue (`mobilesync_queue`). Both writes happen in one SmartStore transaction.
     ///
     /// To clear a field, pass `NSNull()` as its value. `changes` must not be empty and must not contain internal
-    /// fields (`Id`, `attributes`, `_soup*` keys, dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
+    /// fields (`Id`, `attributes`, `_soup*` keys, dirty flags, `__last_error__`, `__sync_id__`, `__display__`) nor `LastModifiedDate`
+    /// (owned by sync down: the conflict check reads it as the last-synced time; a custom modification date field must not be written either).
     /// The record can be a locally created record or one that came from sync down (its server id is accepted).
     ///
     /// A record soup must use either this queue or flag-based sync up, never both: these calls set the dirty
@@ -197,6 +203,9 @@ extension SyncManager {
             }
             if let field = changes.keys.sorted().first(where: isInternalField) {
                 throw LocalWriteError.invalidChanges.error("changes must not contain the internal field \(field)")
+            }
+            if changes[modificationDateField] != nil {
+                throw LocalWriteError.invalidChanges.error("changes must not contain \(modificationDateField): the modification date is set by sync down")
             }
             guard JSONSerialization.isValidJSONObject(changes) else {
                 throw LocalWriteError.invalidChanges.error("changes cannot be serialized to JSON")

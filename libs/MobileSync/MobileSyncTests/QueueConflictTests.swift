@@ -539,6 +539,20 @@ class QueueConflictTests: QueueStoreTestCase {
 
     // MARK: second-pass additions
 
+    func test_givenOfflineEditTriesToSetTheModificationDate_whenReplayed_thenRejectedAndConflictCheckUsesTheSyncDownValue() throws {
+        try seedAccount("acc1", modified: older)
+        XCTAssertThrowsError(try syncManager.updateLocal(soupName: Self.accounts, id: "acc1", changes: ["Name": "a1", "LastModifiedDate": "2999-01-01T00:00:00.000+0000"]))
+        try update("acc1", "a1")
+        serverDate(newer)
+
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(labels(), ["RETRIEVE Account/acc1"], "the server is newer than the last sync down: conflict")
+        XCTAssertEqual(status(try queueEntries()[0]), "PARKED")
+        XCTAssertEqual(try record(Self.accounts, "acc1")?["LastModifiedDate"] as? String, older)
+    }
+
+
     func test_givenRetrieveAnswers2xxWithoutTheDate_whenUpdateReplayed_thenCountsAsConflict() throws {
         try seedAccount("acc1", modified: older)
         try update("acc1", "a1")

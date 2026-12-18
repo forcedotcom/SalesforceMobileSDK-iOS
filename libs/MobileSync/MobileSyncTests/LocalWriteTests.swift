@@ -352,6 +352,27 @@ class LocalWriteTests: XCTestCase {
         }
     }
 
+    func test_givenModificationDateInChanges_whenUpdateLocal_thenFailsBeforeAnyWriteAndOtherFieldsStillWork() throws {
+        let created = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
+        let id = try XCTUnwrap(created["Id"] as? String)
+        let before = try snapshot()
+
+        try assertFails(code: .invalidChanges) { try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "B", "LastModifiedDate": "2999-01-01T00:00:00.000+0000"]) }
+        try assertFails(code: .invalidChanges) { try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["LastModifiedDate": NSNull()]) }
+
+        let after = try snapshot()
+        XCTAssertEqual(after.records, before.records)
+        XCTAssertEqual(after.queue, before.queue)
+        // Other fields, including similar names, are fine
+        let saved = try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "B", "lastmodifieddate": "x", "CreatedDate": "y"])
+        XCTAssertEqual(saved["Name"] as? String, "B")
+    }
+
+    func test_givenModificationDateInRecord_whenCreateLocal_thenAllowed() throws {
+        let created = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme", extra: ["LastModifiedDate": "2024-01-01T00:00:00.000+0000"]))
+        XCTAssertEqual(created["LastModifiedDate"] as? String, "2024-01-01T00:00:00.000+0000")
+    }
+
     func test_givenChangesNotSerializableToJson_whenUpdateLocal_thenFailsWithInvalidChanges() throws {
         let created = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
         let id = try XCTUnwrap(created["Id"] as? String)
