@@ -354,7 +354,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private func blockDestination(_ destination: Destination, type: String, into target: QueueBlocks? = nil, source: QueueEntry? = nil) {
         let blocks = target ?? self.blocks
         // The entry that this block depends on: it is read again before an entry is parked because of it
-        if target == nil, let source = source { destinationBlocks[source.entryId, default: []].append((type, destination)) }
+        if let source = source { destinationBlocks[source.entryId, default: []].append((type, destination)) }
         switch destination {
         case .found(let id):
             blocks.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
@@ -1424,24 +1424,17 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Whether a blocker that defers `entry` (a parked entry, or the destination that a parked upsert resolved to) has been
     /// retried or removed since the replay read it: its status is read again, in the transaction of the caller.
     private func blockerNoLongerParked(for entry: QueueEntry, in transaction: SmartStore.Transaction) throws -> Bool {
-        // Entries left pending because of a retry: whatever depends on them waits too
-        for source in waitingSources where source.entryId != entry.entryId && source.sequence < entry.sequence {
+        /// Whether `source` (with the destination it resolved to) defers `entry`. The caller's transaction is the one in use:
+        /// the unresolved-create lookup cannot open another one.
+        func defers(_ source: QueueEntry) throws -> Bool {
             let probe = QueueBlocks()
             probe.target = queueTarget
-            probe.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
-            probe.block(source)
-            if probe.isDeferred(entry) { return true }
-        }
-        for blocker in blockers where blocker.entryId != entry.entryId && blocker.sequence < entry.sequence {
-            let probe = QueueBlocks()
-            probe.target = queueTarget
-            // The caller's transaction is the one in use: it cannot be nested
             var lookupError: Error?
             probe.hasAcceptedUnresolvedCreate = { [weak self] candidate in
                 do { return try self?.hasAcceptedUnresolvedCreate(candidate, in: transaction) ?? false } catch { lookupError = error; return true }
             }
-            probe.block(blocker)
-            for (type, destination) in destinationBlocks[blocker.entryId] ?? [] {
+            probe.block(source)
+            for (type, destination) in destinationBlocks[source.entryId] ?? [] {
                 switch destination {
                 case .found(let id):
                     probe.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
@@ -1452,7 +1445,14 @@ public class QueueSyncUpTask: SFSyncTask {
             }
             let deferred = probe.isDeferred(entry)
             if let lookupError { throw lookupError }
-            guard deferred else { continue }
+            return deferred
+        }
+        // Entries left pending because of a retry: whatever depends on them (or on their destination) waits too
+        for source in waitingSources where source.entryId != entry.entryId && source.sequence < entry.sequence {
+            if try defers(source) { return true }
+        }
+        for blocker in blockers where blocker.entryId != entry.entryId && blocker.sequence < entry.sequence {
+            guard try defers(blocker) else { continue }
             let raw = try transaction.retrieve(usingSoupEntryIds: [blocker.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
             if (raw?[SyncQueue.statusField] as? String) != SyncQueue.Status.parked.rawValue { return true }
         }

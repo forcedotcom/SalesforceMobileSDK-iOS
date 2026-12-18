@@ -566,6 +566,37 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
     }
 
+    func test_givenAcceptedUnresolvedUpsertLeftPendingBehindRetriedEntry_whenLocalDeleteOfItReached_thenDeleteWaitsWithoutNestedTransaction() throws {
+        let target = upsertTarget()
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc3", type: "Account", fields: ["Name": "n"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a"])
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        XCTAssertEqual(try runQueueSync(target: target).status, .done)
+        let aSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc3", changes: ["Name": "u"])
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1", "ParentId": "acc1"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        var create = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == localId && $0["kind"] as? String == "CREATE" })
+        create[SyncQueue.acceptedUnresolvedField] = true
+        _ = try store.upsert(entries: [create], forSoupNamed: SyncQueue.soupName)
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.objectId == "acc3" {
+                do { try self.syncManager.retryParkedEntries([NSNumber(value: aSequence)]) } catch { XCTFail("retry failed: \(error)") }
+            }
+            return .success(nil)
+        }
+
+        _ = try runQueueSync(target: target)
+
+        let statuses = try queueEntries().map { $0[SyncQueue.statusField] as? String }
+        XCTAssertEqual(statuses, ["PENDING", "PENDING", "PENDING"], "A, the upsert and the delete all wait for the next run")
+        XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
+    }
+
     func test_givenAcceptedUpsertAndLookupHasNoId_whenRejectedNextRun_thenDeleteIntentSurvives() throws {
         try assertAcceptedSurvivesNextRejection(lookup: [:])
     }

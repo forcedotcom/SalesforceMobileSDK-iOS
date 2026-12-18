@@ -607,6 +607,44 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc2", "PATCH Account/acc2"])
     }
 
+    func test_givenParkedEntryRetriedAfterReplayLoadedIt_whenUpsertBehindItResolvedAndLeftPending_thenUpdateOfItsDestinationNotParked() throws {
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(Self.accounts, id: "acc3", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(Self.accounts, id: "srvS", type: "Account", fields: ["Name": "a", "ExtId__c": "e1"])
+        try update("acc1", "a1")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        try runQueueSync(target: target)
+        let aSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        try update("acc3", "u")
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "older", "ExtId__c": "e1", "ParentId": "acc1"])
+        try update("srvS", "newer")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { call in
+            if call.objectId == "acc3" {
+                do { try self.syncManager.retryParkedEntries([NSNumber(value: aSequence)]) } catch { XCTFail("retry failed: \(error)") }
+            }
+            return .success(nil)
+        }
+
+        try runQueueSync(target: target)
+
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING", "PENDING", "PENDING"])
+
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        try runQueueSync(target: target)
+
+        let order = labels().filter { $0.hasPrefix("UPSERT") || $0.hasPrefix("PATCH") }
+        XCTAssertEqual(order, ["PATCH Account/acc1", "UPSERT Account", "PATCH Account/srvS"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
     func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {
         try parkedScenario()
         let before = try snapshot()
