@@ -105,6 +105,17 @@ final class StoreBackedSkipSyncDownTarget: StubSyncDownTarget {
     }
 }
 
+/// A briefcase target whose app policy leaves one clean record alone.
+final class SkippingBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
+    override init(infos: [BriefcaseObjectInfo], countIdsPerRetrieve: Int?) { super.init(infos: infos, countIdsPerRetrieve: countIdsPerRetrieve) }
+    required convenience init(dict: [AnyHashable: Any]) { self.init(infos: [], countIdsPerRetrieve: nil) }
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
+        let ids = NSMutableOrderedSet(orderedSet: super.getIdsToSkip(syncManager, soupName: soupName))
+        ids.add("a2")
+        return ids
+    }
+}
+
 /// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
 final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
     override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
@@ -746,6 +757,17 @@ class QueueSyncDownTests: XCTestCase {
 
         XCTAssertEqual(name(try record("briefs", "A")), "local")
         XCTAssertEqual(try entryLabels(), ["briefs/A/UPDATE/PENDING"])
+    }
+
+    func test_givenBriefcaseSubclassSkippingExtraId_whenSaveLeaveIfChanged_thenExtraIdSkippedToo() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
+        let target = SkippingBriefcaseSyncDownTarget(infos: [BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])], countIdsPerRetrieve: nil)
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, records: [serverAccount("a1", "server1"), serverAccount("a2", "server2")], syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "old")
     }
 
     func test_givenFailureOnAChild_whenParentChildrenSyncDownOverwrite_thenParentRolledBackToo() throws {

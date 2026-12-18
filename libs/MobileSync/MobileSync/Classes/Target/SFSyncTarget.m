@@ -28,6 +28,7 @@
 #import "SFMetadataSyncDownTarget.h"
 #import "SFMobileSyncConstants.h"
 #import "SFMobileSyncSyncManager.h"
+#import <objc/runtime.h>
 #import <SalesforceSDKCommon/SFJsonUtils.h>
 #import <SmartStore/SFQuerySpec.h>
 #import <SmartStore/SFSmartStore.h>
@@ -141,19 +142,29 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     [self saveInLocalStore:syncManager batches:@[batch] syncId:syncId cleanFirst:YES dropQueueEntries:drop skipIds:skipIds];
 }
 
+// The class of the hierarchy of `cls` that implements `selector` (the most derived one that does not just inherit it)
+- (Class)classDefiningSelector:(SEL)selector of:(Class)cls {
+    while (class_getSuperclass(cls) && class_getMethodImplementation(cls, selector) == class_getMethodImplementation(class_getSuperclass(cls), selector)) {
+        cls = class_getSuperclass(cls);
+    }
+    return cls;
+}
+
 // With leave-if-changed, the dirty records are evaluated again in the transaction of the save (the snapshot taken when the sync down started is stale for a record edited since)
 - (SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName {
     if (mergeMode != SFSyncStateMergeModeLeaveIfChanged || ![self isKindOfClass:[SFSyncDownTarget class]]) return nil;
     SFSyncDownTarget *target = (SFSyncDownTarget *)self;
-    // A target that overrides getIdsToSkip (the established hook) but not its in-transaction variant keeps its own policy
-    BOOL legacyOverride = [target methodForSelector:@selector(getIdsToSkip:soupName:)] != [SFSyncDownTarget instanceMethodForSelector:@selector(getIdsToSkip:soupName:)]
-        && [target methodForSelector:@selector(getIdsToSkipInTransaction:soupName:error:)] == [SFSyncDownTarget instanceMethodForSelector:@selector(getIdsToSkipInTransaction:soupName:error:)];
+    // A target that overrides getIdsToSkip (the established hook) below the class that defines the in-transaction variant
+    // (SFSyncDownTarget, or a target such as the briefcase one that overrides both) keeps its own policy
+    Class legacyClass = [self classDefiningSelector:@selector(getIdsToSkip:soupName:) of:[target class]];
+    Class transactionClass = [self classDefiningSelector:@selector(getIdsToSkipInTransaction:soupName:error:) of:[target class]];
+    BOOL legacyOverride = legacyClass != transactionClass && [legacyClass isSubclassOfClass:transactionClass];
     if (legacyOverride) {
         // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction,
-        // and add the dirty records read in the transaction (covers edits made since)
+        // and add the ids that the target skips when read in the transaction (the dirty records, which cover edits made since)
         NSSet *legacyIds = [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
         return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
-            NSSet *dirtyIds = [[target getDirtyRecordIdsInTransaction:transaction soupName:soupName idField:target.idFieldName error:error] set];
+            NSSet *dirtyIds = [[target getIdsToSkipInTransaction:transaction soupName:soupName error:error] set];
             if (!dirtyIds) return nil;
             return [legacyIds setByAddingObjectsFromSet:dirtyIds];
         };

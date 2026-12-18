@@ -200,7 +200,12 @@ public class QueueSyncUpTask: SFSyncTask {
             }
 
             // An earlier entry of the record (or of a record it refers to) is parked: this one is parked too
-            let upsertSeeds = activateParkedSeeds(before: entry.sequence)
+            let upsertSeeds: [QueueEntry]
+            do {
+                upsertSeeds = try activateParkedSeeds(before: entry.sequence)
+            } catch {
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
             if !upsertSeeds.isEmpty {
                 // A parked upsert may update a record that later entries address: block its destination too
                 return blockDestinations(of: upsertSeeds[...]) { [self] in replay(from: index) }
@@ -1011,10 +1016,22 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Parked entries of earlier sequence block the entry that the replay reaches: same record, same server id, references,
     /// same upsert key.
     /// Returns the activated upserts (entries with an upsert key), whose destination is still to be blocked.
-    private func activateParkedSeeds(before sequence: Int) -> [QueueEntry] {
+    private func activateParkedSeeds(before sequence: Int) throws -> [QueueEntry] {
         var upserts: [QueueEntry] = []
         while seedIndex < parkedSeeds.count && parkedSeeds[seedIndex].sequence < sequence {
-            let seed = parkedSeeds[seedIndex]
+            let snapshot = parkedSeeds[seedIndex]
+            // The row is read again: a create replayed since the snapshot (or since this entry was parked) rewrote its record id
+            // and references, and it is the current ones that block the later entries
+            var current: QueueEntry?
+            try transact { transaction in
+                if let raw = try transaction.retrieve(usingSoupEntryIds: [snapshot.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] {
+                    current = QueueEntry(raw)
+                }
+            }
+            guard let seed = current else {
+                seedIndex += 1
+                continue
+            }
             block(seed)
             if upsertKey(of: seed) != nil { upserts.append(seed) }
             seedIndex += 1

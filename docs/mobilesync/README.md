@@ -700,7 +700,7 @@ Summary of the replay:
 
 When a `CREATE` of local id `L` returns server id `S`, one transaction (together with removing the replayed entry):
 
-1. Rewrites the record in place by soup entry id (`Id` = `S`; the dirty flags are recomputed from the entries that remain for the record, so `__local__` and `__locally_updated__` stay true while a pending or parked entry, such as a queued `UPDATE`, is left for it, and are cleared only when none is). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
+1. Rewrites the record in place by soup entry id (`Id` = `S`; the dirty flags are recomputed from the entries that remain for the record, so `__local__` stays true while any pending or parked entry is left for the record and is cleared only when none is, and `__locally_updated__` stays true only while an `UPDATE` is left among them: a `CREATE` followed by a `DELETE` leaves `__local__` true and `__locally_updated__` false until the `DELETE` is replayed). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
 2. Replaces `recordId` = `L` by `S` in the entries of **the same soup** only (pending and parked).
 3. In entries of **any soup**, replaces `parentRef` and the **top-level** `changes` values that are exactly `L` (a lookup field to the new record). Nested values and substrings are not touched. Matching uses decoded values, so ids that need JSON escaping are remapped too.
 4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key: the external id field of a pending `CREATE` keeps that value (it is not rewritten in the entry nor mapped at send time), and the other fields holding the old id are rewritten.
@@ -774,7 +774,7 @@ iOS details:
 - **Internal API:** the entries are removed through `SyncQueue.dropEntries` (not public).
 - **Not dropping:** `SFSyncTarget cleanAndSaveInLocalStore` and the replay's own record rewrites.
 - **Overriding the save without calling `super`** bypasses the drop and the in-transaction dirty check.
-- **Legacy `getIdsToSkip` override:** a target that overrides `getIdsToSkip:soupName:` but not `getIdsToSkipInTransaction:soupName:error:` keeps its own policy. Its ids are evaluated once, outside the transaction (the hook may read the store, which SmartStore transactions do not allow), and are added to the dirty ids read inside the transaction.
+- **Legacy `getIdsToSkip` override:** a target that overrides `getIdsToSkip:soupName:` but not `getIdsToSkipInTransaction:soupName:error:` keeps its own policy (so does a subclass of a target that overrides both, such as the briefcase target, that overrides `getIdsToSkip:soupName:`). Its ids are evaluated once, outside the transaction (the hook may read the store, which SmartStore transactions do not allow), and are added to the dirty ids read inside the transaction.
 
 ### Known Limitations (iOS)
 

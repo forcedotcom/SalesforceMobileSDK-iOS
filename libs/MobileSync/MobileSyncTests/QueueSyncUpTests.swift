@@ -1276,6 +1276,28 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["acc1", "acc2"])
     }
 
+    func test_givenDependantParkedUpfrontAndItsRecordRemappedByEarlierUpsert_whenEditOfServerRecordInOtherSoup_thenEditWaits() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001A", type: "Account", fields: ["Name": "a"])
+        // The server record that the upsert will land on, with a row of its own in another soup
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "003C", type: "Contact", fields: ["Name": "c"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001A", changes: ["Name": "a1"])   // rejected
+        let saved = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("l", extra: ["ExtId__c": "x1"]))   // independent upsert, lands on 003C
+        let localId = try XCTUnwrap(saved["Id"] as? String)
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: localId, changes: ["AccountId": "001A"])   // older edit: parked upfront
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "003C", changes: ["Name": "newer"])   // newer edit of 003C, other soup
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "003C"]) }
+        RecordingQueueTarget.responder = { call in
+            if call.objectId == "001A" { return .failure(self.restError(400)) }
+            return call.method == "UPSERT" ? .success(["id": "003C", "success": true]) : .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertFalse(labels().contains("PATCH Contact/003C"), "the newer edit must not go before the older one that waits for the rejected edit: \(labels())")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED", "PARKED"])
+    }
+
     func test_givenServerDeleteSucceeds_whenSynced_thenAllOtherEntriesOfTheRecordAreRemoved() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
