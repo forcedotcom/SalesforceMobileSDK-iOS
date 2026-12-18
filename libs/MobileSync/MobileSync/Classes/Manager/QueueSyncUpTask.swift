@@ -327,7 +327,7 @@ public class QueueSyncUpTask: SFSyncTask {
         // inconclusive, record-level error, transport error) goes through `deliver`, which reads the entry again: for an entry
         // that is gone nothing is cached, blocked or failed, and the replay goes on.
         let deliver: (Destination?, NSError?) -> Void = { [self] destination, error in
-            if entryIsGone(entry) { return then(.notFound) }
+            if entryIsGone(entry) { forget(entry); return then(.notFound) }
             if let destination = destination {
                 destinations[key] = destination
                 return then(destination)
@@ -340,10 +340,10 @@ public class QueueSyncUpTask: SFSyncTask {
             }
         }
         if let known = destinations[key] {
-            if entryIsGone(entry) { return then(.notFound) }
+            if entryIsGone(entry) { forget(entry); return then(.notFound) }
             return then(known)
         }
-        if entryIsGone(entry) { return then(.notFound) }
+        if entryIsGone(entry) { forget(entry); return then(.notFound) }
         // The record never reached the server and a delete of it is queued: that delete drops the upsert, which then needs no destination
         // (read now, not when the upsert was parked: the delete may have been queued since)
         if SyncTarget.isLocalId(entry.recordId), pendingLocalDelete(of: entry) { return then(.notFound) }
@@ -422,6 +422,8 @@ public class QueueSyncUpTask: SFSyncTask {
             return
         }
         lookupDestination(entry, bump: true) { [self] destination in
+            // The entry may be gone (removed with the dependants of a discarded entry): nothing to park or send
+            if entryIsGone(entry) { forget(entry); return replay(from: next) }
             blockDestination(destination, type: type, source: entry)
             if parkDependant(entry) { replay(from: next) }
         }
@@ -433,6 +435,8 @@ public class QueueSyncUpTask: SFSyncTask {
         lookupDestination(entry, bump: true) { [self] destination in
             // The lookup answered after a stop or a cancellation: no new request
             if shouldStop() { return }
+            // The entry may be gone (removed with the dependants of a discarded entry): it is not sent from this copy
+            if entryIsGone(entry) { forget(entry); return replay(from: next) }
             switch destination {
             case .found(let id) where blocks.serverIds[type]?.contains(QueueSyncUpTask.orderKey(id)) == true:
                 block(entry)
@@ -816,6 +820,38 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private func block(_ entry: QueueEntry) {
         blocks.block(entry)
+        blockedEntries.append(entry)
+    }
+
+    /// The entries blocked in `blocks` (to take one back: see `forget`).
+    private var blockedEntries: [QueueEntry] = []
+
+    /// `entry` is gone (discarded while its destination was looked up): what it contributed to the blocks (its record and temp
+    /// id, its external id key, the destination it resolved to) is taken back, so that it keeps no later entry waiting.
+    private func forget(_ entry: QueueEntry) {
+        let id = entry.entryId
+        blockedEntries.removeAll { $0.entryId == id }
+        blockers.removeAll { $0.entryId == id }
+        waitingSources.removeAll { $0.entryId == id }
+        deferredUpserts.removeAll { $0.entryId == id }
+        staleUpserts.remove(id)
+        parkedUpserts.remove(id)
+        destinationBlocks[id] = nil
+        blocks.reset()
+        for blocked in blockedEntries {
+            blocks.block(blocked)
+            // (a retried upsert has its destination in `retriedBlocks`)
+            if retriedUpserts.contains(blocked.entryId) { continue }
+            for (type, destination) in destinationBlocks[blocked.entryId] ?? [] {
+                switch destination {
+                case .found(let found):
+                    blocks.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(found))
+                    blocks.ids.insert(QueueSyncUpTask.orderKey(found))
+                case .inconclusive: blocks.conservativeTypes.insert(type)
+                case .notFound: break
+                }
+            }
+        }
     }
 
     private func upsertKey(of entry: QueueEntry) -> UpsertKey? {
@@ -1583,6 +1619,14 @@ final class QueueBlocks {
             return false
         }
         return upserts.contains(QueueSyncUpTask.UpsertKey(sobjectType: type, field: field, value: value).caseFolded)
+    }
+
+    func reset() {
+        records = []
+        ids = []
+        serverIds = [:]
+        conservativeTypes = []
+        upserts = []
     }
 
     func block(_ entry: QueueEntry) {

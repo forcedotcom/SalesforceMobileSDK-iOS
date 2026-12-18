@@ -685,6 +685,82 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
+    func test_givenParkedUpsertDiscardedDuringItsLookup_whenLaterUpsertSharesItsExternalId_thenLaterUpsertSentWithoutExtraLookup() throws {
+        let target = RecordingQueueTarget()
+        let upsertSequence = try parkUpsert(target)
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "b", "ExtId__c": "e1"])
+        try seedServerRecord(Self.accounts, id: "acc2", type: "Account", fields: ["Name": "n"])
+        try update("acc2", "c")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = true
+        var lookups = 0
+        RecordingQueueTarget.lookupResponder = { _ in
+            lookups += 1
+            if lookups > 1 { return .failure(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet, userInfo: nil)) }
+            do { try self.syncManager.discardParkedEntries([NSNumber(value: upsertSequence)]) } catch { XCTFail("discard failed: \(error)") }
+            return .failure(self.restError(400))
+        }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(lookups, 1, "no lookup for the later upsert: the discarded entry keeps nothing blocked")
+        XCTAssertEqual(labels().filter { $0.hasPrefix("UPSERT") || $0.hasPrefix("PATCH") }, ["UPSERT Account", "PATCH Account/acc2"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenPendingUpdateAndParkedUpsertLookup_whenDiscardRemovesTheUpdateDuringTheLookup_thenUpdateNotSent() throws {
+        let target = RecordingQueueTarget()
+        let upsertSequence = try parkUpsert(target)
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try update("acc1", "r")
+        RecordingQueueTarget.responder = { call in call.objectId == "acc1" ? .failure(self.restError(400)) : .success(nil) }
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.upsertCreates = false
+        try runQueueSync(target: target)
+        let rSequence = try XCTUnwrap(try queueEntries().first { ($0["sequence"] as? Int) != upsertSequence }?["sequence"] as? Int)
+        try update("acc1", "b")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        RecordingQueueTarget.lookupResponder = { _ in
+            do { try self.syncManager.discardParkedEntries([NSNumber(value: upsertSequence), NSNumber(value: rSequence)]) } catch { XCTFail("discard failed: \(error)") }
+            return .success(["id": "srvS"])
+        }
+
+        _ = try runQueueSync(target: target)
+
+        XCTAssertFalse(labels().contains("PATCH Account/acc1"), "the update removed by the discard must not be sent from a stale copy")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenDeferredUpsertLookup_whenDiscardRemovesTheUpsertDuringItsOwnLookup_thenNothingParkedOrSent() throws {
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(Self.accounts, id: "acc2", type: "Account", fields: ["Name": "n"])
+        try update("acc1", "r")
+        RecordingQueueTarget.responder = { call in call.objectId == "acc1" ? .failure(self.restError(400)) : .success(nil) }
+        try runQueueSync(target: target)
+        let rSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "b", "ExtId__c": "e1", "ParentId": "acc1"])
+        try update("acc2", "c")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        RecordingQueueTarget.lookupResponder = { _ in
+            do { try self.syncManager.discardParkedEntries([NSNumber(value: rSequence)]) } catch { XCTFail("discard failed: \(error)") }
+            return .success(["id": "srvS"])
+        }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels().filter { $0.hasPrefix("UPSERT") || $0.hasPrefix("PATCH") }, ["PATCH Account/acc2"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
     func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {
         try parkedScenario()
         let before = try snapshot()
