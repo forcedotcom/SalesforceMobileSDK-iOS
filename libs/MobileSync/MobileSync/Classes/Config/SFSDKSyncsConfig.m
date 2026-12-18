@@ -69,15 +69,16 @@ static NSString *const kSyncsConfigQueueSoupName = @"mobilesync_queue";
             [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync config (not a dictionary) - skipping"];
             continue;
         }
+        // The sync name is optional (an unnamed sync is created as before); when present it must be a string
         id syncNameValue = [syncConfig sfsdk_nonNullObjectForKey:kSyncsConfigSyncName];
-        if (![syncNameValue isKindOfClass:[NSString class]]) {
+        if (syncNameValue != nil && ![syncNameValue isKindOfClass:[NSString class]]) {
             [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync name in sync config - skipping"];
             continue;
         }
         NSString *syncName = syncNameValue;
 
         // Leaving sync alone if it already exists
-        if ([syncManager hasSyncWithName:syncName]) {
+        if (syncName != nil && [syncManager hasSyncWithName:syncName]) {
             [SFSDKMobileSyncLogger d:[self class] format:@"Sync already exists:%@ - skipping", syncName];
             continue;
         }

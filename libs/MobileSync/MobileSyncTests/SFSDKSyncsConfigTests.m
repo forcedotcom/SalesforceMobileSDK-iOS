@@ -454,4 +454,26 @@
     XCTAssertNotNil([self.syncManager getSyncStatusByName:@"validAfterBad"]);
 }
 
+- (void) testLegacyEntriesWithoutSyncNameStillCreateUnnamedSyncs {
+    NSDictionary* options = @{@"fieldlist": @[@"Name"], @"mergeMode": @"OVERWRITE"};
+    NSArray* entries = @[
+        @{@"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options},
+        @{@"syncType": @"syncDown", @"soupName": @"accounts", @"target": @{@"type": @"soql", @"query": @"SELECT Id FROM Account"}, @"options": options},
+        @{@"syncName": @5, @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"rest"}, @"options": options}
+    ];
+    SFSDKSyncsConfig* config = [[SFSDKSyncsConfig alloc] init];
+    [config setValue:entries forKey:@"syncConfigs"];
+
+    XCTAssertNoThrow([config createSyncs:self.store]);
+
+    SFQuerySpec* query = [SFQuerySpec newAllQuerySpec:@"syncs_soup" withOrderPath:@"_soupEntryId" withOrder:kSFSoupQuerySortOrderAscending withPageSize:10];
+    NSArray* rows = [self.store queryWithQuerySpec:query pageIndex:0 error:nil];
+    XCTAssertEqual(rows.count, 2u, @"the two unnamed entries are created, the one with a non-string name is not");
+    NSArray* types = [rows valueForKey:@"type"];
+    XCTAssertEqualObjects(types, (@[@"syncUp", @"syncDown"]));
+    for (NSDictionary* row in rows) {
+        XCTAssertNil(row[@"name"]);
+    }
+}
+
 @end

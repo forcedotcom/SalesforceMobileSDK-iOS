@@ -737,9 +737,15 @@ Three synchronous calls on `SyncManager` (`SFMobileSyncSyncManager`), keyed by t
 
 ```swift
 let parked = try syncManager.listParkedEntries()        // [[String: Any]], ordered by sequence
-// Two separate choices for a parked entry (after a retry it is PENDING, so a discard of the same sequence throws 915):
-try syncManager.retryParkedEntries([NSNumber(value: 12)])     // either: send it again at the next replay
-try syncManager.discardParkedEntries([NSNumber(value: 12)])   // or: drop it and revert its record
+// Retry: send it again at the next replay
+try syncManager.retryParkedEntries([NSNumber(value: 12)])
+```
+
+or, as an alternative (after a retry the entry is `PENDING`, so a discard of the same sequence would throw 915):
+
+```swift
+// Discard: drop it and revert its record
+try syncManager.discardParkedEntries([NSNumber(value: 12)])
 ```
 
 - `listParkedEntries` returns the `PARKED` entries: `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts`, `sequence` and, when the replay wrote an error, `lastError` (a server error or a local one, such as a record missing from its soup). Entries with a `lastError` are the root causes; a dependant parked before any send has none. The record's local edits are still in its soup (a root cause's record carries `__last_error__`).
@@ -958,7 +964,7 @@ Call these from the SDK post-launch action.
 }
 ```
 
-Target `type` values: `soql`, `sosl`, `mru`, `refresh`, `briefcase`, `parent_children`, `layout`, `metadata`, `custom`.
+Target `type` values: `soql`, `sosl`, `mru`, `refresh`, `briefcase`, `parent_children`, `layout`, `metadata`, `custom`, and `queue` (sync up only: a `QueueSyncUpTarget`; `soupName` defaults to `mobilesync_queue`).
 
 For custom targets, add `"iOSImpl": "MyTargetClassName"` — the class must extend `SFSyncDownTarget` or `SFSyncUpTarget`.
 
