@@ -695,7 +695,7 @@ Summary of the replay:
 - An error is **record-level** only if it is a MobileSync error (`kSFMobileSyncErrorDomain`) or a REST error with an HTTP status below 500 other than 401, 408, 429 and `REQUEST_LIMIT_EXCEEDED`.
 - Everything else (no network, cancelled, OAuth errors, 401, 5xx, 408, 429) is a **transport** error.
 - A failing destination lookup after an upsert is a transport error whatever its status (300, 4xx or 5xx), and so is a 2xx answer without a usable id. Internally these use `QueueSyncUpTarget.unresolvedUpsertDomain`, and the entry gets `acceptedUnresolved`.
-- A destination lookup is skipped, and every outcome of it (also a cached or inconclusive answer) is ignored, for an entry that was discarded meanwhile (a parked upsert discarded while the replay looks up its destination), and what that entry had blocked (its external id, temp id and destination) is taken back: the replay goes on without it.
+- A destination lookup is skipped, and every outcome of it (also a cached or inconclusive answer) is ignored, for an entry that was discarded meanwhile (a parked upsert discarded while the replay looks up its destination), and what that entry had blocked (its external id, temp id and destination) is taken back from both blocker sets (a retried upsert included): the replay goes on without it.
 
 ### Temp-id remapping
 

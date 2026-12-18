@@ -761,6 +761,44 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
+    func test_givenRetriedUpsertDiscardedDuringItsLookup_whenLaterUpsertSharesItsExternalId_thenLaterUpsertNotDeferredByIt() throws {
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(Self.accounts, id: "acc2", type: "Account", fields: ["Name": "n"])
+        try update("acc1", "r")
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "a", "ExtId__c": "e1", "ParentId": "acc1"])
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        try runQueueSync(target: target)
+        let all = try queueEntries().compactMap { $0["sequence"] as? Int }
+        XCTAssertEqual(all.count, 2)
+        let rSequence = all[0], aSequence = all[1]
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "b", "ExtId__c": "e1"])
+        try update("acc2", "c")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = true
+        var lookups = 0
+        RecordingQueueTarget.lookupResponder = { _ in
+            lookups += 1
+            // The discarded entry R still blocks its own record, so the send of B may look its destination up: no record there
+            if lookups > 1 { return .failure(self.restError(404)) }
+            do { try self.syncManager.discardParkedEntries([NSNumber(value: rSequence)]) } catch { XCTFail("discard failed: \(error)") }
+            return .failure(self.restError(400))
+        }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        QueueSyncUpTask.afterStartupSnapshot = {
+            do { try self.syncManager.retryParkedEntries([NSNumber(value: aSequence)]) } catch { XCTFail("retry failed: \(error)") }
+        }
+        defer { QueueSyncUpTask.afterStartupSnapshot = nil }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels().filter { $0.hasPrefix("UPSERT") || $0.hasPrefix("PATCH") }, ["UPSERT Account", "PATCH Account/acc2"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
     func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {
         try parkedScenario()
         let before = try snapshot()

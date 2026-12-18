@@ -257,7 +257,7 @@ public class QueueSyncUpTask: SFSyncTask {
 
             // Behind an entry that was retried since the start of the run (and is not sent in this run): wait for the next run
             if !isDeferred(entry), retriedBlocks.isDeferred(entry) {
-                retriedBlocks.block(entry)
+                retryBlock(entry)
                 // An upsert that waits has a destination that a newer update may address: resolve it, as for other deferred upserts
                 if upsertKey(of: entry) != nil, let type = entry.sobjectType, index + 1 < entryIds.count {
                     deferredUpserts.append(entry)
@@ -825,6 +825,13 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// The entries blocked in `blocks` (to take one back: see `forget`).
     private var blockedEntries: [QueueEntry] = []
+    /// The entries blocked in `retriedBlocks` (left pending because of a retry), for the same purpose.
+    private var retriedEntries: [QueueEntry] = []
+
+    private func retryBlock(_ entry: QueueEntry) {
+        retriedBlocks.block(entry)
+        retriedEntries.append(entry)
+    }
 
     /// `entry` is gone (discarded while its destination was looked up): what it contributed to the blocks (its record and temp
     /// id, its external id key, the destination it resolved to) is taken back, so that it keeps no later entry waiting.
@@ -837,21 +844,27 @@ public class QueueSyncUpTask: SFSyncTask {
         staleUpserts.remove(id)
         parkedUpserts.remove(id)
         destinationBlocks[id] = nil
-        blocks.reset()
-        for blocked in blockedEntries {
-            blocks.block(blocked)
-            // (a retried upsert has its destination in `retriedBlocks`)
-            if retriedUpserts.contains(blocked.entryId) { continue }
-            for (type, destination) in destinationBlocks[blocked.entryId] ?? [] {
-                switch destination {
-                case .found(let found):
-                    blocks.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(found))
-                    blocks.ids.insert(QueueSyncUpTask.orderKey(found))
-                case .inconclusive: blocks.conservativeTypes.insert(type)
-                case .notFound: break
+        retriedEntries.removeAll { $0.entryId == id }
+        retriedUpserts.remove(id)
+        // Both sets are rebuilt from their remaining sources (the destination of a retried upsert is in `retriedBlocks`)
+        func apply(_ entries: [QueueEntry], to target: QueueBlocks, retried: Bool) {
+            target.reset()
+            for source in entries {
+                target.block(source)
+                if retriedUpserts.contains(source.entryId) != retried { continue }
+                for (type, destination) in destinationBlocks[source.entryId] ?? [] {
+                    switch destination {
+                    case .found(let found):
+                        target.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(found))
+                        target.ids.insert(QueueSyncUpTask.orderKey(found))
+                    case .inconclusive: target.conservativeTypes.insert(type)
+                    case .notFound: break
+                    }
                 }
             }
         }
+        apply(blockedEntries, to: blocks, retried: false)
+        apply(retriedEntries, to: retriedBlocks, retried: true)
     }
 
     private func upsertKey(of entry: QueueEntry) -> UpsertKey? {
@@ -1305,7 +1318,7 @@ public class QueueSyncUpTask: SFSyncTask {
             }
             // The seed may have been retried since the snapshot: it is not sent in this run, so what depends on it waits
             if raw[SyncQueue.statusField] as? String != SyncQueue.Status.parked.rawValue {
-                retriedBlocks.block(seed)
+                retryBlock(seed)
                 // Its destination is blocked too (for this run only): a newer update addressed to that record must not overtake it
                 if upsertKey(of: seed) != nil { upserts.append((seed, true)) }
                 seedIndex += 1
@@ -1414,7 +1427,7 @@ public class QueueSyncUpTask: SFSyncTask {
         let children = try park ? dependants(of: entry) : []
         var written = false
         var waiting: [QueueEntry] = []
-        defer { for child in waiting { retriedBlocks.block(child) } }
+        defer { for child in waiting { retryBlock(child) } }
         try transact { transaction in
             // Re-read in the transaction: the entry may be gone, or rewritten (its references remapped) since it was read for the replay.
             // Only the failure fields are updated, on the current row.
@@ -1474,7 +1487,7 @@ public class QueueSyncUpTask: SFSyncTask {
             return false
         }
         if waits {
-            retriedBlocks.block(entry)
+            retryBlock(entry)
             waitingSources.append(entry)
         } else {
             block(entry)
