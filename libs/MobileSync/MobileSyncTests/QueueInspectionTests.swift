@@ -540,6 +540,73 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc1"])
     }
 
+    func test_givenPendingUpsertBehindRetriedEntry_whenNewerUpdateOfItsDestination_thenUpdateWaitsAndNextRunSendsInOrder() throws {
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(Self.accounts, id: "srvS", type: "Account", fields: ["Name": "a", "ExtId__c": "e1"])
+        try update("acc1", "a1")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        try runQueueSync(target: target)
+        let blockerSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "older", "ExtId__c": "e1", "ParentId": "acc1"])
+        try update("srvS", "newer")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        QueueSyncUpTask.afterStartupSnapshot = {
+            do { try self.syncManager.retryParkedEntries([NSNumber(value: blockerSequence)]) } catch { XCTFail("retry failed: \(error)") }
+        }
+        defer { QueueSyncUpTask.afterStartupSnapshot = nil }
+
+        try runQueueSync(target: target)
+
+        XCTAssertFalse(labels().contains("PATCH Account/srvS"), "the newer update must not overtake the pending upsert")
+
+        QueueSyncUpTask.afterStartupSnapshot = nil
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        try runQueueSync(target: target)
+
+        let order = labels().filter { $0.hasPrefix("UPSERT") || $0.hasPrefix("PATCH") }
+        XCTAssertEqual(order, ["PATCH Account/acc1", "UPSERT Account", "PATCH Account/srvS"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenTransitiveChainBehindParkedEntry_whenRetriedDuringUnrelatedRequestThatIsRejected_thenWholeChainStaysPendingAndNextRunSendsInOrder() throws {
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(Self.accounts, id: "acc2", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(Self.accounts, id: "acc3", type: "Account", fields: ["Name": "n"])
+        try update("acc1", "a")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        try runQueueSync()
+        let aSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        try update("acc3", "u")
+        try syncManager.updateLocal(soupName: Self.accounts, id: "acc2", changes: ["ParentId": "acc1"])
+        try update("acc2", "c")
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.responder = { call in
+            if call.objectId == "acc3" {
+                do { try self.syncManager.retryParkedEntries([NSNumber(value: aSequence)]) } catch { XCTFail("retry failed: \(error)") }
+                return .failure(self.restError(400))
+            }
+            return .success(nil)
+        }
+
+        try runQueueSync()
+
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING", "PARKED", "PENDING", "PENDING"])
+
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        try runQueueSync()
+
+        XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc2", "PATCH Account/acc2"])
+    }
+
     func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {
         try parkedScenario()
         let before = try snapshot()

@@ -256,6 +256,16 @@ public class QueueSyncUpTask: SFSyncTask {
             // Behind an entry that was retried since the start of the run (and is not sent in this run): wait for the next run
             if !isDeferred(entry), retriedBlocks.isDeferred(entry) {
                 retriedBlocks.block(entry)
+                // An upsert that waits has a destination that a newer update may address: resolve it, as for other deferred upserts
+                if upsertKey(of: entry) != nil, let type = entry.sobjectType, index + 1 < entryIds.count {
+                    deferredUpserts.append(entry)
+                    retriedUpserts.insert(entry.entryId)
+                    let resume = index + 1
+                    return lookupDestination(entry, bump: true) { [self] destination in
+                        blockDestination(destination, type: type, into: retriedBlocks, source: entry)
+                        replay(from: resume)
+                    }
+                }
                 index += 1
                 continue
             }
@@ -758,16 +768,25 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private func hasAcceptedUnresolvedCreate(_ entry: QueueEntry) -> Bool {
         var found = false
-        try? transact { transaction in
-            found = try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
-                $0.kind == .create && $0.raw[SyncQueue.acceptedUnresolvedField] as? Bool == true
-            }
+        do {
+            try transact { transaction in found = try hasAcceptedUnresolvedCreate(entry, in: transaction) }
+        } catch {
+            // Cannot tell: the safe answer is that the record may exist on the server
+            return true
         }
         return found
     }
 
+    private func hasAcceptedUnresolvedCreate(_ entry: QueueEntry, in transaction: SmartStore.Transaction) throws -> Bool {
+        return try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
+            $0.kind == .create && $0.raw[SyncQueue.acceptedUnresolvedField] as? Bool == true
+        }
+    }
+
     /// The parked entries that block the later ones in this run (parked at the start, or parked during it).
     private var blockers: [QueueEntry] = []
+    /// Entries left pending by this replay because a blocker was retried: the entries that depend on them wait too.
+    private var waitingSources: [QueueEntry] = []
 
     private func block(_ entry: QueueEntry) {
         blocks.block(entry)
@@ -1348,7 +1367,13 @@ public class QueueSyncUpTask: SFSyncTask {
                 // The blockers are read again here: a child that waits for an entry retried meanwhile is left pending
                 var parkable: [QueueEntry] = []
                 for child in children {
-                    if try blockerNoLongerParked(for: child, in: transaction) { waiting.append(child) } else { parkable.append(child) }
+                    // In sequence order: a child left pending is a source for the later ones
+                    if try blockerNoLongerParked(for: child, in: transaction) {
+                        waiting.append(child)
+                        waitingSources.append(child)
+                    } else {
+                        parkable.append(child)
+                    }
                 }
                 try SyncQueue.park(entryIds: parkable.map { $0.entryId }, in: transaction)
             }
@@ -1388,6 +1413,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         if waits {
             retriedBlocks.block(entry)
+            waitingSources.append(entry)
         } else {
             block(entry)
             blockers.append(entry)
@@ -1398,10 +1424,22 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Whether a blocker that defers `entry` (a parked entry, or the destination that a parked upsert resolved to) has been
     /// retried or removed since the replay read it: its status is read again, in the transaction of the caller.
     private func blockerNoLongerParked(for entry: QueueEntry, in transaction: SmartStore.Transaction) throws -> Bool {
-        for blocker in blockers where blocker.entryId != entry.entryId && blocker.sequence < entry.sequence {
+        // Entries left pending because of a retry: whatever depends on them waits too
+        for source in waitingSources where source.entryId != entry.entryId && source.sequence < entry.sequence {
             let probe = QueueBlocks()
             probe.target = queueTarget
             probe.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
+            probe.block(source)
+            if probe.isDeferred(entry) { return true }
+        }
+        for blocker in blockers where blocker.entryId != entry.entryId && blocker.sequence < entry.sequence {
+            let probe = QueueBlocks()
+            probe.target = queueTarget
+            // The caller's transaction is the one in use: it cannot be nested
+            var lookupError: Error?
+            probe.hasAcceptedUnresolvedCreate = { [weak self] candidate in
+                do { return try self?.hasAcceptedUnresolvedCreate(candidate, in: transaction) ?? false } catch { lookupError = error; return true }
+            }
             probe.block(blocker)
             for (type, destination) in destinationBlocks[blocker.entryId] ?? [] {
                 switch destination {
@@ -1412,7 +1450,9 @@ public class QueueSyncUpTask: SFSyncTask {
                 case .notFound: break
                 }
             }
-            guard probe.isDeferred(entry) else { continue }
+            let deferred = probe.isDeferred(entry)
+            if let lookupError { throw lookupError }
+            guard deferred else { continue }
             let raw = try transaction.retrieve(usingSoupEntryIds: [blocker.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
             if (raw?[SyncQueue.statusField] as? String) != SyncQueue.Status.parked.rawValue { return true }
         }
