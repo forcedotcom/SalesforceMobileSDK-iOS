@@ -462,4 +462,39 @@ class QueueConflictTests: QueueStoreTestCase {
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(labels(), ["POST Account", "PATCH Account/srv_1"])
     }
+
+    func test_givenSameAccountInTwoSoupsAnd15And18CharIds_whenUpdatesReplayed_thenOneRetrieveAndNoFalseConflict() throws {
+        let id15 = "001000000000001"
+        let id18 = "001000000000001AAA"
+        try seedAccount(id15, modified: older)
+        try seedServerRecord(Self.contacts, id: id18, type: "Account", fields: ["Name": "a", "LastModifiedDate": older])
+        try update(id15, "a1")
+        try syncManager.updateLocal(soupName: Self.contacts, id: id18, changes: ["Name": "a2"])
+        var retrieves = 0
+        // The first answer is older than the local copy; a second retrieve would see the "newer" date written by the first PATCH
+        RecordingQueueTarget.retrieveResponder = { _ in
+            retrieves += 1
+            return .success(["LastModifiedDate": retrieves == 1 ? self.older : self.newer])
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(retrieves, 1)
+        XCTAssertEqual(labels().filter { $0.hasPrefix("PATCH") }.count, 2)
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenSameIdInAnotherObjectType_whenUpdatesReplayed_thenEachTypeIsChecked() throws {
+        try seedAccount("acc1", modified: older)
+        try seedServerRecord(Self.contacts, id: "acc1", type: "Contact", fields: ["Name": "c", "LastModifiedDate": older])
+        try update("acc1", "a1")
+        try syncManager.updateLocal(soupName: Self.contacts, id: "acc1", changes: ["Name": "c1"])
+        serverDate(older)
+
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(labels().filter { $0.hasPrefix("RETRIEVE") }.count, 2)
+    }
+
 }

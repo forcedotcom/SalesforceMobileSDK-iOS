@@ -375,9 +375,21 @@ public final class SyncQueue: NSObject {
         return result
     }
 
+    /// The sequence as an exact integer: booleans and fractions are rejected, not truncated.
+    private static func exactSequence(_ number: NSNumber) throws -> Int {
+        let isBool = CFGetTypeID(number) == CFBooleanGetTypeID()
+        let value = number.int64Value
+        guard !isBool, NSNumber(value: value) == number else {
+            throw LocalWriteError.entryNotParked.error("Invalid sequence \(number): it must be an integer")
+        }
+        return Int(value)
+    }
+
     /// Runs `work` in one transaction that reads all the entries and checks that every sequence is a parked entry.
     /// Nothing is written if it throws.
     private static func mutateParked(store: SmartStore, sequences: [NSNumber], work: ([QueueEntry], [QueueEntry], SmartStore.Transaction, Set<String>) throws -> Void) throws {
+        // Validated before anything else: a boolean or a fraction is never truncated to a sequence
+        let exact = try sequences.map { try exactSequence($0) }
         guard !sequences.isEmpty else { return }
         guard store.soupExists(forName: soupName) else {
             throw LocalWriteError.entryNotParked.error("The queue has no parked entry with sequence \(sequences[0])")
@@ -390,8 +402,9 @@ public final class SyncQueue: NSObject {
                 let all = try entries(in: transaction)
                 var roots: [QueueEntry] = []
                 var seen = Set<Int>()
-                for sequence in sequences where seen.insert(sequence.intValue).inserted {
-                    guard let root = all.first(where: { $0.sequence == sequence.intValue }), root.status == Status.parked.rawValue else {
+                for (index, value) in exact.enumerated() where seen.insert(value).inserted {
+                    let sequence = sequences[index]
+                    guard let root = all.first(where: { $0.sequence == value }), root.status == Status.parked.rawValue else {
                         throw LocalWriteError.entryNotParked.error("The queue has no parked entry with sequence \(sequence)")
                     }
                     roots.append(root)
@@ -445,7 +458,8 @@ public final class SyncQueue: NSObject {
                 let key = "\(entry.soupName)\u{0}\(entry.recordId)"
                 guard handled.insert(key).inserted, soups.contains(entry.soupName) else { continue }
                 if all.contains(where: { !removedIds.contains($0.entryId) && $0.soupName == entry.soupName && $0.recordId == entry.recordId }) { continue }
-                guard let rowId = (try? transaction.lookupSoupEntryId(soupNamed: entry.soupName, fieldPath: "Id", fieldValue: entry.recordId)) ?? nil else { continue }
+                // A lookup error rolls the discard back; only a successful lookup without a match skips the cleanup
+                guard let rowId = try transaction.lookupSoupEntryId(soupNamed: entry.soupName, fieldPath: "Id", fieldValue: entry.recordId) else { continue }
                 if created.contains(key) {
                     try transaction.remove(entryIds: [rowId], forSoupNamed: entry.soupName)
                 } else if var record = try transaction.retrieve(usingSoupEntryIds: [rowId], fromSoupNamed: entry.soupName).first as? [String: Any] {

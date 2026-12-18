@@ -272,6 +272,66 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertEqual(labels().suffix(1), ["PATCH Account/acc2"])
         XCTAssertTrue(try queueEntries().isEmpty)
     }
+
+    // MARK: Review fixes
+
+    func test_givenOlderParkedAndNewerPendingUpdate_whenRetryHappensRightAfterTheStartupSnapshot_thenNewerIsNotSentBeforeOlder() throws {
+        try seedServerRecord(Self.accounts, id: "acc1", type: "Account", fields: ["Name": "n", "LastModifiedDate": older])
+        try update("acc1", "a1")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        try runQueueSync(mergeMode: .leaveIfChanged)
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        RecordingQueueTarget.reset()
+        let olderSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        XCTAssertEqual(status(try XCTUnwrap(try entry(olderSequence))), "PARKED")
+        try update("acc1", "a2")
+        QueueSyncUpTask.afterStartupSnapshot = {
+            do { try self.syncManager.retryParkedEntries([NSNumber(value: olderSequence)]) } catch { XCTFail("retry failed: \(error)") }
+        }
+        defer { QueueSyncUpTask.afterStartupSnapshot = nil }
+
+        try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertFalse(labels().contains("PATCH Account/acc1"), "the newer update must not be sent while the older one is not")
+        XCTAssertEqual(try queueEntries().count, 2)
+    }
+
+    func test_givenFractionOrBooleanSequence_whenRetryOrDiscard_thenRejectedAndNothingChanged() throws {
+        try parkedScenario()
+        let before = try snapshot()
+        for bad in [NSNumber(value: 1.9), NSNumber(value: true), NSNumber(value: 1.5)] {
+            XCTAssertThrowsError(try syncManager.retryParkedEntries([bad]))
+            XCTAssertThrowsError(try syncManager.discardParkedEntries([bad]))
+        }
+        XCTAssertThrowsError(try syncManager.retryParkedEntries([NSNumber(value: 1), NSNumber(value: 1.5)])) { error in
+            XCTAssertEqual((error as NSError).code, LocalWriteError.entryNotParked.rawValue)
+        }
+        XCTAssertEqual(try snapshot(), before)
+    }
+
+    func test_givenIntegralSequenceAsDouble_whenRetried_thenAccepted() throws {
+        try parkedScenario()
+        let sequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+
+        try syncManager.retryParkedEntries([NSNumber(value: Double(sequence))])
+
+        XCTAssertEqual(status(try XCTUnwrap(try entry(sequence))), "PENDING")
+    }
+
+    func test_givenRecordSoupLookupFails_whenParkedEntryDiscarded_thenDiscardFailsAndEntryStays() throws {
+        let plain = "plain_no_id_index"
+        let indices = [SoupIndex(path: "Name", indexType: kSoupIndexTypeString, columnName: nil)].compactMap { $0 }
+        try store.registerSoup(withName: plain, withIndices: indices)
+        SyncQueue.setupQueueSoupIfNeeded(store)
+        var raw = SyncQueue.buildEntry(sequence: 1, soupName: plain, recordId: "r1", sobjectType: "Account", kind: .update, changes: ["Name": "x"])
+        raw["status"] = "PARKED"
+        _ = try store.upsert(entries: [raw], forSoupNamed: SyncQueue.soupName)
+        let before = try snapshot()
+
+        XCTAssertThrowsError(try syncManager.discardParkedEntries([NSNumber(value: 1)]))
+
+        XCTAssertEqual(try snapshot(), before)
+    }
 }
 
 /// Network-free tests of the `type: "queue"` target of the JSON sync config (`usersyncs.json` of the test app).

@@ -53,6 +53,8 @@ private let idField = "Id"
 /// One queue replay runs at a time per store: a second one waits until the first is finished.
 @objc(SFQueueSyncUpTask)
 public class QueueSyncUpTask: SFSyncTask {
+    /// Test hook: called right after the startup snapshot of the queue is taken
+    static var afterStartupSnapshot: (() -> Void)?
     private let queueSync: SyncState
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
@@ -62,7 +64,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private let blocks = QueueBlocks()
     /// Records whose conflict check is settled in this run: checked once (the first `UPDATE` / `DELETE` entry that the replay reaches),
     /// created or re-created by the run (the server record was just written), or sent after a retry (no check).
-    private var conflictDecided = Set<RecordKey>()
+    private var conflictDecided = Set<ConflictKey>()
     /// Answers of the destination lookups of this run: a value is looked up once, until a write succeeds.
     private var destinations: [UpsertKey: Destination] = [:]
     /// Parked entries at the start of the run, in `sequence` order: each blocks the later entries from the moment the
@@ -85,6 +87,13 @@ public class QueueSyncUpTask: SFSyncTask {
         /// The key an external id field may match case-insensitively (`Acme` and `ACME` are one key): on a
         /// case-sensitive field this only defers a little more, never reorders writes
         var caseFolded: UpsertKey { UpsertKey(sobjectType: sobjectType, field: field, value: value.lowercased()) }
+    }
+
+    /// Identity of a record for the conflict check: object type + normalized server id (15 and 18 characters are one record, and
+    /// the copies of a record in several soups are one record). Local ids keep their soup, since they are only unique per soup.
+    struct ConflictKey: Hashable {
+        let type: String
+        let id: String
     }
 
     struct RecordKey: Hashable {
@@ -137,8 +146,11 @@ public class QueueSyncUpTask: SFSyncTask {
         blocks.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
         SyncQueue.setupQueueSoupIfNeeded(store)
         do {
-            entryIds = try pendingEntryIds()
-            parkedSeeds = try parkedEntries()
+            // One read for both lists: a retry that unparks an entry between two reads would leave it in neither
+            let snapshot = try SyncQueue.entries(in: store)
+            entryIds = snapshot.filter { $0.status == SyncQueue.Status.pending.rawValue }.map { $0.entryId }
+            parkedSeeds = snapshot.filter { $0.status == SyncQueue.Status.parked.rawValue }
+            QueueSyncUpTask.afterStartupSnapshot?()
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the sync-up queue", error: error as NSError)
         }
@@ -409,11 +421,15 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// Whether `entry` is compared with the server record before it is sent: an `UPDATE` or `DELETE` of a server record under
     /// `LEAVE_IF_CHANGED`, unless its record was already decided in this run or the entry was retried (`skipConflictCheck`).
+    private func conflictKey(_ entry: QueueEntry, id: String? = nil) -> ConflictKey {
+        return ConflictKey(type: entry.sobjectType ?? "", id: QueueSyncUpTask.orderKey(id ?? entry.recordId))
+    }
+
     private func needsConflictCheck(_ entry: QueueEntry) -> Bool {
         guard queueSync.mergeMode == .leaveIfChanged,
               entry.kind == .update || entry.kind == .delete,
               !SyncTarget.isLocalId(entry.recordId) else { return false }
-        let key = RecordKey(soupName: entry.soupName, id: entry.recordId)
+        let key = conflictKey(entry)
         if entry.skipConflictCheck {
             // The retried entry goes as it is, and so do the later entries of its record in this run
             conflictDecided.insert(key)
@@ -427,7 +443,7 @@ public class QueueSyncUpTask: SFSyncTask {
     /// whatever the policy is (a conflict is a decision, not a failure).
     private func checkConflict(_ entry: QueueEntry, next: Int) {
         guard let target = queueTarget, let type = entry.sobjectType else { return }
-        let key = RecordKey(soupName: entry.soupName, id: entry.recordId)
+        let key = conflictKey(entry)
         let field = target.modificationDateFieldName
         // The record soup is read here, outside of the callbacks: the store cannot be queried from inside a transaction
         var localTimestamp: String?
@@ -685,7 +701,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         if !dropped {
             idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = newId
-            conflictDecided.insert(RecordKey(soupName: entry.soupName, id: newId))
+            conflictDecided.insert(conflictKey(entry, id: newId))
         }
         return .done
     }
@@ -785,29 +801,6 @@ public class QueueSyncUpTask: SFSyncTask {
     }
 
     // MARK: Reads
-
-    /// Ids of the pending entries, in replay order.
-    private func pendingEntryIds() throws -> [NSNumber] {
-        let queue = SyncQueue.soupName
-        let smartSql = "SELECT {\(queue):\(SmartStore.soupEntryId)} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.statusField)} = '\(SyncQueue.Status.pending.rawValue)' ORDER BY {\(queue):\(SyncQueue.sequenceField)} ASC"
-        let pageSize: UInt = 1000
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
-            throw LocalWriteError.storeFailure.error("Could not build the queue query")
-        }
-        var ids: [NSNumber] = []
-        var page: UInt = 0
-        while true {
-            let rows = try store.query(using: querySpec, startingFromPageIndex: page) as? [[Any]] ?? []
-            ids.append(contentsOf: rows.compactMap { $0.first as? NSNumber })
-            if rows.count < pageSize { return ids }
-            page += 1
-        }
-    }
-
-    /// The parked entries, in `sequence` order.
-    private func parkedEntries() throws -> [QueueEntry] {
-        return try SyncQueue.entries(in: store, status: .parked)
-    }
 
     /// Reads an entry (it is re-read right before it is replayed, because the remapping rewrites later entries) and
     /// whether its record exists. Returns nil if the entry is gone or no longer pending.
@@ -971,7 +964,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = serverId
             }
             // The server record was just written: its later entries are not compared with it
-            conflictDecided.insert(RecordKey(soupName: entry.soupName, id: serverId))
+            conflictDecided.insert(conflictKey(entry, id: serverId))
         }
         return .done
     }
