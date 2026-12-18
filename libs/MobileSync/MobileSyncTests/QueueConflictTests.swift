@@ -460,16 +460,44 @@ class QueueConflictTests: QueueStoreTestCase {
 
     // MARK: 26b records created in the run
 
-    func test_givenRecordCreatedInTheRun_whenUpdatedLater_thenNoRetrieve() throws {
-        let created = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "n", "LastModifiedDate": older])
+    func test_givenUpsertCreateOntoCachedRecordWithDate_whenUpdatedLaterInTheSameRun_thenNoRetrieve() throws {
+        try seedServerRecord(Self.accounts, id: "srvS", type: "Account", fields: ["Name": "cached", "LastModifiedDate": older])
+        let created = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "n", "ExtId__c": "X1"])
         let localId = try XCTUnwrap(created["Id"] as? String)
         try syncManager.updateLocal(soupName: Self.accounts, id: localId, changes: ["Name": "n1"])
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
         serverDate(newer)
 
-        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["POST Account", "PATCH Account/srv_1"])
+        XCTAssertEqual(labels().filter { $0.hasPrefix("RETRIEVE") }, [], "the record was written in this run: exempt although the cached date is older than the server's")
+        XCTAssertTrue(labels().contains("PATCH Account/srvS"))
+        XCTAssertEqual(try record(Self.accounts, "srvS")?["LastModifiedDate"] as? String, older)
+    }
+
+    func test_givenLegacyUpdateOnTempIdWithModificationDate_whenUpsertCreateReplayedOntoCachedRecord_thenCachedDateKept() throws {
+        try seedServerRecord(Self.accounts, id: "srvS", type: "Account", fields: ["Name": "cached", "LastModifiedDate": older])
+        let created = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "n", "ExtId__c": "X1"])
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        // queued before updateLocal rejected the field
+        var legacy = SyncQueue.buildEntry(sequence: 100, soupName: Self.accounts, recordId: localId, sobjectType: "Account", kind: .update,
+                                          changes: ["Name": "n1", "LastModifiedDate": "2999-01-01T00:00:00.000+0000"])
+        legacy["sequence"] = 100
+        _ = store.upsert(entries: [legacy], forSoupNamed: SyncQueue.soupName)
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+
+        try runQueueSync(target: target, mergeMode: .overwrite)
+
+        XCTAssertEqual(try record(Self.accounts, "srvS")?["LastModifiedDate"] as? String, older)
     }
 
     func test_givenSameAccountInTwoSoupsAnd15And18CharIds_whenUpdatesReplayed_thenOneRetrieveAndNoFalseConflict() throws {
