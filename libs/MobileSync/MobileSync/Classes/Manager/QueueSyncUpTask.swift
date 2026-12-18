@@ -836,16 +836,34 @@ public class QueueSyncUpTask: SFSyncTask {
     /// `entry` is gone (discarded while its destination was looked up): what it contributed to the blocks (its record and temp
     /// id, its external id key, the destination it resolved to) is taken back, so that it keeps no later entry waiting.
     private func forget(_ entry: QueueEntry) {
-        let id = entry.entryId
-        blockedEntries.removeAll { $0.entryId == id }
-        blockers.removeAll { $0.entryId == id }
-        waitingSources.removeAll { $0.entryId == id }
-        deferredUpserts.removeAll { $0.entryId == id }
-        staleUpserts.remove(id)
-        parkedUpserts.remove(id)
-        destinationBlocks[id] = nil
-        retriedEntries.removeAll { $0.entryId == id }
-        retriedUpserts.remove(id)
+        // A discard removes several entries at once (a root and its dependants): every cached source is read again, in one
+        // query, and each one that is gone is taken back, not only the one whose lookup noticed it
+        var goneIds: Set<NSNumber> = [entry.entryId]
+        var cached: [NSNumber: Bool] = [:]
+        for source in blockedEntries + retriedEntries + blockers + waitingSources + deferredUpserts { cached[source.entryId] = true }
+        let ids = Array(cached.keys)
+        do {
+            try transact { transaction in
+                let rows = try transaction.retrieve(usingSoupEntryIds: ids, fromSoupNamed: SyncQueue.soupName)
+                // (the rows come back without the ones that are gone: compare the ids that exist)
+                var existing = Set<NSNumber>()
+                for case let raw as [String: Any] in rows { if let id = raw[SmartStore.soupEntryId] as? NSNumber { existing.insert(id) } }
+                for id in ids where !existing.contains(id) { goneIds.insert(id) }
+            }
+        } catch {
+            // Only the entry that was noticed is taken back
+        }
+        blockedEntries.removeAll { goneIds.contains($0.entryId) }
+        blockers.removeAll { goneIds.contains($0.entryId) }
+        waitingSources.removeAll { goneIds.contains($0.entryId) }
+        deferredUpserts.removeAll { goneIds.contains($0.entryId) }
+        retriedEntries.removeAll { goneIds.contains($0.entryId) }
+        for id in goneIds {
+            staleUpserts.remove(id)
+            parkedUpserts.remove(id)
+            destinationBlocks[id] = nil
+            retriedUpserts.remove(id)
+        }
         // Both sets are rebuilt from their remaining sources (the destination of a retried upsert is in `retriedBlocks`)
         func apply(_ entries: [QueueEntry], to target: QueueBlocks, retried: Bool) {
             target.reset()

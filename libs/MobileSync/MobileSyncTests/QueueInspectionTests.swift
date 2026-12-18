@@ -781,8 +781,7 @@ class QueueInspectionTests: QueueStoreTestCase {
         var lookups = 0
         RecordingQueueTarget.lookupResponder = { _ in
             lookups += 1
-            // The discarded entry R still blocks its own record, so the send of B may look its destination up: no record there
-            if lookups > 1 { return .failure(self.restError(404)) }
+            if lookups > 1 { return .failure(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet, userInfo: nil)) }
             do { try self.syncManager.discardParkedEntries([NSNumber(value: rSequence)]) } catch { XCTFail("discard failed: \(error)") }
             return .failure(self.restError(400))
         }
@@ -795,6 +794,7 @@ class QueueInspectionTests: QueueStoreTestCase {
         let sync = try runQueueSync(target: target)
 
         XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(lookups, 1, "the discarded root and its dependant keep nothing blocked: no second GET")
         XCTAssertEqual(labels().filter { $0.hasPrefix("UPSERT") || $0.hasPrefix("PATCH") }, ["UPSERT Account", "PATCH Account/acc2"])
         XCTAssertTrue(try queueEntries().isEmpty)
     }
