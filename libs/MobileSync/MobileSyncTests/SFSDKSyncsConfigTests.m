@@ -425,6 +425,11 @@
 - (void) testMalformedSyncUpEntriesAreRejectedWithoutRaisingAndTheNextValidEntryLoads {
     NSDictionary* options = @{@"fieldlist": @[], @"mergeMode": @"OVERWRITE"};
     NSArray* entries = @[
+        [NSNull null],
+        @"not a dictionary",
+        @{@"syncName": @"badNullOptions", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": [NSNull null]},
+        @{@"syncName": @"badStringOptions", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": @"x"},
+        @{@"syncName": @"badNumberMergeMode", @"syncType": @"syncUp", @"target": @{@"type": @"queue"}, @"options": @{@"mergeMode": @3}},
         @{@"syncName": @"badUnknownType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @"bogus"}, @"options": options},
         @{@"syncName": @"badNumberType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": @42}, @"options": options},
         @{@"syncName": @"badNullType", @"syncType": @"syncUp", @"soupName": @"accounts", @"target": @{@"type": [NSNull null]}, @"options": options},
@@ -439,7 +444,7 @@
 
     XCTAssertNoThrow([config createSyncs:self.store]);
 
-    for (NSString* name in @[@"badUnknownType", @"badNumberType", @"badNullType", @"badNumberImpl", @"badNotAClass", @"badNoSoup"]) {
+    for (NSString* name in @[@"badNullOptions", @"badStringOptions", @"badNumberMergeMode", @"badUnknownType", @"badNumberType", @"badNullType", @"badNumberImpl", @"badNotAClass", @"badNoSoup"]) {
         XCTAssertNil([self.syncManager getSyncStatusByName:name], @"%@ must be rejected", name);
     }
     SFSyncState* queueSync = [self.syncManager getSyncStatusByName:@"queueImplNoSoup"];

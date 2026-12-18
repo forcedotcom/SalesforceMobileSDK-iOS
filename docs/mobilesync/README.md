@@ -673,7 +673,7 @@ Summary of the replay:
 - Pending entries are replayed one at a time in `sequence` order, across soups. `PARKED` entries are skipped.
 - Requests come from the entry (`kind`, `sobjectType`, `changes`), not from the dirty flags: `POST` for `CREATE` (or an upsert on `externalIdFieldName`), `PATCH` with the changed fields only for `UPDATE`, `DELETE` for `DELETE`.
 - `createFieldlist` and `updateFieldlist` are ignored: a `QueueSyncUpTarget` never keeps them, even when restored from a dict that has them, and does not persist them.
-- `mergeMode` and `fieldlist` of the sync options are read only by the 404-on-update rule.
+- `mergeMode` of the sync options decides the [conflict check](#conflict-check) (`LEAVE_IF_CHANGED` only) and the [404 on update](#404-on-update) rule; `fieldlist` is read only by the 404 recovery (re-creating the record).
 - `sync.totalSize` is the number of pending entries at the start.
 - One replay runs at a time per store: a queue sync started while another one runs on the same store waits until the first is `DONE`, `FAILED` or `STOPPED`.
 
@@ -737,8 +737,9 @@ Three synchronous calls on `SyncManager` (`SFMobileSyncSyncManager`), keyed by t
 
 ```swift
 let parked = try syncManager.listParkedEntries()        // [[String: Any]], ordered by sequence
-try syncManager.retryParkedEntries([NSNumber(value: 12)])
-try syncManager.discardParkedEntries([NSNumber(value: 12)])
+// Two separate choices for a parked entry (after a retry it is PENDING, so a discard of the same sequence throws 915):
+try syncManager.retryParkedEntries([NSNumber(value: 12)])     // either: send it again at the next replay
+try syncManager.discardParkedEntries([NSNumber(value: 12)])   // or: drop it and revert its record
 ```
 
 - `listParkedEntries` returns the `PARKED` entries: `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts`, `sequence` and, when the replay wrote an error, `lastError` (a server error or a local one, such as a record missing from its soup). Entries with a `lastError` are the root causes; a dependant parked before any send has none. The record's local edits are still in its soup (a root cause's record carries `__last_error__`).
@@ -746,7 +747,7 @@ try syncManager.discardParkedEntries([NSNumber(value: 12)])
 - `discardParkedEntries` removes the given roots and their dependants. A record left with no entries is reverted: a locally created record is deleted; any other record gets its dirty flags and `__last_error__` cleared and keeps its values. Discarding a root `CREATE` of a local id removes all entries of that record.
 - If a retry happens while a replay runs, the entries that depend on the retried entry are left `PENDING` by that replay (not parked): the status of a blocker is read again before an entry is parked behind it, the same live check covers the destination that a parked upsert resolved to and the bulk parking of the dependants of a rejected entry, an entry left pending by a retry is itself a blocker for the entries behind it (a chain of dependants stays pending as a whole), an upsert left pending behind a retried entry has its destination resolved and blocked too (the later updates of that destination stay pending, also when the retry comes after the replay loaded the entry), and the destination of a retried upsert stays blocked (also after a later write moves its external id) so that a newer update of that record waits too. The next run sends them in order.
 - The startup read of the queue is one SmartStore transaction: an entry written meanwhile is not part of the run.
-- All three fail with `LocalWriteError.entryNotParked` (915) if a sequence does not exist or is not `PARKED`; nothing is changed.
+- `retryParkedEntries` and `discardParkedEntries` fail with `LocalWriteError.entryNotParked` (915) if a sequence does not exist or is not `PARKED`; nothing is changed. `listParkedEntries` takes no sequence and does not raise it.
 - Dependants are computed with the same blocking rules as the replay, except that upsert-key dependants cannot be resolved without a target (see limitations).
 
 ### 404 on update
@@ -768,7 +769,7 @@ An `UPDATE` answered with HTTP 404 and error code `NOT_FOUND` or `ENTITY_IS_DELE
 
 ### Conflict check
 
-With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry triggers one classified fetch of the record's modification date before it is sent, once per record per run. If the server record is newer than the local copy (same comparison as the flag-based sync up), or was deleted, the entry is parked with its dependants (`lastError`: "Server record changed since the last sync down" or "Server record was deleted"). A transport error on the fetch ends the sync `FAILED` as for any transient error; other errors are record-level permanent errors. A `DELETE` of a record already deleted on the server completes locally with no request. The entry is read again when the answer arrives: if a sync down dropped it meanwhile, nothing is sent or written.
+With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry triggers a classified fetch of the record's modification date before it is sent: at most one GET per record per run, and none when the local copy has no modification date. If the server record is newer than the local copy (same comparison as the flag-based sync up), or was deleted (only a 404 with error code `NOT_FOUND` or `ENTITY_IS_DELETED` means deleted), the entry is parked with its dependants (`lastError`: "Server record changed since the last sync down" or "Server record was deleted"). A transport error on the fetch ends the sync `FAILED` as for any transient error; other errors are record-level permanent errors. A `DELETE` of a record already deleted on the server completes locally without a DELETE request (the record is removed from its soup and the entry is dropped). The entry is read again when the answer arrives: if a sync down dropped it meanwhile, nothing is sent or written.
 
 - `OVERWRITE` never checks. `CREATE` and local-id `DELETE` are never checked, and records created or re-created in the same run are exempt.
 - The fetch is skipped when the local copy has no modification date.

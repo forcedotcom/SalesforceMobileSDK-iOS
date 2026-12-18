@@ -75,6 +75,14 @@ class QueueInspectionTests: QueueStoreTestCase {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
+    /// The PATCH calls in wire order with their payloads, e.g. `acc1:Name=a1` (two updates of one record have the same label).
+    private func patchWire(_ calls: [RecordingQueueTarget.Call] = RecordingQueueTarget.calls) -> [String] {
+        return calls.filter { $0.method == "PATCH" }.map { call in
+            let fields = (call.fields as? [String: Any] ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+            return "\(call.objectId ?? ""):\(fields)"
+        }
+    }
+
     private func setAttempts(_ sequence: Int, _ attempts: Int) throws {
         var raw = try XCTUnwrap(try entry(sequence))
         raw["attempts"] = attempts
@@ -137,6 +145,7 @@ class QueueInspectionTests: QueueStoreTestCase {
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.dropFirst(callsBefore).map { $0.label }, ["PATCH Account/acc1", "PATCH Account/acc1"])
+        XCTAssertEqual(patchWire(Array(RecordingQueueTarget.calls.dropFirst(callsBefore))), ["acc1:Name=a1", "acc1:Name=a2"], "sent in queue order")
         XCTAssertEqual(try queueEntries().map { $0["sequence"] as? Int }, [4])
     }
 
@@ -311,6 +320,7 @@ class QueueInspectionTests: QueueStoreTestCase {
         try runQueueSync(mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc1"])
+        XCTAssertEqual(patchWire(), ["acc1:Name=a1", "acc1:Name=a2"], "the older update goes first")
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
@@ -397,6 +407,7 @@ class QueueInspectionTests: QueueStoreTestCase {
         try runQueueSync()
 
         XCTAssertEqual(labels(), ["PATCH Account/acc2", "PATCH Account/acc1", "PATCH Account/acc1"])
+        XCTAssertEqual(patchWire(), ["acc2:Name=b1", "acc1:Name=a1", "acc1:Name=a2"])
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
@@ -547,6 +558,7 @@ class QueueInspectionTests: QueueStoreTestCase {
         try runQueueSync()
 
         XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc1"])
+        XCTAssertEqual(patchWire(), ["acc1:Name=a1", "acc1:Name=a2"])
     }
 
     func test_givenPendingUpsertBehindRetriedEntry_whenNewerUpdateOfItsDestination_thenUpdateWaitsAndNextRunSendsInOrder() throws {
@@ -614,6 +626,7 @@ class QueueInspectionTests: QueueStoreTestCase {
         try runQueueSync()
 
         XCTAssertEqual(labels(), ["PATCH Account/acc1", "PATCH Account/acc2", "PATCH Account/acc2"])
+        XCTAssertEqual(patchWire(), ["acc1:Name=a", "acc2:ParentId=acc1", "acc2:Name=c"])
     }
 
     func test_givenParkedEntryRetriedAfterReplayLoadedIt_whenUpsertBehindItResolvedAndLeftPending_thenUpdateOfItsDestinationNotParked() throws {

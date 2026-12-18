@@ -63,9 +63,13 @@ NSString * const kSFSyncOptionsMergeMode = @"mergeMode";
 
 + (SFSyncOptions*) newFromDict:(NSDictionary*)dict {
     SFSyncOptions* syncOptions = nil;
-    if (dict != nil && [dict count] != 0) {
+    if ([dict isKindOfClass:[NSDictionary class]] && [dict count] != 0) {
+        id mergeMode = dict[kSFSyncOptionsMergeMode];
+        if (mergeMode != nil && ![mergeMode isKindOfClass:[NSString class]]) {
+            return nil;
+        }
         syncOptions = [SFSyncOptions newSyncOptionsForSyncUp:dict[kSFSyncOptionsFieldlist]
-                                                   mergeMode:[SFSyncState mergeModeFromString:dict[kSFSyncOptionsMergeMode]]];
+                                                   mergeMode:[SFSyncState mergeModeFromString:mergeMode]];
     }
     return syncOptions;
 }

@@ -64,7 +64,17 @@ static NSString *const kSyncsConfigQueueSoupName = @"mobilesync_queue";
     SFMobileSyncSyncManager * syncManager = [SFMobileSyncSyncManager sharedInstanceForStore:store];
 
     for (NSDictionary * syncConfig in self.syncConfigs) {
-        NSString *syncName = [syncConfig sfsdk_nonNullObjectForKey:kSyncsConfigSyncName];
+        // Invalid entries are logged and skipped (never raise): the others still load
+        if (![syncConfig isKindOfClass:[NSDictionary class]]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync config (not a dictionary) - skipping"];
+            continue;
+        }
+        id syncNameValue = [syncConfig sfsdk_nonNullObjectForKey:kSyncsConfigSyncName];
+        if (![syncNameValue isKindOfClass:[NSString class]]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync name in sync config - skipping"];
+            continue;
+        }
+        NSString *syncName = syncNameValue;
 
         // Leaving sync alone if it already exists
         if ([syncManager hasSyncWithName:syncName]) {
@@ -72,18 +82,19 @@ static NSString *const kSyncsConfigQueueSoupName = @"mobilesync_queue";
             continue;
         }
 
-        // Invalid entries are logged and skipped (never raise): the others still load
-        if (![syncConfig isKindOfClass:[NSDictionary class]]) {
-            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync config (not a dictionary) - skipping"];
-            continue;
-        }
         id syncTypeValue = syncConfig[kSyncsConfigSyncType];
         if (![syncTypeValue isKindOfClass:[NSString class]]) {
             [SFSDKMobileSyncLogger e:[self class] format:@"Invalid sync type in sync config %@ - skipping", syncName];
             continue;
         }
         SFSyncStateSyncType syncType = [SFSyncState syncTypeFromString:syncTypeValue];
-        SFSyncOptions * syncOptions = [SFSyncOptions newFromDict:syncConfig[kSyncsConfigOptions]];
+        // The options are a dictionary (or absent): anything else is invalid
+        id optionsValue = syncConfig[kSyncsConfigOptions];
+        if (optionsValue != nil && ![optionsValue isKindOfClass:[NSDictionary class]]) {
+            [SFSDKMobileSyncLogger e:[self class] format:@"Invalid options in sync config %@ - skipping", syncName];
+            continue;
+        }
+        SFSyncOptions * syncOptions = [SFSyncOptions newFromDict:optionsValue];
         id targetConfig = syncConfig[kSyncsConfigTarget];
         if (targetConfig != nil && ![targetConfig isKindOfClass:[NSDictionary class]]) {
             [SFSDKMobileSyncLogger e:[self class] format:@"Invalid target in sync config %@ - skipping", syncName];

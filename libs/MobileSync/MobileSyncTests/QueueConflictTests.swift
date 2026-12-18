@@ -383,13 +383,17 @@ class QueueConflictTests: QueueStoreTestCase {
         try seedAccount("acc2", modified: older)
         try update("acc1", "a1")
         try update("acc2", "b1")
+        var expectedAttempts = 0
         for error in [restError(500), NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)] {
             RecordingQueueTarget.retrieveResponder = { _ in .failure(error) }
 
             let sync = try runQueueSync(mergeMode: .leaveIfChanged)
 
+            expectedAttempts += 1
             XCTAssertEqual(sync.status, .failed)
-            XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING", "PENDING"])
+            let after = try queueEntries()
+            XCTAssertEqual(after.map { status($0) }, ["PENDING", "PENDING"])
+            XCTAssertEqual(after.map { $0["attempts"] as? Int }, [expectedAttempts, 0], "one increment after each failed run, none for the entry behind")
         }
         let entries = try queueEntries()
         XCTAssertEqual(entries[0]["attempts"] as? Int, 2, "one attempt per run for the entry that failed")
