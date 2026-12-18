@@ -669,7 +669,12 @@ public class QueueSyncUpTask: SFSyncTask {
                 return
             }
             // Safety net: map the local ids that this run has already replaced
-            if let mapped = QueueSyncUpTarget.remapped(raw, own: ownMap(inSoup: entry.soupName), refs: refMap), let mappedEntry = QueueEntry(mapped) {
+            // The external id of a create that is not a local id (the old server id of a re-created record, a literal value) stays as it is
+            var keepField: String?
+            if entry.kind == .create, let field = queueTarget?.externalIdFieldName(), let value = entry.changes[field] as? String, !SyncTarget.isLocalId(value) {
+                keepField = field
+            }
+            if let mapped = QueueSyncUpTarget.remapped(raw, own: ownMap(inSoup: entry.soupName), refs: refMap, keepField: keepField), let mappedEntry = QueueEntry(mapped) {
                 entry = mappedEntry
             }
             loaded = entry
@@ -886,7 +891,10 @@ public class QueueSyncUpTask: SFSyncTask {
                 if let id = raw[SmartStore.soupEntryId] as? NSNumber, id == replayed.entryId { continue }
                 // The record id of an entry is only replaced in the soup of the replayed create
                 let own = (raw[SyncQueue.soupNameField] as? String) == replayed.soupName ? [localId: serverId] : [:]
-                if var mapped = QueueSyncUpTarget.remapped(raw, own: own, refs: [localId: serverId]) {
+                // After a re-create the replaced id is an old server id: the external id of a pending create keeps that value
+                let isCreate = raw[SyncQueue.kindField] as? String == SyncQueue.Kind.create.rawValue
+                let keepField = isCreate && !SyncTarget.isLocalId(localId) ? externalField : nil
+                if var mapped = QueueSyncUpTarget.remapped(raw, own: own, refs: [localId: serverId], keepField: keepField) {
                     // A local id in the external id field means a plain create: the remapped value must not make it an upsert
                     // (the old server id of a re-created record is a valid external id: that create stays an upsert)
                     if SyncTarget.isLocalId(localId), raw[SyncQueue.kindField] as? String == SyncQueue.Kind.create.rawValue, let field = externalField,

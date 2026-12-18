@@ -340,15 +340,23 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                 if (skipValue && [idsToSkip containsObject:skipValue]) {
                     continue; // dirty: record and queue entries stay as they are
                 }
+                // Read before the save: the row that the save replaces
+                if (drop) {
+                    NSString *queueId = [self queueIdOfReplacedRowForRecord:record batch:batch transaction:transaction error:&blockError];
+                    if (blockError) {
+                        [transaction failWithError:blockError];
+                        return;
+                    }
+                    if (queueId) {
+                        [idsToDrop addObject:queueId];
+                    }
+                }
                 if (record[SOUP_ENTRY_ID]) {
                     // Record came from smartstore
                     [recordsFromSmartStore addObject:record];
                 } else {
                     // Record came from server
                     [recordsFromServer addObject:record];
-                }
-                if ([record[batch.idFieldName] isKindOfClass:[NSString class]]) {
-                    [idsToDrop addObject:record[batch.idFieldName]];
                 }
             }
             if (recordsFromSmartStore.count > 0 && ![transaction upsertEntries:recordsFromSmartStore toSoup:batch.soupName withExternalIdPath:SOUP_ENTRY_ID error:&blockError]) {
@@ -369,6 +377,25 @@ NSString * const kSyncTargetLastError = @"__last_error__";
         *error = transactionError ?: blockError;
     }
     return committed;
+}
+
+// Queue entries are keyed by the record's Id, whatever the id field of the target. With another id field, the entries to
+// drop are those of the Id of the row that the save replaces (read before the save; nil for a new row), not the entries of
+// the value of the id field, which can be the Id of an unrelated row.
+- (nullable NSString *)queueIdOfReplacedRowForRecord:(NSDictionary *)record batch:(SFSyncSaveBatch *)batch transaction:(SFSmartStoreTransaction *)transaction error:(NSError **)error {
+    NSString *queueId = nil;
+    if ([batch.idFieldName isEqualToString:@"Id"]) {
+        queueId = record[@"Id"];
+    } else {
+        NSNumber *soupEntryId = record[SOUP_ENTRY_ID];
+        if (!soupEntryId && [record[batch.idFieldName] isKindOfClass:[NSString class]]) {
+            soupEntryId = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:batch.idFieldName fieldValue:record[batch.idFieldName] error:error];
+        }
+        if (!soupEntryId) return nil;
+        NSDictionary *existing = [transaction retrieveEntries:@[soupEntryId] fromSoup:batch.soupName error:error].firstObject;
+        queueId = existing[@"Id"];
+    }
+    return [queueId isKindOfClass:[NSString class]] && queueId.length > 0 ? queueId : nil;
 }
 
 - (void) addSyncId:(NSMutableDictionary*)record syncId:(NSNumber*)syncId {

@@ -489,7 +489,8 @@ public class QueueSyncUpTarget: SyncUpTarget {
 
     /// Same as `remapped(_:using:)` with two maps: `own` applies to the entry's own `recordId` (the replayed create lives
     /// in the soup of the entry only), `refs` to `parentRef` and `changes` values (local ids are unique store-wide).
-    static func remapped(_ raw: [String: Any], own: [String: String], refs: [String: String]) -> [String: Any]? {
+    /// `keepField` names a `changes` field that is left as it is (the external id field of a create: see `QueueSyncUpTask`).
+    static func remapped(_ raw: [String: Any], own: [String: String], refs: [String: String], keepField: String? = nil) -> [String: Any]? {
         guard !own.isEmpty || !refs.isEmpty else { return nil }
         var result = raw
         var changed = false
@@ -502,7 +503,7 @@ public class QueueSyncUpTarget: SyncUpTarget {
             changed = true
         }
         if var changes = raw[SyncQueue.changesField] as? [String: Any] {
-            for (field, value) in changes {
+            for (field, value) in changes where field != keepField {
                 if let string = value as? String, let serverId = refs[string] {
                     changes[field] = serverId
                     changed = true

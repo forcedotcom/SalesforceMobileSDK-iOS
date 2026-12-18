@@ -487,17 +487,34 @@ class QueueSyncDownTests: XCTestCase {
     func test_givenQuotedIdAndCustomIdField_whenSyncDownOverwrite_thenEntriesDropped() throws {
         let quoted = "o'neil\"; DROP--"
         try seedServerRecord(QueueSyncDownTests.accounts, id: quoted, type: "Account", fields: ["Name": "old"])
-        try seedServerRecord(QueueSyncDownTests.custom, id: "x1", type: "Custom__c", idField: "ExtId", fields: ["Name": "old"])
-        try seedServerRecord(QueueSyncDownTests.custom, id: "x2", type: "Custom__c", idField: "ExtId", fields: ["Name": "old"])
+        // Queue entries are keyed by Id: the rows of the custom soup have one, besides their ExtId
+        try seedServerRecord(QueueSyncDownTests.custom, id: "x1", type: "Custom__c", idField: "ExtId", fields: ["Name": "old", "Id": "i1"])
+        try seedServerRecord(QueueSyncDownTests.custom, id: "x2", type: "Custom__c", idField: "ExtId", fields: ["Name": "old", "Id": "i2"])
         try syncManager.updateLocal(soupName: QueueSyncDownTests.accounts, id: quoted, changes: ["Name": "local"])
-        let customEntries = ["x1", "x2"].enumerated().map { SyncQueue.buildEntry(sequence: 10 + $0.offset, soupName: QueueSyncDownTests.custom, recordId: $0.element, sobjectType: "Custom__c", kind: .update, changes: ["Name": "n"]) }
+        let customEntries = ["i1", "i2"].enumerated().map { SyncQueue.buildEntry(sequence: 10 + $0.offset, soupName: QueueSyncDownTests.custom, recordId: $0.element, sobjectType: "Custom__c", kind: .update, changes: ["Name": "n"]) }
         _ = try store.upsert(entries: customEntries, forSoupNamed: SyncQueue.soupName)
 
         try runSyncDown(StubSyncDownTarget(pages: [[serverAccount(quoted, "server")]]), mergeMode: .overwrite)
         try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("x1", "server", idField: "ExtId")]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom, mergeMode: .overwrite)
 
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, quoted)), "server")
-        XCTAssertEqual(try entryLabels(), ["customs/x2/UPDATE/PENDING"])
+        XCTAssertEqual(try entryLabels(), ["customs/i2/UPDATE/PENDING"])
+    }
+
+    func test_givenCustomIdFieldDifferentFromId_whenSyncDown_thenEntriesOfReplacedRowDroppedAndOtherRowKept() throws {
+        // Queue entries are keyed by Id; the target saves by ExtId. Row 1: Id=A, ExtId=B (replaced by the save).
+        // Row 2: Id=B, ExtId=C (unrelated row whose Id happens to equal the ExtId of row 1)
+        try seedServerRecord(QueueSyncDownTests.custom, id: "B", type: "Custom__c", idField: "ExtId", fields: ["Name": "old", "Id": "A"])
+        try seedServerRecord(QueueSyncDownTests.custom, id: "C", type: "Custom__c", idField: "ExtId", fields: ["Name": "old", "Id": "B"])
+        let customEntries = ["A", "B"].enumerated().map { SyncQueue.buildEntry(sequence: 10 + $0.offset, soupName: QueueSyncDownTests.custom, recordId: $0.element, sobjectType: "Custom__c", kind: .update, changes: ["Name": "edit-for-\($0.element)"]) }
+        _ = try store.upsert(entries: customEntries, forSoupNamed: SyncQueue.soupName)
+
+        var server = serverAccount("B", "server", idField: "ExtId")
+        server["Id"] = "A"
+        try runSyncDown(StubSyncDownTarget(pages: [[server]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom, mergeMode: .overwrite)
+
+        XCTAssertEqual(try entryLabels(), ["customs/B/UPDATE/PENDING"], "only the entries of the replaced row (Id A) are dropped")
+        XCTAssertEqual(try queueEntries().first?["changes"] as? [String: String], ["Name": "edit-for-B"])
     }
 
     // MARK: AC24 ghosts

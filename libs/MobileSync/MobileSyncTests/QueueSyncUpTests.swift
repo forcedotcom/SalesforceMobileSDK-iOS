@@ -3047,6 +3047,7 @@ class QueueSyncUpTests: XCTestCase {
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.map { $0.method }, ["PATCH", "RECREATE", "UPSERT"], "an old server id is a valid external id: the create stays an upsert")
+        XCTAssertEqual(RecordingQueueTarget.calls[2].externalId, "acc1", "the upsert key stays the original value: the re-created record's id does not replace it")
     }
 
     func test_givenRejectedUpsertAndRecreateGivingItsExternalId_whenLaterEditOfRecreatedRecord_thenEditWaitsAndWinsAfterRetry() throws {

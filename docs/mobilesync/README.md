@@ -703,7 +703,7 @@ When a `CREATE` of local id `L` returns server id `S`, one transaction (together
 1. Rewrites the record in place by soup entry id (`Id` = `S`; the dirty flags are recomputed from the entries that remain for the record, so `__local__` and `__locally_updated__` stay true while a pending or parked entry, such as a queued `UPDATE`, is left for it, and are cleared only when none is). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
 2. Replaces `recordId` = `L` by `S` in the entries of **the same soup** only (pending and parked).
 3. In entries of **any soup**, replaces `parentRef` and the **top-level** `changes` values that are exactly `L` (a lookup field to the new record). Nested values and substrings are not touched. Matching uses decoded values, so ids that need JSON escaping are remapped too.
-4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key.
+4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key: the external id field of a pending `CREATE` keeps that value (it is not rewritten in the entry nor mapped at send time), and the other fields holding the old id are rewritten.
 
 The 15- and 18-character forms of a server id are one record. The `(soupName, localId) -> serverId` map of the run is applied to later requests of the same run; it is not persisted, because the rewrite above already persisted every completed `CREATE`. Local ids are unique store-wide, because references are rewritten across soups: `createLocal` rejects a caller-supplied id already used by a record or an entry of another soup.
 
@@ -768,7 +768,7 @@ iOS save paths:
 | Layout and metadata targets | None (they do not save app records) |
 
 iOS details:
-- **Matching:** ids are matched on `(soupName, recordId)` with each target's own `idFieldName`, in chunks of 500. If the store has no queue soup, nothing happens and nothing is created.
+- **Matching:** ids are matched on `(soupName, recordId)`, in chunks of 500. Queue entries are keyed by the record's `Id`: with a target whose `idFieldName` is another field, the entries dropped are those of the `Id` of the row that the save replaces (read in the transaction before the save; none for a new row), not those of the id field's value, which can be the `Id` of an unrelated row. If the store has no queue soup, nothing happens and nothing is created.
 - **`LEAVE_IF_CHANGED` re-check:** dirtiness is read again inside the save transaction, so an edit made while the sync down runs is never overwritten. A parent-children sync skips the whole tree when the parent or any child is dirty. A briefcase sync uses the dirty ids of all its soups.
 - **Failure:** if the transaction fails, the sync down fails (status `failed`) and the page is not reported as saved.
 - **Internal API:** the entries are removed through `SyncQueue.dropEntries` (not public).
