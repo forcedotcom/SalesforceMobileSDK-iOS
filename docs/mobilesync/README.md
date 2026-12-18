@@ -591,7 +591,7 @@ The sync manager can record local changes in an ordered queue, one entry per cha
 
 - **The name is not reserved.** If a soup with that name already exists with different index paths or types, it is assumed to be an older queue and is altered with re-indexing. **If an app owns a soup with that name, its indexes are replaced and its data is re-indexed, so do not use that name.**
 - **No visible effect without the write API:** the soup stays empty.
-- **`sequence`** is allocated inside the write transaction as one more than the highest ever allocated: a mark kept in the `mobilesync_queue_state` soup, or for a store that has no mark yet the maximum sequence in the queue. It is unique and monotonic across record soups, is never reused after the queue drains (a sequence listed earlier cannot designate a newer entry), and a rolled-back write does not use a number.
+- **`sequence`** is the `_soupEntryId` of the entry row: the entry is inserted and then numbered in the same write transaction. The soup table is `AUTOINCREMENT`, so it is unique and monotonic across record soups, is never reused after the queue drains (a sequence listed earlier cannot designate a newer entry), and a rolled-back write does not use a number. Entries written by earlier versions keep their sequence, which never exceeds their entry id, so new entries sort after them.
 
 | Path | Index type | Content |
 |---|---|---|

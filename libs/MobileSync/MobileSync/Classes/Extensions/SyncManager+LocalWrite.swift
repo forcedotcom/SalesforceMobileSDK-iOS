@@ -389,11 +389,8 @@ extension SyncManager {
     }
 
     private static func appendEntry(_ transaction: SmartStore.Transaction, soupName: String, recordId: String, sobjectType: String?, kind: SyncQueue.Kind, changes: [String: Any]?) throws {
-        let sequence = try SyncQueue.nextSequence(in: transaction)
-        let entry = SyncQueue.buildEntry(sequence: sequence, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: kind, changes: changes)
-        let saved = try transaction.upsert(entries: [entry], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
-        if saved.isEmpty {
-            throw LocalWriteError.storeFailure.error("The entry was not saved in \(SyncQueue.soupName)")
-        }
+        // The sequence is set by `append` (the soup entry id of the new row)
+        let entry = SyncQueue.buildEntry(sequence: 0, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: kind, changes: changes)
+        try SyncQueue.append(entry, in: transaction)
     }
 }

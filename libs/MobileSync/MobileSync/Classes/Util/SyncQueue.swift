@@ -100,13 +100,6 @@ public final class SyncQueue: NSObject {
         return specs.compactMap { SoupIndex(path: $0.0, indexType: $0.1, columnName: nil) }
     }
 
-    /// Soup that holds the high-water mark of the sequence (one row, `key` = `sequence`): sequences are never reused, even when the
-    /// queue drains. An older store has no mark: the first allocation falls back to the maximum sequence of the queue.
-    static let stateSoupName = "mobilesync_queue_state"
-    private static let stateKeyField = "key"
-    private static let stateValueField = "value"
-    private static let sequenceKey = "sequence"
-
     // MARK: Registration
 
     /// Registers the queue soup in the given store if it is missing. If it exists with index paths or index
@@ -114,10 +107,6 @@ public final class SyncQueue: NSObject {
     /// - Parameter store: the store that holds the queue soup.
     @objc(setupQueueSoupIfNeeded:)
     public static func setupQueueSoupIfNeeded(_ store: SmartStore) {
-        if !store.soupExists(forName: stateSoupName), let keyIndex = SoupIndex(path: stateKeyField, indexType: kSoupIndexTypeString, columnName: nil),
-           let valueIndex = SoupIndex(path: stateValueField, indexType: kSoupIndexTypeInteger, columnName: nil) {
-            try? store.registerSoup(withName: stateSoupName, withIndices: [keyIndex, valueIndex])
-        }
         let specs = indexSpecs
         let exists = store.soupExists(forName: soupName)
         if exists && hasExpectedIndexes(store.indices(forSoupNamed: soupName), expected: specs) {
@@ -137,28 +126,22 @@ public final class SyncQueue: NSObject {
 
     // MARK: Sequence and entries
 
-    /// Allocates the next sequence number: one more than the highest ever allocated (the persisted mark, or for a store written
-    /// before the mark existed the maximum sequence still in the queue). A sequence is never reused, so a sequence that a caller
-    /// listed earlier cannot designate a newer entry. Must be called inside the transaction that inserts the entry: the mark is
-    /// written there, so a rolled-back write does not use a number.
-    static func nextSequence(in transaction: SmartStore.Transaction) throws -> Int {
-        let maxSql = "SELECT MAX({\(soupName):\(sequenceField)}) FROM {\(soupName)}"
-        let markSql = "SELECT {\(stateSoupName):\(stateValueField)} FROM {\(stateSoupName)} WHERE {\(stateSoupName):\(stateKeyField)} = '\(sequenceKey)'"
-        guard let maxSpec = QuerySpec.buildSmartQuerySpec(smartSql: maxSql, pageSize: 1),
-              let markSpec = QuerySpec.buildSmartQuerySpec(smartSql: markSql, pageSize: 1) else {
-            throw LocalWriteError.storeFailure.error("Could not build the sequence query")
+    /// Inserts a new entry and gives it its `sequence`: the soup entry id of the row, which only grows and is never reused (the soup
+    /// table is `AUTOINCREMENT`), so a sequence listed earlier cannot designate a newer entry after the queue drains. Entries written
+    /// before this rule keep their sequence (never above their entry id), so new entries sort after them. Both writes happen in the
+    /// caller's transaction: a rolled-back write does not use a number. Returns the sequence.
+    @discardableResult
+    static func append(_ entry: [String: Any], in transaction: SmartStore.Transaction) throws -> Int {
+        guard let inserted = try transaction.upsert(entries: [entry], forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId).first as? [String: Any],
+              let entryId = inserted[SmartStore.soupEntryId] as? NSNumber else {
+            throw LocalWriteError.storeFailure.error("The entry was not saved in \(soupName)")
         }
-        // MAX of no rows still returns one row holding NULL
-        let rows = try transaction.query(using: maxSpec, startingFromPageIndex: 0, whereArgs: nil)
-        let queueMax = ((rows.first as? [Any])?.first as? NSNumber)?.intValue ?? 0
-        let markRows = try transaction.query(using: markSpec, startingFromPageIndex: 0, whereArgs: nil)
-        let mark = ((markRows.first as? [Any])?.first as? NSNumber)?.intValue ?? 0
-        let next = Swift.max(queueMax, mark) + 1
-        let saved = try transaction.upsert(entries: [[stateKeyField: sequenceKey, stateValueField: next]], forSoupNamed: stateSoupName, withExternalIdPath: stateKeyField)
-        if saved.count != 1 {
-            throw LocalWriteError.storeFailure.error("The sequence mark was not saved")
+        var numbered = inserted
+        numbered[sequenceField] = entryId.intValue
+        guard try transaction.upsert(entries: [numbered], forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId).count == 1 else {
+            throw LocalWriteError.storeFailure.error("The entry was not saved in \(soupName)")
         }
-        return next
+        return entryId.intValue
     }
 
     // MARK: Parking and dropping
