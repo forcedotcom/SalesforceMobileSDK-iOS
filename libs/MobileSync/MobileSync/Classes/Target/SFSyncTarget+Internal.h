@@ -24,6 +24,8 @@
 
 #import "SFSyncTarget.h"
 
+@class SFSyncDownTarget;
+
 @class SFSmartStore;
 @class SFSmartStoreTransaction;
 @class SFMobileSyncSyncManager;
@@ -71,6 +73,8 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 - (void)doCleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode;
 
 /// The ids to skip for the merge mode, computed in the transaction of the save (nil for overwrite)
+/// The ids of the `getIdsToSkip` hook of the target, minus the default ones of every soup (briefcase): the ones to filter out before the save.
+- (NSSet *)legacyIdsToSkipOfTarget:(SFSyncDownTarget *)target syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;
 - (nullable SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;
 
 /// First failure of a save done by a sync down (the save and the removal of the queue entries are rolled back). Checked by the sync down task, which fails the sync.

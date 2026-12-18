@@ -44,7 +44,7 @@
     __block SFSyncDownTargetFetchCompleteBlock continueFetchBlockRecurse = ^(NSArray *records) {};
     
     if (mergeMode == SFSyncStateMergeModeLeaveIfChanged) {
-        idsToSkip = [target getIdsToSkip:self.syncManager soupName:soupName];
+        idsToSkip = [NSOrderedSet orderedSetWithSet:[target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName]];
     }
     
     SFSyncDownTargetFetchErrorBlock failBlock = ^(NSError *error) {

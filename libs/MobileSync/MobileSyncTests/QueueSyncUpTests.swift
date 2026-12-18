@@ -3074,6 +3074,18 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnUpdateOfFieldCleared_whenRecreated_thenNullSentExplicitly() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "Phone": "123"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Phone": NSNull()])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        let sync = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        let recreate = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.method == "RECREATE" })
+        XCTAssertTrue(recreate.fields["Phone"] is NSNull, "a cleared field is sent as an explicit null: \(recreate.fields)")
+    }
+
     func test_given404OnUpdateRecreated_whenLaterCreateUsesOldServerIdAsExternalId_thenStillSentAsUpsert() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

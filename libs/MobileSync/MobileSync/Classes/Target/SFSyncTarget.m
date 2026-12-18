@@ -150,6 +150,21 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     return cls;
 }
 
+// The ids of the getIdsToSkip hook, without the ones that a target adds by default for every soup (the union that the briefcase target returns):
+// the dirty records of the soup being saved are read in the transaction of the save, so that they are precise
+- (NSSet *)legacyIdsToSkipOfTarget:(SFSyncDownTarget *)target syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName {
+    NSSet *ids = [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
+    SEL defaults = NSSelectorFromString(@"briefcaseDefaultIdsToSkip:");
+    if ([target respondsToSelector:defaults]) {
+        IMP imp = [target methodForSelector:defaults];
+        NSOrderedSet *(*call)(id, SEL, id) = (void *)imp;
+        NSMutableSet *extra = [ids mutableCopy];
+        [extra minusSet:[call(target, defaults, syncManager) set]];
+        return extra;
+    }
+    return ids;
+}
+
 // With leave-if-changed, the dirty records are evaluated again in the transaction of the save (the snapshot taken when the sync down started is stale for a record edited since)
 - (SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName {
     if (mergeMode != SFSyncStateMergeModeLeaveIfChanged || ![self isKindOfClass:[SFSyncDownTarget class]]) return nil;
@@ -162,7 +177,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     if (legacyOverride) {
         // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction,
         // and add the ids that the target skips when read in the transaction (the dirty records, which cover edits made since)
-        NSSet *legacyIds = [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
+        NSSet *legacyIds = [self legacyIdsToSkipOfTarget:target syncManager:syncManager soupName:soupName];
         return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
             NSSet *dirtyIds = [[target getIdsToSkipInTransaction:transaction soupName:soupName error:error] set];
             if (!dirtyIds) return nil;

@@ -759,6 +759,33 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try entryLabels(), ["briefs/A/UPDATE/PENDING"])
     }
 
+    func test_givenSameKeyInTwoSoups_whenBriefcaseSaveLeaveIfChanged_thenOnlyDirtySoupSkipped() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "42", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "42", type: "Contact", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "42", "localA")
+        let target = BriefcaseSyncDownTarget(infos: [BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"]),
+                                                     BriefcaseObjectInfo(soupName: QueueSyncDownTests.contacts, sobjectType: "Contact", fieldlist: ["Name"])])
+        let page: [[String: Any]] = [["Id": "42", "Name": "serverA", "attributes": ["type": "Account"]],
+                                     ["Id": "42", "Name": "serverC", "attributes": ["type": "Contact"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, records: page, syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "42")), "localA")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "42")), "serverC", "the clean contact is not skipped because an account has the same key")
+    }
+
+    func test_givenEmptyCustomKey_whenSyncDownOverwrite_thenStaleEntryDropped() throws {
+        let indices = ["Id", "MyKey", "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: "keyed", withIndices: indices)
+        try seedServerRecord("keyed", id: "A", type: "Thing", fields: ["MyKey": "", "Name": "old"])
+        try edit("keyed", "A", "localA")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[["Id": "A", "MyKey": "", "Name": "server", "attributes": ["type": "Thing"]]]], idFieldName: "MyKey"), soupName: "keyed", mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record("keyed", "A")), "server")
+        XCTAssertEqual(try entryLabels(), [])
+    }
+
     func test_givenBriefcaseSubclassSkippingExtraId_whenSaveLeaveIfChanged_thenExtraIdSkippedToo() throws {
         try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
         try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])

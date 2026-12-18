@@ -148,11 +148,15 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
         }
     }
     
-    // Union across the soups, as getIdsToSkip, read through the transaction of the save
-    override public func getIdsToSkip(in transaction: SmartStore.Transaction, soupName: String) throws -> NSOrderedSet {
-        var ids: [Any] = []
-        for info in infosMap.values {
-            ids.append(contentsOf: try super.getIdsToSkip(in: transaction, soupName: info.soupName).array)
+    // The in-transaction variant is not overridden: it reads the dirty records of the soup being saved only, so that a clean
+    // record of a soup is not skipped because a dirty record of another soup has the same key.
+
+    /// The ids that `getIdsToSkip` returns when it is not overridden further (the union across the soups). The save
+    /// subtracts them from the ids of a subclass override, which leaves the ids that the subclass adds.
+    @objc(briefcaseDefaultIdsToSkip:)
+    func briefcaseDefaultIdsToSkip(_ syncManager: SyncManager) -> NSOrderedSet {
+        let ids = infosMap.values.flatMap { info in
+            return super.getIdsToSkip(syncManager, soupName: info.soupName)
         }
         return NSOrderedSet(array: ids)
     }

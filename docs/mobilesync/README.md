@@ -737,7 +737,7 @@ let sql = "SELECT {mobilesync_queue:_soup} FROM {mobilesync_queue} WHERE {mobile
 let spec = QuerySpec.buildSmartQuerySpec(smartSql: sql, pageSize: 100)
 ```
 
-- Each entry has `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `lastError`, `attempts` and `sequence`. The record carries `__last_error__`.
+- Each entry has `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts` and `sequence`. `lastError` is present only when the replay wrote an error: a parked root cause has one (its record carries `__last_error__`), a dependant that was parked before any send has none.
 - Entries with a `lastError` are the root causes. Dependants have none.
 - The record's local edits are still in its soup.
 
