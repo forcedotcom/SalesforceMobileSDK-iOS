@@ -216,7 +216,7 @@ public class QueueSyncUpTask: SFSyncTask {
             // An earlier entry of the record (or of a record it refers to) is parked: this one is parked too
             // A delete of a record that never reached the server sends nothing: the destinations of the parked upserts are not looked up
             // for it (they stay pending for the entry that could address them), so it does not depend on the network
-            let upsertSeeds: [QueueEntry]
+            let upsertSeeds: [(entry: QueueEntry, retried: Bool)]
             do {
                 if entry.kind == .delete && SyncTarget.isLocalId(entry.recordId) && !hasAcceptedUnresolvedCreate(entry) {
                     upsertSeeds = []
@@ -337,7 +337,8 @@ public class QueueSyncUpTask: SFSyncTask {
     }
 
     /// The destination of an upsert that is deferred or rejected: later entries addressing it wait.
-    private func blockDestination(_ destination: Destination, type: String) {
+    private func blockDestination(_ destination: Destination, type: String, into target: QueueBlocks? = nil) {
+        let blocks = target ?? self.blocks
         switch destination {
         case .found(let id):
             blocks.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
@@ -758,6 +759,9 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         return found
     }
+
+    /// The parked entries that block the later ones in this run (parked at the start, or parked during it).
+    private var blockers: [QueueEntry] = []
 
     private func block(_ entry: QueueEntry) {
         blocks.block(entry)
@@ -1198,8 +1202,8 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Parked entries of earlier sequence block the entry that the replay reaches: same record, same server id, references,
     /// same upsert key.
     /// Returns the activated upserts (entries with an upsert key), whose destination is still to be blocked.
-    private func activateParkedSeeds(before sequence: Int) throws -> [QueueEntry] {
-        var upserts: [QueueEntry] = []
+    private func activateParkedSeeds(before sequence: Int) throws -> [(entry: QueueEntry, retried: Bool)] {
+        var upserts: [(entry: QueueEntry, retried: Bool)] = []
         while seedIndex < parkedSeeds.count && parkedSeeds[seedIndex].sequence < sequence {
             let snapshot = parkedSeeds[seedIndex]
             // The row is read again: a create replayed since the snapshot (or since this entry was parked) rewrote its record id
@@ -1215,11 +1219,14 @@ public class QueueSyncUpTask: SFSyncTask {
             // The seed may have been retried since the snapshot: it is not sent in this run, so what depends on it waits
             if raw[SyncQueue.statusField] as? String != SyncQueue.Status.parked.rawValue {
                 retriedBlocks.block(seed)
+                // Its destination is blocked too (for this run only): a newer update addressed to that record must not overtake it
+                if upsertKey(of: seed) != nil { upserts.append((seed, true)) }
                 seedIndex += 1
                 continue
             }
             block(seed)
-            if upsertKey(of: seed) != nil { upserts.append(seed) }
+            blockers.append(seed)
+            if upsertKey(of: seed) != nil { upserts.append((seed, false)) }
             seedIndex += 1
         }
         return upserts
@@ -1228,10 +1235,10 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Blocks the destination of each parked upsert (the record that it would update): a later UPDATE or DELETE on that
     /// server id (or on another soup's copy) is parked too. If the lookup is inconclusive the object type is blocked
     /// (conservative); a transport failure fails the sync.
-    private func blockDestinations(of upserts: ArraySlice<QueueEntry>, then: @escaping () -> Void) {
+    private func blockDestinations(of upserts: ArraySlice<(entry: QueueEntry, retried: Bool)>, then: @escaping () -> Void) {
         // Looked up like a deferred upsert: a successful write may move its external id to another record, so the
         // destination is looked up again before a later entry that could address it is sent
-        for upsert in upserts {
+        for (upsert, retried) in upserts where !retried {
             deferredUpserts.append(upsert)
             parkedUpserts.insert(upsert.entryId)
         }
@@ -1244,14 +1251,14 @@ public class QueueSyncUpTask: SFSyncTask {
             if driving { return }
             driving = true
             while next < items.count {
-                let upsert = items[next]
+                let (upsert, retried) = items[next]
                 next += 1
                 guard let type = upsert.sobjectType else { continue }
                 var answeredInline = true
                 var answered = false
                 lookupDestination(upsert, bump: false) { [self] destination in
                     if shouldStop() { return }
-                    blockDestination(destination, type: type)
+                    blockDestination(destination, type: type, into: retried ? retriedBlocks : nil)
                     answered = true
                     if !answeredInline { driving = false; drive() }
                 }
@@ -1273,6 +1280,7 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Roots are blocked first, then every later entry that is deferred joins the closure (transitive).
     private func dependants(of root: QueueEntry) throws -> [QueueEntry] {
         block(root)
+        blockers.append(root)
         guard let position = entryIds.firstIndex(of: root.entryId), position + 1 < entryIds.count else { return [] }
         // The dependants block each other (transitive) while the closure is computed, but the block of a dependant applies only
         // to the entries after it: the sets are restored, and each dependant joins the parked seeds that the replay activates
@@ -1348,7 +1356,18 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Parks an entry that the replay reached while a parked root blocks it (status only: `lastError` and `attempts` stay).
     /// Returns false (and fails the sync) if the store cannot be written.
     private func parkDependant(_ entry: QueueEntry) -> Bool {
+        // A blocker may have been retried (or removed) since the replay read it: the entry then waits for the next run, pending
+        do {
+            if try blockerNoLongerParked(for: entry) {
+                retriedBlocks.block(entry)
+                return true
+            }
+        } catch {
+            failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            return false
+        }
         block(entry)
+        blockers.append(entry)
         do {
             try transact { transaction in
                 try SyncQueue.park(entryIds: [entry.entryId], in: transaction)
@@ -1358,6 +1377,24 @@ public class QueueSyncUpTask: SFSyncTask {
             return false
         }
         return true
+    }
+
+    /// Whether a blocker that defers `entry` has been retried or removed since the replay read it (its status is read again).
+    private func blockerNoLongerParked(for entry: QueueEntry) throws -> Bool {
+        for blocker in blockers where blocker.entryId != entry.entryId && blocker.sequence < entry.sequence {
+            let probe = QueueBlocks()
+            probe.target = queueTarget
+            probe.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
+            probe.block(blocker)
+            guard probe.isDeferred(entry) else { continue }
+            var current: String?
+            try transact { transaction in
+                let raw = try transaction.retrieve(usingSoupEntryIds: [blocker.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
+                current = raw?[SyncQueue.statusField] as? String
+            }
+            if current != SyncQueue.Status.parked.rawValue { return true }
+        }
+        return false
     }
 
     /// Record-level error. `.park`: the entry is parked with its dependants (`lastError`, `attempts` + 1, `__last_error__` of

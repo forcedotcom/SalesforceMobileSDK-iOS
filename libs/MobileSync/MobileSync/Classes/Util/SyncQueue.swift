@@ -322,14 +322,31 @@ public final class SyncQueue: NSObject {
 
     // MARK: Inspection (list, retry, discard)
 
-    /// Page size of `entries(in:status:)`, and a hook called after each page (tests).
+    /// Page size of the queue reads, and a hook called after each page (tests).
+
     static var entriesPageSize: UInt = 1000
     static var afterEntriesPage: (() -> Void)?
 
-    /// The entries of the queue with the given status (any status if nil), in `sequence` order, read from the store.
-    /// Pages by key (`sequence` greater than the last one read), not by offset: an entry removed between two pages cannot make
-    /// the next page skip another one. Sequences are unique and never reused.
+    /// The entries of the queue with the given status (any status if nil), in `sequence` order, read from the store in one
+    /// transaction: a snapshot that an entry written meanwhile (by another thread) cannot enter.
     static func entries(in store: SmartStore, status: Status? = nil) throws -> [QueueEntry] {
+        var entries: [QueueEntry] = []
+        var failure: Error?
+        try store.performTransaction { transaction in
+            do {
+                entries = try self.entries(in: transaction, status: status)
+            } catch {
+                failure = error
+                transaction.fail(with: error as NSError)
+            }
+        }
+        if let failure = failure { throw failure }
+        return entries
+    }
+
+    /// Same as `entries(in:status:)`, inside a transaction. Pages by key (`sequence` greater than the last one read): sequences
+    /// are unique and never reused.
+    private static func entries(in transaction: SmartStore.Transaction, status: Status? = nil) throws -> [QueueEntry] {
         let queue = soupName
         let filter = status.map { " AND {\(queue):\(statusField)} = '\($0.rawValue)'" } ?? ""
         var entries: [QueueEntry] = []
@@ -339,31 +356,13 @@ public final class SyncQueue: NSObject {
             guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: entriesPageSize) else {
                 throw LocalWriteError.storeFailure.error("Could not build the queue query")
             }
-            let rows = try store.query(using: querySpec, startingFromPageIndex: 0) as? [[Any]] ?? []
-            let page = rows.compactMap { ($0.first as? [String: Any]).flatMap { QueueEntry($0) } }
+            let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: nil)
+            let page = rows.compactMap { (($0 as? [Any])?.first as? [String: Any]).flatMap { QueueEntry($0) } }
             entries.append(contentsOf: page)
             if rows.count < Int(entriesPageSize) { return entries }
             guard let lastSequence = page.last?.sequence, lastSequence > last else { return entries }
             last = lastSequence
             afterEntriesPage?()
-        }
-    }
-
-    /// Same as `entries(in:status:)`, inside a transaction.
-    private static func entries(in transaction: SmartStore.Transaction) throws -> [QueueEntry] {
-        let queue = soupName
-        let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} ORDER BY {\(queue):\(sequenceField)} ASC"
-        let pageSize: UInt = 1000
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
-            throw LocalWriteError.storeFailure.error("Could not build the queue query")
-        }
-        var entries: [QueueEntry] = []
-        var page: UInt = 0
-        while true {
-            let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: nil)
-            entries.append(contentsOf: rows.compactMap { (($0 as? [Any])?.first as? [String: Any]).flatMap { QueueEntry($0) } })
-            if rows.count < pageSize { return entries }
-            page += 1
         }
     }
 
