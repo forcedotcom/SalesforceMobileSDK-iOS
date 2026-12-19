@@ -458,6 +458,14 @@ public class QueueSyncUpTask: SFSyncTask {
             if permanentFailure(entry, error: missing) { replay(from: next) }
             return
         }
+        // A stop requested while the update was in flight: nothing new is sent
+        if shouldStop() { return }
+        // The row holds (from an earlier edit, not from this entry) the key of an older upsert that is rejected or deferred: re-creating the record with that key would let
+        // the upsert overwrite this edit once repaired. The entry waits behind it (and the re-create happens on a later run)
+        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, entry.changes[field] == nil, let raw = fields[field], isBlockedUpsertKey(type: type, field: field, raw: raw) {
+            if parkDependant(entry) { replay(from: next) }
+            return
+        }
         target.recreateOnServer(type, fields: fields as NSDictionary, completionBlock: { [self] response in
             // A re-create under overwrite may give an external id to another record, like any write
             serverWritten()
@@ -529,6 +537,11 @@ public class QueueSyncUpTask: SFSyncTask {
     private func assignsBlockedUpsertKey(_ entry: QueueEntry) -> Bool {
         guard entry.kind == .update, entry.changes.count > 1, let type = entry.sobjectType,
               let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = entry.changes[field] else { return false }
+        return isBlockedUpsertKey(type: type, field: field, raw: raw)
+    }
+
+    /// Whether `raw` (a value of the external id field) is the key of a blocked upsert.
+    private func isBlockedUpsertKey(type: String, field: String, raw: Any) -> Bool {
         let value: String
         if let string = raw as? String, QueueSyncUpTarget.isNonBlank(string), !SyncTarget.isLocalId(string) {
             value = string

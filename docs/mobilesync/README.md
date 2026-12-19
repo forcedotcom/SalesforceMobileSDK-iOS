@@ -603,7 +603,7 @@ The sync manager can record local changes in an ordered queue, one entry per cha
 | `changes` | json1 | Changed fields and their new values (all non-internal fields for `CREATE`, absent for `DELETE`) |
 | `base` | json1 | Reserved, not written yet |
 | `status` | string | `PENDING` or `PARKED` (new entries are `PENDING`) |
-| `lastError` | json1 | Last replay error, written by the replay; absent until an error happens |
+| `lastError` | json1 | Last error written by the replay: a rejected request (server) or a local problem (for example a record missing from its soup); absent until the replay writes one |
 | `attempts` | integer | Failed replay attempts (starts at 0) |
 | `plainCreate` | boolean | Set on a `CREATE` whose external id field held a local id that the replay replaced: the entry stays a plain `POST`. Never set for the old server id of a re-created record, which stays a valid upsert key |
 | `acceptedUnresolved` | boolean | Set on a `CREATE` that the server accepted but whose record could not be identified. A later local-id `DELETE` of the record is deferred instead of dropped |
@@ -737,7 +737,7 @@ let sql = "SELECT {mobilesync_queue:_soup} FROM {mobilesync_queue} WHERE {mobile
 let spec = QuerySpec.buildSmartQuerySpec(smartSql: sql, pageSize: 100)
 ```
 
-- Each entry has `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts` and `sequence`. `lastError` is present only when the replay wrote an error: a parked root cause has one (its record carries `__last_error__`), a dependant that was parked before any send has none.
+- Each entry has `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts` and `sequence`. `lastError` (a server error or a local one, such as a record missing from its soup) is present only when the replay wrote an error: a parked root cause has one (its record carries `__last_error__`), a dependant that was parked before any send has none.
 - Entries with a `lastError` are the root causes. Dependants have none.
 - The record's local edits are still in its soup.
 
@@ -753,6 +753,8 @@ An `UPDATE` answered with HTTP 404 and error code `NOT_FOUND` or `ENTITY_IS_DELE
 
 - Pass the `fieldlist` to `SyncOptions.newSyncOptions(forSyncUp:mergeMode:)`. It is ignored for everything else.
 - If the local row was removed while the update was in flight, nothing is re-created: the entry gets a normal record-level permanent error.
+- A stop requested while the update is in flight is honored before the re-create: nothing is posted, the entry stays pending.
+- If the cached row holds the external id of an older upsert that is rejected or deferred (and this entry does not assign it), the record is not re-created: the entry is parked as a dependant of that upsert, so the repaired upsert cannot overwrite the newer edit.
 
 ### Sync Down Consistency
 
@@ -769,7 +771,7 @@ iOS save paths:
 
 iOS details:
 - **Matching:** ids are matched on `(soupName, recordId)`, in chunks of 500. Queue entries are keyed by the record's `Id`: with a target whose `idFieldName` is another field, the entries dropped are those of the `Id` of the row that the save replaces (read in the transaction before the save; none for a new row), not those of the id field's value, which can be the `Id` of an unrelated row. A dotted id field (`Parent.Id`) is followed the way SmartStore follows it when it upserts. If the store has no queue soup, nothing happens and nothing is created.
-- **`LEAVE_IF_CHANGED` re-check:** dirtiness is read again inside the save transaction, so an edit made while the sync down runs is never overwritten. A parent-children sync skips the whole tree when the parent or any child is dirty. A briefcase sync uses the dirty ids of all its soups.
+- **`LEAVE_IF_CHANGED` re-check:** dirtiness is read again inside the save transaction, so an edit made while the sync down runs is never overwritten. A parent-children sync skips the whole tree when the parent or any child is dirty, a child being dirty by its own row too (a child moved locally to another parent protects the incoming tree of its former parent). A briefcase sync uses the dirty ids of all its soups.
 - **Failure:** if the transaction fails, the sync down fails (status `failed`) and the page is not reported as saved.
 - **Internal API:** the entries are removed through `SyncQueue.dropEntries` (not public).
 - **Not dropping:** `SFSyncTarget cleanAndSaveInLocalStore` and the replay's own record rewrites.
@@ -788,6 +790,7 @@ iOS details:
 
 - **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
 - **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run.
+- **Sync down on a custom id key replacing a local create:** when an `OVERWRITE` sync down replaces the row of a create that was not sent (matched on its id field), the entries of that record are dropped and the references to its local id (`parentRef`, top-level `changes` values) of the other entries are rewritten to the id of the saved record.
 - **Cross-soup copies:** copies of the same server id in other soups are not rewritten by the 404 re-create; under `OVERWRITE` each gets its own re-create, which can create a duplicate.
 - **`OVERWRITE` window:** an edit made between the page snapshot and its save is overwritten and its entries are dropped (the server wins, by design).
 - **Crash between a send and its commit:** a crash after a successful send leaves the entry, which is replayed on the next run.

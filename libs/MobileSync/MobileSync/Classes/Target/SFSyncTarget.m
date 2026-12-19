@@ -363,6 +363,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             NSMutableArray *recordsFromSmartStore = [NSMutableArray new];
             NSMutableArray *recordsFromServer = [NSMutableArray new];
             NSMutableArray *idsToDrop = drop ? [NSMutableArray new] : nil;
+            NSMutableDictionary<NSString *, NSString *> *remaps = drop ? [NSMutableDictionary new] : nil;
             for (NSDictionary *record in preparedBatches[i]) {
                 id skipValue = batch.skipFieldName ? [SFJsonUtils projectIntoJson:record path:batch.skipFieldName] : nil;
                 if (skipValue && [idsToSkip containsObject:skipValue]) {
@@ -377,6 +378,12 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                     }
                     if (queueId) {
                         [idsToDrop addObject:queueId];
+                        // The replaced row is a local one (a create that was not sent): its entries go, and what the other entries
+                        // reference by its local id follows the saved record
+                        id savedId = record[@"Id"];
+                        if ([SFSyncTarget isLocalId:queueId] && [savedId isKindOfClass:[NSString class]] && ![savedId isEqualToString:queueId] && ![SFSyncTarget isLocalId:savedId]) {
+                            remaps[queueId] = savedId;
+                        }
                     }
                 }
                 if (record[SOUP_ENTRY_ID]) {
@@ -396,6 +403,10 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                 return;
             }
             if (idsToDrop.count > 0 && ![SFSDKSyncQueue dropEntriesInTransaction:transaction soupName:batch.soupName ids:idsToDrop error:&blockError]) {
+                [transaction failWithError:blockError];
+                return;
+            }
+            if (remaps.count > 0 && ![SFSDKSyncQueue remapReferencesInTransaction:transaction idMap:remaps error:&blockError]) {
                 [transaction failWithError:blockError];
                 return;
             }

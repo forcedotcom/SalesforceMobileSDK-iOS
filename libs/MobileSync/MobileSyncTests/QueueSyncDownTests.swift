@@ -386,6 +386,34 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try entryLabels(), ["accounts/p2/UPDATE/PENDING", "contacts/c2/UPDATE/PENDING", "accounts/p2/UPDATE/PENDING"])
     }
 
+    func test_givenChildMovedToOtherParent_whenTreeOfFormerParentSyncDownLeaveIfChanged_thenTreeSkipped() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p2", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        try syncManager.updateLocal(soupName: QueueSyncDownTests.contacts, id: "c1", changes: ["AccountId": "p2"])
+
+        try runSyncDown(try parentChildrenTarget(trees: [tree("p1", ["c1"])]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(try record(QueueSyncDownTests.contacts, "c1")?["AccountId"] as? String, "p2", "the move is not undone")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "old", "a tree with a dirty child is skipped")
+        XCTAssertEqual(try entryLabels(), ["contacts/c1/UPDATE/PENDING"])
+    }
+
+    func test_givenLocalCreateWithExternalKey_whenSyncDownOverwriteOnThatKey_thenReferencesOfOtherEntriesRemapped() throws {
+        let indices = ["Id", "MyKey", "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: "keyed", withIndices: indices)
+        let created = try syncManager.createLocal(soupName: "keyed", record: ["Name": "a", "MyKey": "X", "attributes": ["type": "Thing"]])
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c9", type: "Contact", fields: ["Name": "old"])
+        _ = try store.upsert(entries: [SyncQueue.buildEntry(sequence: 1000, soupName: QueueSyncDownTests.contacts, recordId: "c9", sobjectType: "Contact", kind: .update, changes: ["AccountId": localId])], forSoupNamed: SyncQueue.soupName)
+
+        try runSyncDown(StubSyncDownTarget(pages: [[["Id": "001X", "MyKey": "X", "Name": "server", "attributes": ["type": "Thing"]]]], idFieldName: "MyKey"), soupName: "keyed", mergeMode: .overwrite)
+
+        let remaining = try queueEntries()
+        XCTAssertEqual(remaining.count, 1, "the create of the replaced row is gone")
+        XCTAssertEqual((remaining.first?["changes"] as? [String: Any])?["AccountId"] as? String, "001X", "the reference follows the saved record")
+    }
+
     func test_givenDirtyChild_whenParentChildrenSyncDownLeaveIfChanged_thenParentChildrenAndEntriesKept() throws {
         try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
         try seedServerRecord(QueueSyncDownTests.accounts, id: "p2", type: "Account", fields: ["Name": "old"])

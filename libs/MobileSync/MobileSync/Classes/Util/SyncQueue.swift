@@ -242,6 +242,33 @@ public final class SyncQueue: NSObject {
         }
     }
 
+    /// Replaces local ids by the given ids in the `parentRef` and the top-level string values of `changes` of the entries (the entries of
+    /// the records that carried those local ids are removed by `dropEntries` first). Called by the sync down save when a row of an unsent
+    /// create is replaced by the record of the server.
+    @objc(remapReferencesInTransaction:idMap:error:)
+    static func remapReferences(in transaction: SmartStore.Transaction, idMap: [String: String]) throws {
+        let pageSize: UInt = 1000
+        for (localId, _) in idMap {
+            let data = try JSONSerialization.data(withJSONObject: [localId])
+            let literal = String(data: data, encoding: .utf8).map { String($0.dropFirst().dropLast()) } ?? "\"\(localId)\""
+            let smartSql = "SELECT {\(soupName):_soup} FROM {\(soupName)} WHERE {\(soupName):\(parentRefField)} = ? OR {\(soupName):\(changesField)} LIKE ?"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else { continue }
+            var rewritten: [[String: Any]] = []
+            var page: UInt = 0
+            while true {
+                let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: [localId, "%\(literal)%"]) as? [[Any]] ?? []
+                for case let raw as [String: Any] in rows.compactMap({ $0.first }) {
+                    if let mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: idMap) { rewritten.append(mapped) }
+                }
+                if rows.count < Int(pageSize) { break }
+                page += 1
+            }
+            if !rewritten.isEmpty {
+                _ = try transaction.upsert(entries: rewritten, forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId)
+            }
+        }
+    }
+
     /// Builds a pending queue entry.
     static func buildEntry(sequence: Int, soupName: String, recordId: String, sobjectType: String?, kind: Kind, changes: [String: Any]?) -> [String: Any] {
         var entry: [String: Any] = [

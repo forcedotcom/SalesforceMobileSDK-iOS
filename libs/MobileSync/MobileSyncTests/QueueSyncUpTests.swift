@@ -3074,6 +3074,39 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnUpdateWhoseRowHoldsKeyOfParkedUpsert_whenOverwrite_thenNotRecreatedAndParked() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "ExtId__c": "X"])
+        // older upsert for X, rejected and parked
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "newer"])
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.method == "UPSERT" { return .failure(self.restError(400)) }
+            return call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c"]))
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertFalse(labels().contains("RECREATE Account"), "re-creating the record would let the repaired older upsert overwrite the newer edit: \(labels())")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+    }
+
+    func test_givenStopRequestedWhileUpdateInFlight_when404_thenNoRecreate() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.objectId == "acc1" { syncManager.stop() }
+        }
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        let sync = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .stopped)
+        XCTAssertEqual(labels(), ["PATCH Account/acc1"])
+        XCTAssertEqual(try queueEntries().count, 1)
+    }
+
     func test_given404OnUpdateOfFieldCleared_whenRecreated_thenNullSentExplicitly() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "Phone": "123"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Phone": NSNull()])
