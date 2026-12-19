@@ -248,10 +248,13 @@ public final class SyncQueue: NSObject {
     /// Replaces local ids by the given ids in the `parentRef` and the top-level string values of `changes` of the entries (the entries of
     /// the records that carried those local ids are removed by `dropEntries` first). Called by the sync down save when a row of an unsent
     /// create is replaced by the record of the server.
-    @objc(remapReferencesInTransaction:idMap:error:)
-    static func remapReferences(in transaction: SmartStore.Transaction, idMap: [String: String]) throws {
+    /// `idSoups`: the soups that have an index on `Id` (read before the transaction: a store cannot be called from inside one).
+    @objc(remapReferencesInTransaction:idMap:idSoups:replacedIn:error:)
+    static func remapReferences(in transaction: SmartStore.Transaction, idMap: [String: String], idSoups: [String], replacedIn: String) throws {
         let pageSize: UInt = 1000
         for (localId, _) in idMap {
+            // Older stores made local ids unique per soup only: when several soups hold that id, the references cannot be attributed to one record
+            if try soupsUsing(localId: localId, idSoups: idSoups, replacedIn: replacedIn, in: transaction).count > 1 { continue }
             let data = try JSONSerialization.data(withJSONObject: [localId])
             let literal = String(data: data, encoding: .utf8).map { String($0.dropFirst().dropLast()) } ?? "\"\(localId)\""
             let smartSql = "SELECT {\(soupName):_soup} FROM {\(soupName)} WHERE {\(soupName):\(parentRefField)} = ? OR {\(soupName):\(changesField)} LIKE ?"
@@ -264,7 +267,8 @@ public final class SyncQueue: NSObject {
                     if var mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: idMap) {
                         // The fields of a create that held the local id: when one is the external id field the create stays a plain create (it must not become an upsert on the server id)
                         if raw[kindField] as? String == Kind.create.rawValue, let changes = raw[changesField] as? [String: Any] {
-                            let replaced = changes.filter { ($0.value as? String) == localId }.keys
+                            // every id of the map: the rewrite replaces them all in this pass, the next iteration would no longer find them
+                            let replaced = changes.filter { ($0.value as? String).map { idMap[$0] != nil } ?? false }.keys
                             if !replaced.isEmpty {
                                 mapped[localIdFieldsField] = Array(Set((raw[localIdFieldsField] as? [String] ?? []) + replaced)).sorted()
                             }
@@ -279,6 +283,21 @@ public final class SyncQueue: NSObject {
                 _ = try transaction.upsert(entries: rewritten, forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId)
             }
         }
+    }
+
+    /// The soups that hold (or held: `replacedIn`) a record with this Id, or a queue entry of such a record.
+    private static func soupsUsing(localId: String, idSoups: [String], replacedIn: String, in transaction: SmartStore.Transaction) throws -> Set<String> {
+        // the row that was replaced held the id too
+        var soups: Set<String> = [replacedIn]
+        for name in idSoups where name != soupName {
+            if (try? transaction.lookupSoupEntryId(soupNamed: name, fieldPath: "Id", fieldValue: localId)) ?? nil != nil { soups.insert(name) }
+        }
+        let smartSql = "SELECT {\(soupName):_soup} FROM {\(soupName)} WHERE {\(soupName):\(recordIdField)} = ?"
+        if let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1000) {
+            let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: [localId]) as? [[Any]] ?? []
+            for case let raw as [String: Any] in rows.compactMap({ $0.first }) { if let soup = raw[soupNameField] as? String { soups.insert(soup) } }
+        }
+        return soups
     }
 
     /// Builds a pending queue entry.

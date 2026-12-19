@@ -32,6 +32,7 @@
 #import <SalesforceSDKCommon/SFJsonUtils.h>
 #import <SmartStore/SFQuerySpec.h>
 #import <SmartStore/SFSmartStore.h>
+#import <SmartStore/SFSoupIndex.h>
 #import <MobileSync/MobileSync-Swift.h>
 
 // Page size
@@ -162,23 +163,29 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     return [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
 }
 
+// Whether the target overrides getIdsToSkip (the established hook) below the class that defines the in-transaction variant
+// (SFSyncDownTarget, or a target such as the briefcase one that overrides both): it then keeps its own policy
+- (BOOL)overridesIdsToSkip {
+    if (![self isKindOfClass:[SFSyncDownTarget class]]) return NO;
+    Class legacyClass = [self classDefiningSelector:@selector(getIdsToSkip:soupName:) of:[self class]];
+    Class transactionClass = [self classDefiningSelector:@selector(getIdsToSkipInTransaction:soupName:error:) of:[self class]];
+    if (legacyClass == transactionClass || ![legacyClass isSubclassOfClass:transactionClass]) return NO;
+    // The briefcase default (its own implementation of the hook) is not an override: its dirty ids are read in the transaction
+    SEL defaults = NSSelectorFromString(@"briefcaseDefaultIdsToSkip:");
+    if ([self respondsToSelector:defaults] && legacyClass == [self classDefiningSelector:defaults of:[self class]]) return NO;
+    return YES;
+}
+
 // With leave-if-changed, the dirty records are evaluated again in the transaction of the save (the snapshot taken when the sync down started is stale for a record edited since)
 - (SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName {
     if (mergeMode != SFSyncStateMergeModeLeaveIfChanged || ![self isKindOfClass:[SFSyncDownTarget class]]) return nil;
     SFSyncDownTarget *target = (SFSyncDownTarget *)self;
-    // A target that overrides getIdsToSkip (the established hook) below the class that defines the in-transaction variant
-    // (SFSyncDownTarget, or a target such as the briefcase one that overrides both) keeps its own policy
-    Class legacyClass = [self classDefiningSelector:@selector(getIdsToSkip:soupName:) of:[target class]];
-    Class transactionClass = [self classDefiningSelector:@selector(getIdsToSkipInTransaction:soupName:error:) of:[target class]];
-    BOOL legacyOverride = legacyClass != transactionClass && [legacyClass isSubclassOfClass:transactionClass];
-    if (legacyOverride) {
-        // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction,
-        // and add the ids that the target skips when read in the transaction (the dirty records, which cover edits made since)
+    if ([self overridesIdsToSkip]) {
+        // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction.
+        // Its result is used as it is: the target decides which records to skip
         NSSet *legacyIds = [self legacyIdsToSkipOfTarget:target syncManager:syncManager soupName:soupName];
         return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
-            NSSet *dirtyIds = [[target getIdsToSkipInTransaction:transaction soupName:soupName error:error] set];
-            if (!dirtyIds) return nil;
-            return [legacyIds setByAddingObjectsFromSet:dirtyIds];
+            return legacyIds;
         };
     }
     return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
@@ -348,6 +355,13 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     // Saving in bulk (and dropping the queue entries), in one transaction
     __block NSError *blockError = nil;
     NSError *transactionError = nil;
+    // The soups that can hold a record by its Id (for the references to a local id: read before the transaction)
+    NSMutableArray<NSString *> *idSoups = [NSMutableArray new];
+    if (drop) {
+        for (NSString *name in smartStore.allSoupNames) {
+            for (SFSoupIndex *index in [smartStore indicesForSoup:name]) if ([index.path isEqualToString:@"Id"]) { [idSoups addObject:name]; break; }
+        }
+    }
     BOOL committed = [smartStore performTransaction:^(SFSmartStoreTransaction *transaction) {
         // Leave-if-changed: dirty records are evaluated here, in the transaction that saves, so that nothing can edit a record between the check and the save
         NSSet *idsToSkip = nil;
@@ -370,7 +384,8 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                     continue; // dirty: record and queue entries stay as they are
                 }
                 // A record addressed by its soup entry id replaces that row, whatever its incoming id: the row is the one to check
-                if (batch.skipFieldName && idsToSkip.count > 0 && record[SOUP_ENTRY_ID]) {
+                // (not when the target overrides getIdsToSkip: its answer is used as it is)
+                if (batch.skipFieldName && idsToSkip.count > 0 && record[SOUP_ENTRY_ID] && ![self overridesIdsToSkip]) {
                     NSDictionary *existing = [transaction retrieveEntries:@[record[SOUP_ENTRY_ID]] fromSoup:batch.soupName error:&blockError].firstObject;
                     id existingSkipValue = existing ? [SFJsonUtils projectIntoJson:existing path:batch.skipFieldName] : nil;
                     if (existingSkipValue && [idsToSkip containsObject:existingSkipValue]) {
@@ -414,7 +429,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                 [transaction failWithError:blockError];
                 return;
             }
-            if (remaps.count > 0 && ![SFSDKSyncQueue remapReferencesInTransaction:transaction idMap:remaps error:&blockError]) {
+            if (remaps.count > 0 && ![SFSDKSyncQueue remapReferencesInTransaction:transaction idMap:remaps idSoups:idSoups replacedIn:batch.soupName error:&blockError]) {
                 [transaction failWithError:blockError];
                 return;
             }

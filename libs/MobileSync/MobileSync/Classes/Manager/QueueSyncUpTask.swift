@@ -465,6 +465,9 @@ public class QueueSyncUpTask: SFSyncTask {
             for (name, value) in fields {
                 if let string = value as? String, let serverId = refs[string] { fields[name] = serverId }
             }
+            // A reference to a local id that is not replaced yet (a create further in the queue) is not sent: the entry that carries
+            // it is replayed after that create, or parked behind it if it is rejected
+            for (name, value) in fields where (value as? String).map({ SyncTarget.isLocalId($0) }) ?? false { fields[name] = nil }
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
         }

@@ -3074,6 +3074,23 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnUpdateAndLaterEntryReferencesUnsentCreate_whenOverwrite_thenRecreateBodyLeavesThatFieldToTheQueue() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        let parent = try createAccount("parent")
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ParentId__c": parent])
+        RecordingQueueTarget.responder = { call in
+            if call.method == "POST" { return .failure(self.restError(400)) }
+            return call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
+        }
+
+        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name", "ParentId__c"]))
+
+        let recreate = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.label == "RECREATE Account" }, "\(labels())")
+        XCTAssertEqual(recreate.fields["Name"] as? String, "a1")
+        XCTAssertNil(recreate.fields["ParentId__c"], "the reference to a create that is not sent yet is left to the entry that carries it")
+    }
+
     func test_given404OnUpdateWhoseRowHoldsKeyOfParkedUpsert_whenOverwrite_thenNotRecreatedAndParked() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "ExtId__c": "X"])
         // older upsert for X, rejected and parked

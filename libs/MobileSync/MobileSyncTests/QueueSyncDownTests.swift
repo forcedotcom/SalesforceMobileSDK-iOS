@@ -126,6 +126,12 @@ final class SkippingKeyBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
     }
 }
 
+final class EmptySkipBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
+    override init(infos: [BriefcaseObjectInfo], countIdsPerRetrieve: Int?) { super.init(infos: infos, countIdsPerRetrieve: countIdsPerRetrieve) }
+    required convenience init(dict: [AnyHashable: Any]) { self.init(infos: [], countIdsPerRetrieve: nil) }
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet { return NSOrderedSet() }
+}
+
 /// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
 final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
     override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
@@ -868,6 +874,52 @@ class QueueSyncDownTests: XCTestCase {
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p2")), "serverParent")
+    }
+
+    func test_givenSubclassOverridingIdsToSkip_whenBriefcaseSaveLeaveIfChanged_thenItsAnswerUsedAsIs() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "7", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "7", "localA")
+        let target = EmptySkipBriefcaseSyncDownTarget(infos: [BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])], countIdsPerRetrieve: nil)
+        let page: [[String: Any]] = [["Id": "7", "Name": "server", "attributes": ["type": "Account"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, records: page, syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "7")), "server", "the subclass chose to skip nothing: no check is added on top")
+    }
+
+    func test_givenLocalIdInTwoSoupsAndReferenced_whenSyncDownReplacesOneRow_thenReferencesNotRemapped() throws {
+        let created = try syncManager.createLocal(soupName: QueueSyncDownTests.accounts, record: ["Name": "local", "attributes": ["type": "Account"]])
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        let soupEntryId = try XCTUnwrap(try allRecords(QueueSyncDownTests.accounts).first { $0["Id"] as? String == localId }?[SmartStore.soupEntryId] as? NSNumber)
+        // an older store: the same local id also names a row of another soup
+        try seedServerRecord(QueueSyncDownTests.contacts, id: localId, type: "Contact", fields: ["Name": "same id"])
+        _ = try store.upsert(entries: [SyncQueue.buildEntry(sequence: 1000, soupName: QueueSyncDownTests.custom, recordId: "local_c", sobjectType: "Thing", kind: .create, changes: ["Name": "c", "AccountId": localId])], forSoupNamed: SyncQueue.soupName)
+        let page: [[String: Any]] = [["Id": "001S", "Name": "server", "attributes": ["type": "Account"], SmartStore.soupEntryId: soupEntryId]]
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [page]), mergeMode: .overwrite)
+
+        let entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == "local_c" })
+        XCTAssertEqual((entry["changes"] as? [String: Any])?["AccountId"] as? String, localId, "which record the reference meant cannot be told")
+    }
+
+    func test_givenTwoLocalRowsReplacedAndCreateReferencingBoth_whenSyncDownOverwrite_thenBothFieldsKeepLocalProvenance() throws {
+        let one = try XCTUnwrap(try syncManager.createLocal(soupName: QueueSyncDownTests.accounts, record: ["Name": "one", "attributes": ["type": "Account"]])["Id"] as? String)
+        let two = try XCTUnwrap(try syncManager.createLocal(soupName: QueueSyncDownTests.accounts, record: ["Name": "two", "attributes": ["type": "Account"]])["Id"] as? String)
+        let rows = try allRecords(QueueSyncDownTests.accounts)
+        let oneEntryId = try XCTUnwrap(rows.first { $0["Id"] as? String == one }?[SmartStore.soupEntryId] as? NSNumber)
+        let twoEntryId = try XCTUnwrap(rows.first { $0["Id"] as? String == two }?[SmartStore.soupEntryId] as? NSNumber)
+        _ = try store.upsert(entries: [SyncQueue.buildEntry(sequence: 1000, soupName: QueueSyncDownTests.custom, recordId: "local_c", sobjectType: "Thing", kind: .create, changes: ["Name": "c", "AccountId": one, "ExtId__c": two])], forSoupNamed: SyncQueue.soupName)
+        let page: [[String: Any]] = [
+            ["Id": "001A", "Name": "s1", "attributes": ["type": "Account"], SmartStore.soupEntryId: oneEntryId],
+            ["Id": "001B", "Name": "s2", "attributes": ["type": "Account"], SmartStore.soupEntryId: twoEntryId]]
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [page]), mergeMode: .overwrite)
+
+        let entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == "local_c" })
+        let changes = try XCTUnwrap(entry["changes"] as? [String: Any])
+        XCTAssertEqual(changes["AccountId"] as? String, "001A")
+        XCTAssertEqual(changes["ExtId__c"] as? String, "001B")
+        XCTAssertEqual(Set(entry["localIdFields"] as? [String] ?? []), ["AccountId", "ExtId__c"], "both fields held a local id: the create stays a plain create")
     }
 
     func test_givenSubclassSkippingKeyAlsoDirtyInOtherSoup_whenBriefcaseSaveLeaveIfChanged_thenExplicitSkipHonored() throws {
