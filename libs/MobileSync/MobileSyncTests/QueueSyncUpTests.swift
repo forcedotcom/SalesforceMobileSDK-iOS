@@ -2505,8 +2505,8 @@ class QueueSyncUpTests: XCTestCase {
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.map { "\($0.method) \($0.externalId ?? "-")" },
-                       ["UPSERT 1000", "LOOKUP 1000", "LOOKUP 1e3", "UPSERT 1e3", "LOOKUP 1000"],
-                       "1e3 is a distinct key: sent; \"1000\" is the same key as 1000: deferred (the destination of the rejected upsert is looked up again after the write)")
+                       ["UPSERT 1000", "LOOKUP 1000", "LOOKUP 1e3", "UPSERT 1e3"],
+                       "1e3 is a distinct key: sent; \"1000\" is the same key as 1000: parked with it, as a dependant (its destination is the rejected one, no further lookup)")
         XCTAssertEqual(try queueEntries().count, 2)
     }
 
@@ -2765,6 +2765,54 @@ class QueueSyncUpTests: XCTestCase {
 
         XCTAssertEqual(sync.status, .failed)
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"], "the same destination is parked with its root")
+    }
+
+    func test_givenParkedUpdate_whenLocalUpsertCreateOfSameKeyAndItsDeleteQueued_thenNoUpsertSentAheadOfTheParkedUpdate() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "ExtId__c": "e1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(400)) : .success(nil) }
+        _ = try runQueueSync(target: accountsUpsertTarget())
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+        let localId = try createAccount("b", extra: ["ExtId__c": "e1"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "acc1"]) }
+
+        _ = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertFalse(labels().contains { $0.hasPrefix("UPSERT") }, "the upsert would land on the record of the parked update: \(labels())")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"], "the local delete is replayed without a server write")
+    }
+
+    func test_givenTwoUpsertCreatesOfSameKeyUnderPark_whenFirstRejectedAndItsLookupFails_thenBothParked() throws {
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("first", extra: ["ExtId__c": "e1"]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("second", extra: ["ExtId__c": "e1"]))
+        let target = accountsUpsertTarget()
+        target.maxAttempts = 1
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(503)) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"], "the second create of the key is parked with the first")
+    }
+
+    func test_givenEntryAppendedWhileRequestInFlight_whenRootReachesMaxAttempts_thenAppendedDependantParkedToo() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        let target = accountsUpsertTarget()
+        target.maxAttempts = 1
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.method == "PATCH" {
+                _ = try? syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("c", extra: ["AccountId": "acc1"]))
+            }
+        }
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(503)) : .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"], "the entry appended while the request was in flight is read from the queue")
     }
 
     func test_givenUpdateRejectedAtMaxAttemptsOne_whenLaterUpsertCreateReferencesItsRecord_thenBothParked() throws {

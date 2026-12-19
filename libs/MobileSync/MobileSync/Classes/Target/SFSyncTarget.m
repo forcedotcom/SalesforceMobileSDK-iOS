@@ -204,6 +204,14 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     return YES;
 }
 
+// Whether an app overrides the 4-argument save (a legacy saver): it may write to the store directly, bypassing the in-transaction
+// dirty check, so the sync down keeps filtering its pages with the default dirty ids (what it did before the queue).
+// The overrides of the library (parent-children, briefcase) go through the transaction and need no such filter
+- (BOOL)overridesLegacySave {
+    Class definingClass = [self classDefiningSelector:@selector(cleanAndSaveRecordsToLocalStore:soupName:records:syncId:) of:[self class]];
+    return definingClass != [SFSyncTarget class] && [NSBundle bundleForClass:definingClass] != [NSBundle bundleForClass:[SFSyncTarget class]];
+}
+
 // With leave-if-changed, the dirty records are evaluated again in the transaction of the save (the snapshot taken when the sync down started is stale for a record edited since)
 - (SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName {
     if (mergeMode != SFSyncStateMergeModeLeaveIfChanged || ![self isKindOfClass:[SFSyncDownTarget class]]) return nil;

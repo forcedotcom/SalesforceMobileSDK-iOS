@@ -174,6 +174,18 @@ final class NormalizingSkipSyncDownTarget: StubSyncDownTarget {
     }
 }
 
+/// A legacy saver: overrides the 4-argument save and writes the records to the store itself (no call to super).
+final class DirectSaveSyncDownTarget: StubSyncDownTarget {
+    override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
+        let rows = (records as? [[String: Any]] ?? []).map { record -> [String: Any] in
+            var row = record
+            row[kSyncTargetLocal] = false
+            return row
+        }
+        _ = try? syncManager.store.upsert(entries: rows, forSoupNamed: soupName, withExternalIdPath: "Id")
+    }
+}
+
 /// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
 final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
     override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
@@ -1133,6 +1145,16 @@ class QueueSyncDownTests: XCTestCase {
         _ = try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server1")]]), mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1")
+    }
+
+    func test_givenLegacySaverWritingDirectly_whenSyncDownLeaveIfChangedOfDirtyRow_thenRowRemovedFromPageBeforeSaver() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "local1")
+
+        _ = try runSyncDown(DirectSaveSyncDownTarget(pages: [[serverAccount("a1", "server1"), serverAccount("a2", "server2")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "local1", "the dirty row never reaches the saver, which would overwrite it")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
     }
 
     func test_givenTargetOverridingIdsToSkip_whenSyncDownLeaveIfChangedOfTwoPages_thenHookCalledOnceWithSyncSoup() throws {

@@ -69,6 +69,9 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 /// Same as getDirtyRecordIds:soupName:idField: but reads through the transaction.
 - (nullable NSOrderedSet *)getDirtyRecordIdsInTransaction:(SFSmartStoreTransaction *)transaction soupName:(NSString *)soupName idField:(NSString *)idField error:(NSError * _Nullable * _Nullable)error;
 
+/// Whether an app overrides the 4-argument save (it may bypass the in-transaction dirty check)
+- (BOOL)overridesLegacySave;
+
 /// The merge mode of the sync down save in progress on this target, whatever the thread (overwrite outside of one). Lets overrides of cleanAndSaveRecordsToLocalStore:...syncId: honor the merge mode.
 - (SFSyncStateMergeMode)currentSaveMergeMode;
 
