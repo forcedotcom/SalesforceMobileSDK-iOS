@@ -60,6 +60,8 @@ public final class SyncQueue: NSObject {
     /// Set on a create whose external id value was a local id when it was written: the create stays a plain POST after
     /// the local id is remapped to a server id.
     static let plainCreateField = "plainCreate"
+    /// `changes` fields of a CREATE whose local id value was replaced by the server id of a record that a sync down saved in place of the local one
+    static let localIdFieldsField = "localIdFields"
     /// Set on a create whose upsert the server accepted (204) without the record being identified: a delete of the record
     /// must not discard it as "never sent".
     static let acceptedUnresolvedField = "acceptedUnresolved"
@@ -259,9 +261,12 @@ public final class SyncQueue: NSObject {
                 let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: [localId, "%\(literal)%"]) as? [[Any]] ?? []
                 for case let raw as [String: Any] in rows.compactMap({ $0.first }) {
                     if var mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: idMap) {
-                        // A create that held the local id in one of its fields (possibly its external id) stays a plain create: it must not turn into an upsert on the server id
-                        if raw[kindField] as? String == Kind.create.rawValue, let changes = raw[changesField] as? [String: Any], changes.values.contains(where: { ($0 as? String) == localId }) {
-                            mapped[plainCreateField] = true
+                        // The fields of a create that held the local id: when one is the external id field the create stays a plain create (it must not become an upsert on the server id)
+                        if raw[kindField] as? String == Kind.create.rawValue, let changes = raw[changesField] as? [String: Any] {
+                            let replaced = changes.filter { ($0.value as? String) == localId }.keys
+                            if !replaced.isEmpty {
+                                mapped[localIdFieldsField] = Array(Set((raw[localIdFieldsField] as? [String] ?? []) + replaced)).sorted()
+                            }
                         }
                         rewritten.append(mapped)
                     }

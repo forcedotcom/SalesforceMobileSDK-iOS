@@ -848,7 +848,7 @@ class QueueSyncDownTests: XCTestCase {
 
         let entry = try XCTUnwrap(try queueEntries().first)
         XCTAssertEqual((entry["changes"] as? [String: Any])?["ExtId__c"] as? String, "001X")
-        XCTAssertEqual(entry["plainCreate"] as? Bool, true, "it was a plain create: it must not become an upsert on the remapped value")
+        XCTAssertEqual(entry["localIdFields"] as? [String], ["ExtId__c"], "the field that held the replaced local id is recorded")
     }
 
     func test_givenBriefcaseSubclassSkippingExtraId_whenSaveLeaveIfChanged_thenExtraIdSkippedToo() throws {

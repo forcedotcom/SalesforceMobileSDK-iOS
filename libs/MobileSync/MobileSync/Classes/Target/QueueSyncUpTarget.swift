@@ -45,6 +45,8 @@ struct QueueEntry {
     let impreciseFields: [String]
     /// The external id value was a local id when written (see `SyncQueue.plainCreateField`)
     let plainCreate: Bool
+    /// `changes` fields that held a local id replaced by a sync down (see `SyncQueue.localIdFieldsField`)
+    let localIdFields: [String]
 
     init?(_ raw: [String: Any]) {
         guard let entryId = raw[SmartStore.soupEntryId] as? NSNumber,
@@ -65,6 +67,7 @@ struct QueueEntry {
         self.parentRef = raw[SyncQueue.parentRefField] as? String
         self.impreciseFields = raw[SyncQueue.impreciseFieldsField] as? [String] ?? []
         self.plainCreate = raw[SyncQueue.plainCreateField] as? Bool ?? false
+        self.localIdFields = raw[SyncQueue.localIdFieldsField] as? [String] ?? []
     }
 }
 
@@ -304,7 +307,7 @@ public class QueueSyncUpTarget: SyncUpTarget {
     /// The one validation of the external id value of a create. It decides the request, the body, the id lookup,
     /// the destination lookup, the cache key and the deferral.
     func externalIdValue(of entry: QueueEntry) -> ExternalIdValue {
-        guard !entry.plainCreate, let field = upsertField(of: entry), let value = entry.changes[field], !(value is NSNull) else { return .none }
+        guard !isPlainCreate(entry), let field = upsertField(of: entry), let value = entry.changes[field], !(value is NSNull) else { return .none }
         if let string = value as? String {
             return QueueSyncUpTarget.isNonBlank(string) && !SyncTarget.isLocalId(string) ? .key(string) : .none
         }
@@ -377,6 +380,13 @@ public class QueueSyncUpTarget: SyncUpTarget {
     func externalIdFieldName() -> String? {
         guard let field = value(forKey: "externalIdFieldName") as? String, !field.isEmpty else { return nil }
         return field
+    }
+
+    /// Whether the create must be a plain POST: its external id held a local id that was replaced (by the id of a record created or saved by a sync down).
+    func isPlainCreate(_ entry: QueueEntry) -> Bool {
+        if entry.plainCreate { return true }
+        guard let field = value(forKey: "externalIdFieldName") as? String, !field.isEmpty else { return false }
+        return entry.localIdFields.contains(field)
     }
 
     /// The external id field if `entry` is a create sent as an upsert.

@@ -445,10 +445,10 @@ public class QueueSyncUpTask: SFSyncTask {
                     entryGone = true
                     return
                 }
-                // A later entry of the record that gives the external id a value that cannot be sent exactly: the cached row already holds the rounded value
+                // This entry or a later one of the record assigns the external id field
                 if let field = queueTarget?.externalIdFieldName(), !field.isEmpty {
                     laterExternalIdProblem = try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
-                        $0.sequence > entry.sequence && $0.changes[field] != nil && queueTarget?.externalIdProblem(of: $0) != nil
+                        $0.sequence >= entry.sequence && $0.changes[field] != nil
                     }
                 }
                 guard let stored = try record(transaction, entry.soupName, entry.recordId) else { return }
@@ -467,7 +467,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         // The entry was dropped while the update was in flight (by a sync down): nothing is written
         if entryGone { return replay(from: next) }
-        // A later queued entry rejects the external id that the cached row holds: the entry waits behind it instead of posting a rounded value
+        // This entry or a later one assigns the external id: the cached row holds a value that is not validated yet (it may be rounded), so nothing is posted from it
         if laterExternalIdProblem {
             if parkDependant(entry) { replay(from: next) }
             return
@@ -482,7 +482,7 @@ public class QueueSyncUpTask: SFSyncTask {
         if shouldStop() { return }
         // The row holds (from an earlier edit, not from this entry) the key of an older upsert that is rejected or deferred: re-creating the record with that key would let
         // the upsert overwrite this edit once repaired. The entry waits behind it (and the re-create happens on a later run)
-        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, entry.changes[field] == nil, let raw = fields[field], isBlockedUpsertKey(type: type, field: field, raw: raw) {
+        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = fields[field], isBlockedUpsertKey(type: type, field: field, raw: raw) {
             if parkDependant(entry) { replay(from: next) }
             return
         }
