@@ -209,6 +209,18 @@ public final class SyncQueue: NSObject {
         return ids.contains { $0 is String } && store.soupExists(forName: soupName)
     }
 
+    /// Whether the queue holds an entry (any status) of one of the given records of a soup: the soup name and the record id match exactly
+    /// (no search in the references of the entries). Used inside the transaction of the sync down save. The caller checks that the queue soup exists.
+    @objc(hasEntriesInTransaction:soupName:recordIds:error:)
+    static func hasEntries(in transaction: SmartStore.Transaction, soupName recordSoupName: String, recordIds: [String]) throws -> NSNumber {
+        guard !recordIds.isEmpty else { return NSNumber(value: false) }
+        let placeholders = Array(repeating: "?", count: recordIds.count).joined(separator: ",")
+        let smartSql = "SELECT {\(soupName):\(SmartStore.soupEntryId)} FROM {\(soupName)} WHERE {\(soupName):\(soupNameField)} = ? AND {\(soupName):\(recordIdField)} IN (\(placeholders))"
+        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1) else { return NSNumber(value: false) }
+        let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: [recordSoupName] + recordIds)
+        return NSNumber(value: !rows.isEmpty)
+    }
+
     /// Removes all the entries (any status) of the given records of a soup, inside the transaction of the caller.
     /// Called by the sync down save paths in the same transaction as the save of the records, so that the queue and the
     /// soup stay consistent (the sync down overwrote the local edits): either both are committed or none is.

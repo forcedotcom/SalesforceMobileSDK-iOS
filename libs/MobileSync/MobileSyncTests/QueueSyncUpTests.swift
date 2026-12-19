@@ -3800,6 +3800,22 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(RecordingQueueTarget.calls[3].fields["ExtId__c"] as? String, "srv_1", "a reference to a record re-created in this run carries its new id")
     }
 
+    func test_given404OnUpdateOfEighteenCharacterId_whenLaterUpdateReferencesItByFifteenCharacterForm_thenReferenceCarriesNewId() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000001AAA", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "003000000000001AAA", type: "Contact", fields: ["Name": "c", "ExtId__c": "001000000000001"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001000000000001AAA", changes: ["Name": "a1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "003000000000001AAA", changes: ["Name": "c1"])
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        let sync = try runQueueSync(options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels().first, "PATCH Account/001000000000001AAA")
+        let contactCalls = RecordingQueueTarget.calls.filter { $0.method == "RECREATE" && $0.label.contains("Contact") }
+        XCTAssertFalse(contactCalls.isEmpty)
+        XCTAssertEqual(contactCalls.last?.fields["ExtId__c"] as? String, "srv_1", "a reference by the other 15/18 form carries the new id")
+    }
+
     func test_given404OnUpdateAndRowRemovedWhileInFlight_whenSynced_thenNoRecreateSentAndEntryParked() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

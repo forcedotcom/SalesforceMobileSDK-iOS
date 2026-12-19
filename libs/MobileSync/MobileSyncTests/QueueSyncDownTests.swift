@@ -78,6 +78,11 @@ class StubSyncDownTarget: SyncDownTarget {
     }
 }
 
+/// A target whose records are fetched from older to newer (the max time stamp of the sync follows each page)
+final class TimedStubSyncDownTarget: StubSyncDownTarget {
+    override func isSyncDownSortedByLatestModification() -> Bool { return true }
+}
+
 /// A custom target written against the original API: it only overrides the 4-argument save (here it routes a page by dropping one record).
 final class LegacySaveSyncDownTarget: StubSyncDownTarget {
     static var saveCalls = 0
@@ -747,6 +752,123 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(rows.count, 1, "\(rows)")
         XCTAssertEqual(name(rows.first), "local")
         XCTAssertEqual(try entryLabels().count, 1)
+    }
+
+    // MARK: round 21
+
+    func test_givenFlagsIndexedAsIntegers_whenSyncDownLeaveIfChangedOnEditedRow_thenRowAndEntryKept() throws {
+        let soup = "intflags"
+        let paths = ["Id", "Name"]
+        let flags = [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted]
+        let indices = paths.compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) } + flags.compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeInteger, columnName: nil) }
+        try store.registerSoup(withName: soup, withIndices: indices)
+        try seedServerRecord(soup, id: "i1", type: "Account", fields: ["Name": "old"])
+        try edit(soup, "i1", "local")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("i1", "server")]]), soupName: soup, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(soup, "i1")), "local", "the edit is read from the row, whatever the index of the flags")
+        XCTAssertEqual(try entryLabels(), ["intflags/i1/UPDATE/PENDING"])
+    }
+
+    func test_givenRowWithQueueEntryAndNoFlagSet_whenSyncDownLeaveIfChanged_thenRowAndEntryKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "local")
+        var row = try XCTUnwrap(try record(QueueSyncDownTests.accounts, "a1"))
+        for flag in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] { row[flag] = false }
+        _ = try store.upsert(entries: [row], forSoupNamed: QueueSyncDownTests.accounts)
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "local")
+        XCTAssertEqual(try entryLabels().count, 1)
+    }
+
+    func test_givenKeyMovesFromARowWithLocalEdit_whenSyncDownOverwrite_thenSkippedRecordKeepsTimeStampBelowIt() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        try edit(c, "A", "localA")
+        let skipped: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "LastModifiedDate": "2020-01-02T00:00:00.000+0000", "attributes": ["type": "Custom__c"]]
+        let saved: [String: Any] = ["Id": "C", "ExtId": "L", "Name": "c", "LastModifiedDate": "2020-01-01T00:00:00.000+0000", "attributes": ["type": "Custom__c"]]
+        let skippedMillis: Int64 = 1577923200000 // 2020-01-02T00:00:00Z
+
+        let sync = try runSyncDown(TimedStubSyncDownTarget(pages: [[saved, skipped]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        XCTAssertEqual(try record(c, "B")?["ExtId"] as? String, "J", "B is not saved while A has a local change")
+        XCTAssertNotNil(try record(c, "C"))
+        XCTAssertLessThan(Int64(sync.maxTimeStamp), skippedMillis, "a later re-sync fetches the skipped record again")
+    }
+
+    func test_givenKeyMovesAndNothingSkipped_whenSyncDownOverwrite_thenTimeStampAdvances() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        let moved: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "LastModifiedDate": "2020-01-02T00:00:00.000+0000", "attributes": ["type": "Custom__c"]]
+
+        let sync = try runSyncDown(TimedStubSyncDownTarget(pages: [[moved]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        XCTAssertEqual(try record(c, "B")?["ExtId"] as? String, "K")
+        XCTAssertEqual(Int64(sync.maxTimeStamp), 1577923200000)
+    }
+
+    func test_givenQueuedContactUpdateReferencingCleanHolder_whenKeyMovesFromHolder_thenRecordSavedAndHolderKeyCleared() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "c", "AccountId": "A"])
+        try syncManager.updateLocal(soupName: QueueSyncDownTests.contacts, id: "c1", changes: ["AccountId": "A"])
+        let incoming: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "attributes": ["type": "Custom__c"]]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        XCTAssertEqual(try record(c, "B")?["ExtId"] as? String, "K", "a reference to A in an edit of another record is not an edit of A")
+        XCTAssertNil(try record(c, "A")?["ExtId"])
+    }
+
+    func test_givenHolderOfKeyHasQueueEntryButNoFlag_whenKeyMovesToOtherRow_thenOtherRowSkipped() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        try edit(c, "A", "localA")
+        var row = try XCTUnwrap(try record(c, "A"))
+        for flag in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] { row[flag] = false }
+        _ = try store.upsert(entries: [row], forSoupNamed: c)
+        let incoming: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "attributes": ["type": "Custom__c"]]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        XCTAssertEqual(try record(c, "A")?["ExtId"] as? String, "K", "the row with a queue entry keeps its key")
+        XCTAssertEqual(try record(c, "B")?["ExtId"] as? String, "J")
+    }
+
+    func test_givenPayloadCarriesOwnSoupEntryIdAndKeyHeldByOtherRow_whenSyncDownOverwrite_thenOneRowHoldsTheKey() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        let own = try XCTUnwrap(try record(c, "B"))
+        let incoming: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "attributes": ["type": "Custom__c"], SmartStore.soupEntryId: own[SmartStore.soupEntryId] as Any]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        let holders = try allRecords(c).filter { $0["ExtId"] as? String == "K" }
+        XCTAssertEqual(holders.count, 1, "\(holders)")
+        XCTAssertEqual(holders.first?["Id"] as? String, "B")
+    }
+
+    func test_givenPayloadCarriesOwnSoupEntryIdAndHolderOfKeyHasLocalEdit_whenSyncDownOverwrite_thenRecordSkipped() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        try edit(c, "A", "localA")
+        let own = try XCTUnwrap(try record(c, "B"))
+        let incoming: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "attributes": ["type": "Custom__c"], SmartStore.soupEntryId: own[SmartStore.soupEntryId] as Any]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        XCTAssertEqual(try record(c, "A")?["ExtId"] as? String, "K")
+        XCTAssertEqual(try record(c, "B")?["ExtId"] as? String, "J")
+        XCTAssertEqual(try entryLabels(), ["customs2/A/UPDATE/PENDING"])
     }
 
     func test_givenTargetOverridingGetIdsToSkip_whenIncomingNewKeyAddressesRowOfSkippedOldKey_thenRecordSaved() throws {

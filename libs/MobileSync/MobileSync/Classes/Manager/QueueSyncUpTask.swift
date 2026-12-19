@@ -485,11 +485,11 @@ public class QueueSyncUpTask: SFSyncTask {
             let refs = refMap
             let keyField = queueTarget?.externalIdFieldName() ?? ""
             for (name, value) in fields where name != keyField {
-                if let string = value as? String, let serverId = refs[string] { fields[name] = serverId }
+                if let string = value as? String, let serverId = QueueSyncUpTarget.mappedId(string, in: refs) { fields[name] = serverId }
             }
             // The edit being replayed wins over the cached row (the row of a record that a sync down replaced the reference of is not remapped)
             for (name, value) in currentChanges where fieldlist.contains(name) && name != idField && name != keyField && fields[name] != nil {
-                fields[name] = (value as? String).flatMap { refs[$0] } ?? value
+                fields[name] = (value as? String).flatMap { QueueSyncUpTarget.mappedId($0, in: refs) } ?? value
             }
             // The ids of the records that have a parked entry (canonical form: the queue holds 15 characters where the cached row may hold 18)
             parkedRecordIds = Set(try parkedEntries().map { QueueSyncUpTask.orderKey($0.recordId) })
@@ -534,7 +534,7 @@ public class QueueSyncUpTask: SFSyncTask {
         // the destination of a parked upsert: those lookups are refreshed first
         let referenceValues = (Array(fields.values) + laterValues).compactMap { $0 as? String }.filter { QueueSyncUpTask.looksLikeId($0) }
         let proceed: () -> Void = { [self] in
-            let laterMapped: [Any] = laterValues.map { value in (value as? String).flatMap { refMap[$0] } ?? value }
+            let laterMapped: [Any] = laterValues.map { value in (value as? String).flatMap { QueueSyncUpTarget.mappedId($0, in: refMap) } ?? value }
             let unsafe = (Array(fields.values) + laterMapped).compactMap { $0 as? String }.contains {
                 SyncTarget.isLocalId($0) || parkedRecordIds.contains(QueueSyncUpTask.orderKey($0)) || blockedIds.contains(QueueSyncUpTask.orderKey($0))
             }
@@ -1013,13 +1013,17 @@ public class QueueSyncUpTask: SFSyncTask {
     private func rewritePendingEntries(_ transaction: SmartStore.Transaction, from localId: String, to serverId: String, replayed: QueueEntry) throws {
         let queue = SyncQueue.soupName
         // The LIKE only preselects; the exact match is checked in `remapped`
-        let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? OR {\(queue):\(SyncQueue.parentRefField)} = ? OR {\(queue):\(SyncQueue.changesField)} LIKE ?"
+        // The old id is searched in both its forms (15 / 18 characters) when it is a server id
+        let forms = QueueSyncUpTask.equivalentIds(localId)
+        let marks = Array(repeating: "?", count: forms.count).joined(separator: ",")
+        let likes = Array(repeating: "{\(queue):\(SyncQueue.changesField)} LIKE ?", count: forms.count).joined(separator: " OR ")
+        let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} IN (\(marks)) OR {\(queue):\(SyncQueue.parentRefField)} IN (\(marks)) OR \(likes)"
         let pageSize: UInt = 1000
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
         // The changes are stored as JSON: the id is searched as it is serialized (quotes, backslashes and slashes escaped)
-        let args: [Any] = [localId, localId, "%\(QueueSyncUpTask.jsonString(localId))%"]
+        let args: [Any] = forms + forms + forms.map { "%\(QueueSyncUpTask.jsonString($0))%" }
         var rewritten: [[String: Any]] = []
         let externalField = queueTarget?.externalIdFieldName()
         var page: UInt = 0
