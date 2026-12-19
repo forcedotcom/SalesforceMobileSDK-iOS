@@ -72,6 +72,9 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 /// Default save of a sync down page with the given merge mode (what the base cleanAndSaveRecordsToLocalStore:...syncId: does)
 - (void)doCleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode;
 
+/// Whether the target overrides getIdsToSkip (a real override, not the briefcase default): its answer is then used as it is.
+- (BOOL)overridesIdsToSkip;
+
 /// The ids to skip for the merge mode, computed in the transaction of the save (nil for overwrite)
 /// The ids of the `getIdsToSkip` hook of the target, minus the default ones of every soup (briefcase): the ones to filter out before the save.
 - (NSSet *)legacyIdsToSkipOfTarget:(SFSyncDownTarget *)target syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;

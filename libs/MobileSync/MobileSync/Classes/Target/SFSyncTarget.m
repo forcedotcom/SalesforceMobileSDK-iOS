@@ -251,7 +251,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 #pragma mark - Helper methods
 
 - (NSString*) getDirtyRecordIdsSql:(NSString*)soupName idField:(NSString*)idField {
-    return [NSString stringWithFormat:@"SELECT {%@:%@} FROM {%@} WHERE {%@:%@} = '1' ORDER BY {%@:%@} ASC",
+    return [NSString stringWithFormat:@"SELECT {%@:%@} FROM {%@} WHERE {%@:%@} = 1 ORDER BY {%@:%@} ASC",
                                       soupName, idField, soupName, soupName, kSyncTargetLocal, soupName, idField];
 }
 

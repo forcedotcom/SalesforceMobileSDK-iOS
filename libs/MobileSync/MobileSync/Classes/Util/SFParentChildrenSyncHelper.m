@@ -115,7 +115,8 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
     SFSyncSkipIdsBlock baseSkipIds = [target skipIdsBlockForMergeMode:mergeMode syncManager:syncManager soupName:parentInfo.soupName];
     // A child that is dirty by its own row also protects the incoming tree that contains it: the dirty-tree query associates the child with
     // the parent of its local row, which is another one when the child was moved
-    SFSyncSkipIdsBlock skipIds = baseSkipIds ? ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
+    // A target that overrides getIdsToSkip decides alone: its answer is used as it is, with no child-dirty filter on top
+    SFSyncSkipIdsBlock skipIds = baseSkipIds ? ([target overridesIdsToSkip] ? baseSkipIds : ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
         NSSet *ids = baseSkipIds(transaction, error);
         if (!ids) return nil;
         NSMutableSet *dirtyChildIds = [NSMutableSet new];
@@ -139,7 +140,7 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
             }
         }
         return result;
-    } : nil;
+    }) : nil;
     SFSyncSaveBatch *parents = [SFSyncSaveBatch batchWithSoupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName skipFieldName:skipIds ? parentInfo.idFieldName : nil];
     SFSyncSaveBatch *children = [SFSyncSaveBatch batchWithSoupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName skipFieldName:skipIds ? childrenInfo.parentIdFieldName : nil];
     [target saveInLocalStore:syncManager batches:@[parents, children] syncId:syncId cleanFirst:YES dropQueueEntries:YES skipIds:skipIds];

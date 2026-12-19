@@ -200,9 +200,15 @@ public class QueueSyncUpTask: SFSyncTask {
             }
 
             // An earlier entry of the record (or of a record it refers to) is parked: this one is parked too
+            // A delete of a record that never reached the server sends nothing: the destinations of the parked upserts are not looked up
+            // for it (they stay pending for the entry that could address them), so it does not depend on the network
             let upsertSeeds: [QueueEntry]
             do {
-                upsertSeeds = try activateParkedSeeds(before: entry.sequence)
+                if entry.kind == .delete && SyncTarget.isLocalId(entry.recordId) && !hasAcceptedUnresolvedCreate(entry) {
+                    upsertSeeds = []
+                } else {
+                    upsertSeeds = try activateParkedSeeds(before: entry.sequence)
+                }
             } catch {
                 return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
             }
@@ -469,8 +475,9 @@ public class QueueSyncUpTask: SFSyncTask {
             // it is replayed after that create, or parked behind it if it is rejected
             for (name, value) in fields where (value as? String).map({ SyncTarget.isLocalId($0) }) ?? false { fields[name] = nil }
             // Nor a reference to a record that has a parked entry: the edit that set it (queued later, a dependant of the parked entry) would be applied early
-            let parkedRecordIds = Set(try parkedEntries().map { $0.recordId })
-            for (name, value) in fields where (value as? String).map({ parkedRecordIds.contains($0) }) ?? false { fields[name] = nil }
+            // (ids are compared in their canonical form: the queue holds 15 characters where the cached row may hold 18)
+            let parkedRecordIds = Set(try parkedEntries().map { QueueSyncUpTask.orderKey($0.recordId) })
+            for (name, value) in fields where (value as? String).map({ parkedRecordIds.contains(QueueSyncUpTask.orderKey($0)) }) ?? false { fields[name] = nil }
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
         }

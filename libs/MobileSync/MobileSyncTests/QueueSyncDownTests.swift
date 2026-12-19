@@ -145,7 +145,7 @@ final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
 }
 
 /// Parent-children sync down target that serves canned record trees (no network).
-final class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
+class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
     var trees: [[String: Any]] = []
     private var served = false
     /// Called before the trees are served (so before they are saved). Static: the sync rebuilds the target.
@@ -179,6 +179,10 @@ final class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
         StubParentChildrenSyncDownTarget.beforeServe?()
         onComplete?(trees)
     }
+}
+
+final class EmptySkipParentChildrenSyncDownTarget: StubParentChildrenSyncDownTarget {
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet { return NSOrderedSet() }
 }
 
 /// Network-free tests of the queue consistency of sync down: records overwritten by a sync down lose their queue entries.
@@ -920,6 +924,36 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(changes["AccountId"] as? String, "001A")
         XCTAssertEqual(changes["ExtId__c"] as? String, "001B")
         XCTAssertEqual(Set(entry["localIdFields"] as? [String] ?? []), ["AccountId", "ExtId__c"], "both fields held a local id: the create stays a plain create")
+    }
+
+    func test_givenSoupIndexingIdButNotLocalFlag_whenSyncDownLeaveIfChanged_thenDirtyRowAndEntryNotLost() throws {
+        let indices = ["Id", "Name"].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: "noflag", withIndices: indices)
+        _ = try store.upsert(entries: [["Id": "A", "Name": "old", "attributes": ["type": "Thing"]]], forSoupNamed: "noflag")
+        try edit("noflag", "A", "localA")
+        XCTAssertEqual(try queueEntries().count, 1)
+        let page: [[String: Any]] = [["Id": "A", "Name": "server", "attributes": ["type": "Thing"]]]
+
+        let state = try? runSyncDown(StubSyncDownTarget(pages: [page]), soupName: "noflag", mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(state?.status, .done)
+        XCTAssertEqual(name(try record("noflag", "A")), "localA", "the dirty row is kept although the soup does not index the local flag")
+        XCTAssertEqual(try queueEntries().count, 1)
+    }
+
+    func test_givenParentChildrenSubclassOverridingIdsToSkip_whenLeaveIfChangedWithDirtyChild_thenItsAnswerUsedAsIs() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        try edit(QueueSyncDownTests.contacts, "c1", "localC1")
+        let parentInfo = ParentInfo.new(withSObjectType: "Account", soupName: QueueSyncDownTests.accounts)
+        let childrenInfo = ChildrenInfo.new(withSObjectType: "Contact", sobjectTypePlural: "Contacts", soupName: QueueSyncDownTests.contacts, parentIdFieldName: "AccountId")
+        let real = ParentChildrenSyncDownTarget.newSyncTarget(with: parentInfo, parentFieldlist: ["Name"], parentSoqlFilter: "", childrenInfo: childrenInfo, childrenFieldlist: ["Name"], relationshipType: RelationshipType.relationpshipLookup)
+        var dict = try XCTUnwrap(real.asDict() as? [AnyHashable: Any])
+        dict["trees"] = [tree("p1", ["c1"])]
+
+        _ = try runSyncDown(EmptySkipParentChildrenSyncDownTarget(dict: dict), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "serverParent", "the subclass chose to skip nothing: no child-dirty check on top")
     }
 
     func test_givenSubclassSkippingKeyAlsoDirtyInOtherSoup_whenBriefcaseSaveLeaveIfChanged_thenExplicitSkipHonored() throws {

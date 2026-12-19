@@ -151,8 +151,8 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
     // The in-transaction variant is not overridden: it reads the dirty records of the soup being saved only, so that a clean
     // record of a soup is not skipped because a dirty record of another soup has the same key.
 
-    /// The ids that `getIdsToSkip` returns when it is not overridden further (the union across the soups). The save
-    /// subtracts them from the ids of a subclass override, which leaves the ids that the subclass adds.
+    /// The ids that `getIdsToSkip` returns when it is not overridden further (the union across the soups). A subclass that
+    /// overrides `getIdsToSkip` replaces this default (it can relax it): its answer is the whole policy and is used as it is.
     @objc(briefcaseDefaultIdsToSkip:)
     func briefcaseDefaultIdsToSkip(_ syncManager: SyncManager) -> NSOrderedSet {
         let ids = infosMap.values.flatMap { info in
