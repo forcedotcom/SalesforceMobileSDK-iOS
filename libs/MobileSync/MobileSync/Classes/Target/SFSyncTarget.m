@@ -211,7 +211,9 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     if ([self overridesIdsToSkip]) {
         // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction.
         // Its result is used as it is: the target decides which records to skip
-        NSSet *legacyIds = self.legacyIdsToSkipOfSync ?: [self legacyIdsToSkipOfTarget:target syncManager:syncManager soupName:soupName];
+        // (read by the sync down task already: it filtered the pages with the answer, which is applied once)
+        if (self.legacyIdsToSkipOfSync) return nil;
+        NSSet *legacyIds = [self legacyIdsToSkipOfTarget:target syncManager:syncManager soupName:soupName];
         return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
             return legacyIds;
         };

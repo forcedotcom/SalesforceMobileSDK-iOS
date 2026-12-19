@@ -2850,6 +2850,52 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"], "the same destination is parked with its root")
     }
 
+    func test_givenUpdateRejectedAtMaxAttemptsOne_whenLaterUpsertCreateReferencesItsRecord_thenBothParked() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("c", extra: ["ExtId__c": "cx", "AccountId": "acc1"]))
+        let target = accountsUpsertTarget()
+        target.maxAttempts = 1
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(503)) : .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"], "the dependant by reference is parked with its root, upsert or not")
+    }
+
+    func test_givenUpsertAcceptedWithUnresolvedIdAtMaxAttemptsOne_whenDeleteOfItsLocalIdQueued_thenDeleteParkedWithCreate() throws {
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        let target = upsertTarget()
+        target.maxAttempts = 1
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+    }
+
+    func test_givenUpdateSucceedingAfterSyncDownDroppedItsEntry_whenCompleted_thenSavedRowLeftUntouched() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        var saved: [String: Any] = [:]
+        RecordingQueueTarget.onCall = { [self] call in
+            // a sync down saved the server version and dropped the entry while the request was in flight
+            try? store.performTransaction { transaction in
+                do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: ["acc1"]) } catch { transaction.fail(with: error as NSError) }
+            }
+            saved = (try? allRecords(QueueSyncUpTests.accounts).first) ?? [:]
+        }
+
+        _ = try runQueueSync(target: RecordingQueueTarget())
+
+        let row = try XCTUnwrap(try allRecords(QueueSyncUpTests.accounts).first)
+        XCTAssertEqual(row["_soupLastModifiedDate"] as? NSNumber, saved["_soupLastModifiedDate"] as? NSNumber, "the completion does not rewrite the saved row")
+    }
+
     func test_givenParkedRecord_whenUpdateLocalAgain_thenNewEntryPendingAndParkedAsDependantWithoutSending() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

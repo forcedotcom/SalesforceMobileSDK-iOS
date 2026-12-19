@@ -43,13 +43,13 @@
     __block NSOrderedSet* idsToSkip = nil;
     __block SFSyncDownTargetFetchCompleteBlock continueFetchBlockRecurse = ^(NSArray *records) {};
     
-    if (mergeMode == SFSyncStateMergeModeLeaveIfChanged) {
+    target.legacyIdsToSkipOfSync = nil;
+    if (mergeMode == SFSyncStateMergeModeLeaveIfChanged && [target overridesIdsToSkip]) {
+        // A target that overrides the hook gets what dev141 did: the hook is read once, its answer filters the pages (by the target key) and nothing else is checked.
+        // Without an override, nothing is filtered before the save: the dirty rows are read in the transaction of the save, when a record cleaned since the fetch must not be skipped
         NSSet *legacyIds = [target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName];
         idsToSkip = [NSOrderedSet orderedSetWithSet:legacyIds];
-        // The hook is called once per sync: the saves of the pages reuse this answer
-        target.legacyIdsToSkipOfSync = [target overridesIdsToSkip] ? legacyIds : nil;
-    } else {
-        target.legacyIdsToSkipOfSync = nil;
+        target.legacyIdsToSkipOfSync = legacyIds;
     }
     
     SFSyncDownTargetFetchErrorBlock failBlock = ^(NSError *error) {
