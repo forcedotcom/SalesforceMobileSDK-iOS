@@ -447,14 +447,17 @@ public class QueueSyncUpTask: SFSyncTask {
         var rowFound = false
         var entryGone = false
         var laterExternalIdProblem = false
+        var currentChanges: [String: Any] = [:]
         var parkedRecordIds = Set<String>()
         do {
             try transact { transaction in
                 // A sync down may have replaced the row and dropped the entry while the update was in flight: the row is then not the one this entry edited
-                guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else {
+                guard let currentRaw = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] else {
                     entryGone = true
                     return
                 }
+                // The entry as it is now (not the snapshot read before the request): a sync down may have remapped its references since
+                currentChanges = QueueEntry(currentRaw)?.changes ?? entry.changes
                 // This entry or a later one of the record assigns the external id field
                 let entries = try pendingEntries(transaction, entry.soupName, entry.recordId)
                 if let field = queueTarget?.externalIdFieldName(), !field.isEmpty {
@@ -471,9 +474,15 @@ public class QueueSyncUpTask: SFSyncTask {
                 }
             }
             // The row may refer to a record created or re-created earlier in this run: its new id, as for a queued change
+            // (not the external id field: it is a key that the record keeps, not a reference)
             let refs = refMap
-            for (name, value) in fields {
+            let keyField = queueTarget?.externalIdFieldName() ?? ""
+            for (name, value) in fields where name != keyField {
                 if let string = value as? String, let serverId = refs[string] { fields[name] = serverId }
+            }
+            // The edit being replayed wins over the cached row (the row of a record that a sync down replaced the reference of is not remapped)
+            for (name, value) in currentChanges where fieldlist.contains(name) && name != idField && name != keyField && fields[name] != nil {
+                fields[name] = (value as? String).flatMap { refs[$0] } ?? value
             }
             // The ids of the records that have a parked entry (canonical form: the queue holds 15 characters where the cached row may hold 18)
             parkedRecordIds = Set(try parkedEntries().map { QueueSyncUpTask.orderKey($0.recordId) })

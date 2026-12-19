@@ -458,7 +458,8 @@ NSString * const kSyncTargetLastError = @"__last_error__";
         if (!soupEntryId) return nil;
         // A record addressed by its soup entry id replaces that row, whatever the incoming Id: the entries are those of the row
         NSDictionary *existing = [transaction retrieveEntries:@[soupEntryId] fromSoup:batch.soupName error:error].firstObject;
-        queueId = existing[@"Id"] ?: ([batch.idFieldName isEqualToString:@"Id"] ? record[@"Id"] : nil);
+        // (no fallback to the incoming Id: another row can have it, and its entries are not the ones of the row that is replaced)
+        queueId = existing[@"Id"];
     }
     return [queueId isKindOfClass:[NSString class]] && queueId.length > 0 ? queueId : nil;
 }

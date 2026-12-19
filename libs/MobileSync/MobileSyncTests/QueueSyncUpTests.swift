@@ -3252,6 +3252,41 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertTrue(labels().contains("PATCH Account/acc2"), "\(labels())")
     }
 
+    func test_given404OnTwoRecords_whenSecondUsesFirstOldIdAsExternalKey_thenRecreateKeepsTheKeyUnmapped() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "b", "ExtId__c": "acc1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "b1"])
+        RecordingQueueTarget.responder = { call in
+            return call.label.hasPrefix("PATCH Account/") ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
+        }
+
+        _ = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c"]))
+
+        let second = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.label == "RECREATE Account" && $0.fields["Name"] as? String == "b1" }, "\(labels())")
+        XCTAssertEqual(second.fields["ExtId__c"] as? String, "acc1", "the external id is a key, not a reference: the id map does not rewrite it")
+    }
+
+    func test_given404OnUpdate_whenQueuedChangeWasRemappedBySyncDownButRowStillHoldsLocalId_thenRecreateUsesTheEntrysCurrentValue() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        let parent = try createAccount("parent")
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ParentId__c": parent])
+        // what a sync down that replaced the local parent does: the create entry and the row go, the queued change follows the saved record
+        let entries = try queueEntries()
+        let create = try XCTUnwrap(entries.first { $0["recordId"] as? String == parent })
+        try store.remove(entryIds: [try XCTUnwrap(create[SmartStore.soupEntryId] as? NSNumber)], forSoupNamed: SyncQueue.soupName)
+        try store.remove(entryIds: [try XCTUnwrap(try record(QueueSyncUpTests.accounts, parent)?[SmartStore.soupEntryId] as? NSNumber)], forSoupNamed: QueueSyncUpTests.accounts)
+        var update = try XCTUnwrap(entries.first { $0["recordId"] as? String == "acc1" })
+        update["changes"] = ["ParentId__c": "001000000000077AAA"]
+        _ = try store.upsert(entries: [update], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name", "ParentId__c"]))
+
+        let recreate = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.label == "RECREATE Account" }, "\(labels())")
+        XCTAssertEqual(recreate.fields["ParentId__c"] as? String, "001000000000077AAA")
+    }
+
     func test_given404OnUpdateAndLaterEntryReferencesUnsentCreate_whenOverwrite_thenUpdateParkedAndNotRecreated() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

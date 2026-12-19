@@ -535,6 +535,18 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName), "sync down does not create the queue soup")
     }
 
+    func test_givenIncomingRecordAddressingPlaceholderRowWithoutId_whenSyncDownOverwrite_thenEntriesOfOtherRowWithThatIdKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "X", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "X", "localX")
+        let placeholder = try XCTUnwrap(store.upsert(entries: [["Name": "placeholder", "attributes": ["type": "Account"]]], forSoupNamed: QueueSyncDownTests.accounts).first as? [String: Any])
+        var incoming = serverAccount("X", "server")
+        incoming[SmartStore.soupEntryId] = placeholder[SmartStore.soupEntryId]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]]), mergeMode: .overwrite)
+
+        XCTAssertEqual(try entryLabels(), ["accounts/X/UPDATE/PENDING"], "the placeholder row had no Id: the update of the other row stays")
+    }
+
     // MARK: AC23 more than a chunk
 
     func test_givenMoreIdsThanChunk_whenSyncDownOverwrite_thenAllEntriesDropped() throws {
