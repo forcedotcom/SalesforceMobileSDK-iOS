@@ -497,16 +497,6 @@ public class QueueSyncUpTarget: SyncUpTarget {
         return remapped(raw, own: idMap, refs: idMap)
     }
 
-    /// The new id of `value` in `map`: the old id is matched as it is, or in its other form (15 / 18 characters) when it is a server id
-    static func mappedId(_ value: String, in map: [String: String]) -> String? {
-        if let exact = map[value] { return exact }
-        guard !map.isEmpty, !SyncTarget.isLocalId(value) else { return nil }
-        for other in QueueSyncUpTask.equivalentIds(value) where other != value {
-            if let found = map[other] { return found }
-        }
-        return nil
-    }
-
     /// Same as `remapped(_:using:)` with two maps: `own` applies to the entry's own `recordId` (the replayed create lives
     /// in the soup of the entry only), `refs` to `parentRef` and `changes` values (local ids are unique store-wide).
     /// `keepField` names a `changes` field that is left as it is (the external id field of a create: see `QueueSyncUpTask`).
@@ -514,17 +504,17 @@ public class QueueSyncUpTarget: SyncUpTarget {
         guard !own.isEmpty || !refs.isEmpty else { return nil }
         var result = raw
         var changed = false
-        if let value = raw[SyncQueue.recordIdField] as? String, let serverId = mappedId(value, in: own) {
+        if let value = raw[SyncQueue.recordIdField] as? String, let serverId = own[value] {
             result[SyncQueue.recordIdField] = serverId
             changed = true
         }
-        if let value = raw[SyncQueue.parentRefField] as? String, let serverId = mappedId(value, in: refs) {
+        if let value = raw[SyncQueue.parentRefField] as? String, let serverId = refs[value] {
             result[SyncQueue.parentRefField] = serverId
             changed = true
         }
         if var changes = raw[SyncQueue.changesField] as? [String: Any] {
             for (field, value) in changes where field != keepField {
-                if let string = value as? String, let serverId = mappedId(string, in: refs) {
+                if let string = value as? String, let serverId = refs[string] {
                     changes[field] = serverId
                     changed = true
                 }

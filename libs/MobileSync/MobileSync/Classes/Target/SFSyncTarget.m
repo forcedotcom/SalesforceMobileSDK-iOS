@@ -163,84 +163,6 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     return [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
 }
 
-// The 15 and 18 character forms of a Salesforce id are one record: the other form of `value`, nil if it has none
-static NSString *otherFormOfId(NSString *value) {
-    if (![value isKindOfClass:[NSString class]] || [SFSyncTarget isLocalId:value]) return nil;
-    NSCharacterSet *alnum = [NSCharacterSet alphanumericCharacterSet];
-    for (NSUInteger k = 0; k < value.length; k++) {
-        unichar c = [value characterAtIndex:k];
-        if (c > 127 || ![alnum characterIsMember:c]) return nil;
-    }
-    if (value.length == 18) return [value substringToIndex:15];
-    if (value.length != 15) return nil;
-    NSString *alphabet = @"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
-    NSMutableString *suffix = [NSMutableString string];
-    for (NSUInteger chunk = 0; chunk < 3; chunk++) {
-        NSUInteger bits = 0;
-        for (NSUInteger k = 0; k < 5; k++) {
-            unichar c = [value characterAtIndex:chunk * 5 + k];
-            if (c >= 'A' && c <= 'Z') bits |= (1 << k);
-        }
-        [suffix appendFormat:@"%C", [alphabet characterAtIndex:bits]];
-    }
-    return [value stringByAppendingString:suffix];
-}
-
-// The row holding `Id` or its other form (15 / 18 characters)
-static NSNumber *rowHoldingId(SFSmartStoreTransaction *transaction, NSString *soupName, NSString *recordId) {
-    NSNumber *holder = [transaction lookupSoupEntryIdForSoupName:soupName forFieldPath:@"Id" fieldValue:recordId error:nil];
-    if (holder) return holder;
-    NSString *other = otherFormOfId(recordId);
-    return other ? [transaction lookupSoupEntryIdForSoupName:soupName forFieldPath:@"Id" fieldValue:other error:nil] : nil;
-}
-
-// A row with a local change: one of the four flags is set (boolean, "true" or 1: whatever is indexed), or the queue holds an entry of the record
-// (same soup, same record id; `checkQueue`: the queue soup exists). An error reading the queue counts as dirty (the row is left alone)
-static BOOL rowIsDirty(NSDictionary *row, NSString *soupName, BOOL checkQueue, SFSmartStoreTransaction *transaction) {
-    for (NSString *flag in @[kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted]) {
-        id value = row[flag];
-        if ([value isKindOfClass:[NSString class]] ? ([value caseInsensitiveCompare:@"true"] == NSOrderedSame || [value isEqualToString:@"1"]) : [value boolValue]) return YES;
-    }
-    id recordId = row[@"Id"];
-    if (checkQueue && [recordId isKindOfClass:[NSString class]] && [recordId length] > 0) {
-        NSString *otherForm = otherFormOfId(recordId);
-        NSArray *ids = otherForm ? @[recordId, otherForm] : @[recordId];
-        NSError *queueError = nil;
-        NSNumber *has = [SFSDKSyncQueue hasEntriesInTransaction:transaction soupName:soupName recordIds:ids error:&queueError];
-        if (!has || [has boolValue]) return YES;
-    }
-    return NO;
-}
-
-// `object` without the value at `path` (a dotted path goes through the nested dictionaries)
-static NSMutableDictionary *dictionaryWithoutPath(NSDictionary *object, NSArray<NSString *> *path) {
-    NSMutableDictionary *copy = [object mutableCopy];
-    if (path.count == 1) {
-        [copy removeObjectForKey:path[0]];
-    } else if ([copy[path[0]] isKindOfClass:[NSDictionary class]]) {
-        copy[path[0]] = dictionaryWithoutPath(copy[path[0]], [path subarrayWithRange:NSMakeRange(1, path.count - 1)]);
-    }
-    return copy;
-}
-
-// A save redirected to the row `holder` (it holds the incoming Id): another row may hold the incoming custom key (the server moved a unique key from
-// that record to this one). Its key is stale, and left in place the lookup on the key would find two rows: it is cleared (a dotted key too), and that
-// record comes back with its own key at its next sync down. A row with a local change is never touched: NO with no error then, and the record is not saved
-// (its key is not settled until that change is sent)
-- (BOOL)clearStaleKeyOfOtherRowForRecord:(NSDictionary *)record holder:(NSNumber *)holder batch:(SFSyncSaveBatch *)batch checkQueue:(BOOL)checkQueue transaction:(SFSmartStoreTransaction *)transaction error:(NSError **)error {
-    NSString *keyField = batch.idFieldName;
-    if (keyField.length == 0 || [keyField isEqualToString:@"Id"]) return YES;
-    id key = [SFJsonUtils projectIntoJson:record path:keyField];
-    if (![key isKindOfClass:[NSString class]]) return YES;
-    NSNumber *other = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:keyField fieldValue:key error:nil];
-    if (!other || [other isEqualToNumber:holder]) return YES;
-    NSDictionary *row = [transaction retrieveEntries:@[other] fromSoup:batch.soupName error:error].firstObject;
-    if (!row) return error ? *error == nil : YES;
-    if (rowIsDirty(row, batch.soupName, checkQueue, transaction)) return NO;
-    NSMutableDictionary *stale = dictionaryWithoutPath(row, [keyField componentsSeparatedByString:@"."]);
-    return [transaction upsertEntries:@[stale] toSoup:batch.soupName withExternalIdPath:SOUP_ENTRY_ID error:error] != nil;
-}
-
 // Whether the target overrides getIdsToSkip (the established hook) below the class that defines the in-transaction variant
 // (SFSyncDownTarget, or a target such as the briefcase one that overrides both): it then keeps its own policy
 - (BOOL)overridesIdsToSkip {
@@ -420,10 +342,6 @@ static NSMutableDictionary *dictionaryWithoutPath(NSDictionary *object, NSArray<
             if (dropQueueEntries && [idValue isKindOfClass:[NSString class]]) {
                 [allIds addObject:idValue];
             }
-            // Queue entries are keyed by the Id (the key of the target can be another field)
-            if (dropQueueEntries && ![batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]]) {
-                [allIds addObject:record[@"Id"]];
-            }
         }
         [preparedBatches addObject:prepared];
     }
@@ -439,22 +357,12 @@ static NSMutableDictionary *dictionaryWithoutPath(NSDictionary *object, NSArray<
     NSError *transactionError = nil;
     // The soups that can hold a record by its Id (for the references to a local id: read before the transaction)
     NSMutableArray<NSString *> *idSoups = [NSMutableArray new];
+    BOOL queueExists = [smartStore soupExists:SFSDKSyncQueue.soupName];
     if (drop) {
         for (NSString *name in smartStore.allSoupNames) {
             for (SFSoupIndex *index in [smartStore indicesForSoup:name]) if ([index.path isEqualToString:@"Id"]) { [idSoups addObject:name]; break; }
         }
     }
-    BOOL queueExists = [smartStore soupExists:SFSDKSyncQueue.soupName];
-    // The earliest modification time of the records left unsaved because of a local change on the row holding their key (-1: none)
-    __block long long unsavedMin = -1;
-    NSString *modDateField = [self isKindOfClass:[SFSyncDownTarget class]] ? self.modificationDateFieldName : nil;
-    void (^noteUnsaved)(NSDictionary *) = ^(NSDictionary *unsaved) {
-        id stamp = modDateField ? unsaved[modDateField] : nil;
-        if (![stamp isKindOfClass:[NSString class]]) return;
-        long long millis = [SFMobileSyncObjectUtils getMillisFromIsoString:stamp];
-        if (unsavedMin < 0 || millis < unsavedMin) unsavedMin = millis;
-    };
-    BOOL syncDownSave = [self isKindOfClass:[SFSyncDownTarget class]];
     BOOL committed = [smartStore performTransaction:^(SFSmartStoreTransaction *transaction) {
         // Leave-if-changed: dirty records are evaluated here, in the transaction that saves, so that nothing can edit a record between the check and the save
         NSSet *idsToSkip = nil;
@@ -471,108 +379,10 @@ static NSMutableDictionary *dictionaryWithoutPath(NSDictionary *object, NSArray<
             NSMutableArray *recordsFromServer = [NSMutableArray new];
             NSMutableArray *idsToDrop = drop ? [NSMutableArray new] : nil;
             NSMutableDictionary<NSString *, NSString *> *remaps = drop ? [NSMutableDictionary new] : nil;
-            for (__strong NSDictionary *record in preparedBatches[i]) {
-                // A soup entry id naming a row whose Id differs from the incoming one, while another row holds the incoming Id, cannot be honored
-                // (two rows would end up with the same Id and the queued edit could not replay): the save goes to the row that holds it (whatever the key of the target)
-                if (record[SOUP_ENTRY_ID] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
-                    NSDictionary *carriedRow = [transaction retrieveEntries:@[record[SOUP_ENTRY_ID]] fromSoup:batch.soupName error:&blockError].firstObject;
-                    if (blockError) {
-                        [transaction failWithError:blockError];
-                        return;
-                    }
-                    if (carriedRow && ![carriedRow[@"Id"] isEqual:record[@"Id"]]) {
-                        NSNumber *holder = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:nil];
-                        if (holder && ![holder isEqualToNumber:record[SOUP_ENTRY_ID]]) {
-                            if (![self clearStaleKeyOfOtherRowForRecord:record holder:holder batch:batch checkQueue:queueExists transaction:transaction error:&blockError]) {
-                                if (blockError) {
-                                    [transaction failWithError:blockError];
-                                    return;
-                                }
-                                noteUnsaved(record);
-                                continue;
-                            }
-                            NSMutableDictionary *byId = [record mutableCopy];
-                            byId[SOUP_ENTRY_ID] = holder;
-                            record = byId;
-                        }
-                    }
-                }
-                // A sync down save addressed to a row (its soup entry id) whose Id matches, by another key than the Id: another row can still hold the incoming
-                // key (the server moved it). The check of the key holders is made for that row as well
-                if (syncDownSave && record[SOUP_ENTRY_ID] && ![batch.idFieldName isEqualToString:@"Id"]) {
-                    if (![self clearStaleKeyOfOtherRowForRecord:record holder:record[SOUP_ENTRY_ID] batch:batch checkQueue:queueExists transaction:transaction error:&blockError]) {
-                        if (blockError) {
-                            [transaction failWithError:blockError];
-                            return;
-                        }
-                        noteUnsaved(record);
-                        continue;
-                    }
-                }
-                // No soup entry id, and the save goes by another key than the Id: the record can carry the Id of a row that has another value of that
-                // key (the key changed on the server). The key would not find that row and the save would insert a second row with the same Id
-                if (!record[SOUP_ENTRY_ID] && ![batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
-                    NSNumber *holder = rowHoldingId(transaction, batch.soupName, record[@"Id"]);
-                    if (holder) {
-                        NSDictionary *holderRow = [transaction retrieveEntries:@[holder] fromSoup:batch.soupName error:&blockError].firstObject;
-                        if (blockError) {
-                            [transaction failWithError:blockError];
-                            return;
-                        }
-                        id incomingKey = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
-                        id holderKey = [SFJsonUtils projectIntoJson:holderRow path:batch.idFieldName];
-                        if (incomingKey && ![incomingKey isEqual:holderKey]) {
-                            if (![self clearStaleKeyOfOtherRowForRecord:record holder:holder batch:batch checkQueue:queueExists transaction:transaction error:&blockError]) {
-                                if (blockError) {
-                                    [transaction failWithError:blockError];
-                                    return;
-                                }
-                                noteUnsaved(record);
-                                continue;
-                            }
-                            NSMutableDictionary *byHolder = [record mutableCopy];
-                            byHolder[SOUP_ENTRY_ID] = holder;
-                            record = byHolder;
-                        }
-                    }
-                }
-                // Keyed by Id, and the row holds the other form of it (15 / 18 characters): it is the same record, the save replaces that row (and its entries)
-                if (!record[SOUP_ENTRY_ID] && [batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]]) {
-                    NSString *otherForm = otherFormOfId(record[@"Id"]);
-                    if (otherForm && ![transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:nil]) {
-                        NSNumber *otherRow = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:otherForm error:nil];
-                        if (otherRow) {
-                            NSMutableDictionary *byOtherForm = [record mutableCopy];
-                            byOtherForm[SOUP_ENTRY_ID] = otherRow;
-                            record = byOtherForm;
-                        }
-                    }
-                }
-                // Leave-if-changed: the row that the save replaces is read here, with its flags (the indexes of the flags can miss it: a boolean in
-                // an integer index) and the queue
-                if (skipIds && ![self overridesIdsToSkip]) {
-                    NSNumber *existingId = record[SOUP_ENTRY_ID];
-                    id existingKey = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
-                    if (!existingId && [existingKey isKindOfClass:[NSString class]]) {
-                        existingId = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:batch.idFieldName fieldValue:existingKey error:nil];
-                    }
-                    NSDictionary *existingRow = existingId ? [transaction retrieveEntries:@[existingId] fromSoup:batch.soupName error:&blockError].firstObject : nil;
-                    if (blockError) {
-                        [transaction failWithError:blockError];
-                        return;
-                    }
-                    if (existingRow && rowIsDirty(existingRow, batch.soupName, queueExists, transaction)) {
-                        continue; // dirty: record and queue entries stay as they are
-                    }
-                }
+            for (NSDictionary *record in preparedBatches[i]) {
                 id skipValue = batch.skipFieldName ? [SFJsonUtils projectIntoJson:record path:batch.skipFieldName] : nil;
-                NSString *skipOtherForm = [skipValue isKindOfClass:[NSString class]] ? otherFormOfId(skipValue) : nil;
-                if (skipValue && ([idsToSkip containsObject:skipValue] || (skipOtherForm && [idsToSkip containsObject:skipOtherForm]))) {
+                if (skipValue && [idsToSkip containsObject:skipValue]) {
                     continue; // dirty: record and queue entries stay as they are
-                }
-                // A target overriding getIdsToSkip answers with record ids: the incoming Id is compared too when the save goes by another key
-                if (batch.skipFieldName && ![batch.skipFieldName isEqualToString:@"Id"] && [self overridesIdsToSkip] && [record[@"Id"] isKindOfClass:[NSString class]] && [idsToSkip containsObject:record[@"Id"]]) {
-                    continue;
                 }
                 // A record addressed by its soup entry id replaces that row, whatever its incoming id: the row is the one to check
                 // (not when the target overrides getIdsToSkip: its answer is used as it is)
@@ -592,11 +402,6 @@ static NSMutableDictionary *dictionaryWithoutPath(NSDictionary *object, NSArray<
                     }
                     if (queueId) {
                         [idsToDrop addObject:queueId];
-                        // The entries of the record are those under any form of its Id
-                        NSString *incomingId = record[@"Id"];
-                        if ([incomingId isKindOfClass:[NSString class]] && ![incomingId isEqualToString:queueId] && [otherFormOfId(incomingId) isEqualToString:queueId]) {
-                            [idsToDrop addObject:incomingId];
-                        }
                         // The replaced row is a local one (a create that was not sent): its entries go, and what the other entries
                         // reference by its local id follows the saved record
                         id savedId = record[@"Id"];
@@ -625,7 +430,7 @@ static NSMutableDictionary *dictionaryWithoutPath(NSDictionary *object, NSArray<
                 [transaction failWithError:blockError];
                 return;
             }
-            if (remaps.count > 0 && ![SFSDKSyncQueue remapReferencesInTransaction:transaction idMap:remaps idSoups:idSoups replacedIn:batch.soupName error:&blockError]) {
+            if (remaps.count > 0 && queueExists && ![SFSDKSyncQueue remapReferencesInTransaction:transaction idMap:remaps idSoups:idSoups replacedIn:batch.soupName error:&blockError]) {
                 [transaction failWithError:blockError];
                 return;
             }
@@ -633,11 +438,6 @@ static NSMutableDictionary *dictionaryWithoutPath(NSDictionary *object, NSArray<
     } error:&transactionError];
     if (!committed && error) {
         *error = transactionError ?: blockError;
-    }
-    if (committed && unsavedMin >= 0) {
-        @synchronized (self) {
-            if (!self.unsavedMinTimeStamp || self.unsavedMinTimeStamp.longLongValue > unsavedMin) self.unsavedMinTimeStamp = @(unsavedMin);
-        }
     }
     return committed;
 }

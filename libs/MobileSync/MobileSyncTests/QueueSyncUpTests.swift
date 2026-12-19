@@ -3057,16 +3057,14 @@ class QueueSyncUpTests: XCTestCase {
         try seedServerRecord(QueueSyncUpTests.contacts, id: "con1", type: "Contact", fields: ["LastName": "c"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "con1", changes: ["AccountId": "acc1"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Phone": "p3"])
         RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
 
         let sync = try runQueueSync(options: recreateOptions())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["PATCH Account/acc1", "RECREATE Account", "PATCH Contact/con1", "PATCH Account/srv_1"])
-        XCTAssertEqual(RecordingQueueTarget.calls[1].fields, ["Name": "a1", "Phone": "p3", "ExtId__c": "x"] as NSDictionary, "only listed fields present in the record, no Id, attributes or flags")
+        XCTAssertEqual(labels(), ["PATCH Account/acc1", "RECREATE Account", "PATCH Contact/con1"])
+        XCTAssertEqual(RecordingQueueTarget.calls[1].fields, ["Name": "a1", "Phone": "p", "ExtId__c": "x"] as NSDictionary, "only listed fields present in the record, no Id, attributes or flags")
         XCTAssertEqual(RecordingQueueTarget.calls[2].fields["AccountId"] as? String, "srv_1")
-        XCTAssertEqual(RecordingQueueTarget.calls[3].fields, ["Phone": "p3"])
         XCTAssertNil(try record(QueueSyncUpTests.accounts, "acc1"))
         let created = try record(QueueSyncUpTests.accounts, "srv_1")
         XCTAssertEqual(created?["Name"] as? String, "a1")
@@ -3090,24 +3088,6 @@ class QueueSyncUpTests: XCTestCase {
         _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name", "ParentId__c"]))
 
         XCTAssertFalse(labels().contains("RECREATE Account"), "a reference to a record with a parked entry is neither sent nor left out: \(labels())")
-        XCTAssertTrue(try queueEntries().contains { $0["recordId"] as? String == "acc1" && status($0) == "PARKED" })
-    }
-
-    func test_given404OnRename_whenCachedReferenceIsEighteenCharFormOfParkedFifteenCharId_thenUpdateParkedAndNotRecreated() throws {
-        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
-        try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000001", type: "Account", fields: ["Name": "b"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001000000000001", changes: ["Name": "b1"])
-        let parked = try queueEntries().compactMap { $0[SmartStore.soupEntryId] as? NSNumber }
-        try store.performTransaction { transaction in
-            do { try SyncQueue.park(entryIds: parked, in: transaction) } catch { transaction.fail(with: error as NSError) }
-        }
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ParentId__c": "001000000000001AAA"])
-        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
-
-        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name", "ParentId__c"]))
-
-        XCTAssertFalse(labels().contains("RECREATE Account"), "the ids are compared in their 15-character form: \(labels())")
         XCTAssertTrue(try queueEntries().contains { $0["recordId"] as? String == "acc1" && status($0) == "PARKED" })
     }
 
@@ -3377,21 +3357,6 @@ class QueueSyncUpTests: XCTestCase {
 
         XCTAssertEqual(sync.status, .done, "\(labels())")
         XCTAssertTrue(labels().contains("PATCH Account/acc2"), "\(labels())")
-    }
-
-    func test_given404OnTwoRecords_whenSecondUsesFirstOldIdAsExternalKey_thenRecreateKeepsTheKeyUnmapped() throws {
-        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
-        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "b", "ExtId__c": "acc1"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "b1"])
-        RecordingQueueTarget.responder = { call in
-            return call.label.hasPrefix("PATCH Account/") ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
-        }
-
-        _ = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c"]))
-
-        let second = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.label == "RECREATE Account" && $0.fields["Name"] as? String == "b1" }, "\(labels())")
-        XCTAssertEqual(second.fields["ExtId__c"] as? String, "acc1", "the external id is a key, not a reference: the id map does not rewrite it")
     }
 
     func test_given404OnUpdate_whenQueuedChangeWasRemappedBySyncDownButRowStillHoldsLocalId_thenRecreateUsesTheEntrysCurrentValue() throws {
@@ -3800,22 +3765,6 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(RecordingQueueTarget.calls[3].fields["ExtId__c"] as? String, "srv_1", "a reference to a record re-created in this run carries its new id")
     }
 
-    func test_given404OnUpdateOfEighteenCharacterId_whenLaterUpdateReferencesItByFifteenCharacterForm_thenReferenceCarriesNewId() throws {
-        try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000001AAA", type: "Account", fields: ["Name": "a"])
-        try seedServerRecord(QueueSyncUpTests.contacts, id: "003000000000001AAA", type: "Contact", fields: ["Name": "c", "ExtId__c": "001000000000001"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001000000000001AAA", changes: ["Name": "a1"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "003000000000001AAA", changes: ["Name": "c1"])
-        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
-
-        let sync = try runQueueSync(options: recreateOptions())
-
-        XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels().first, "PATCH Account/001000000000001AAA")
-        let contactCalls = RecordingQueueTarget.calls.filter { $0.method == "RECREATE" && $0.label.contains("Contact") }
-        XCTAssertFalse(contactCalls.isEmpty)
-        XCTAssertEqual(contactCalls.last?.fields["ExtId__c"] as? String, "srv_1", "a reference by the other 15/18 form carries the new id")
-    }
-
     func test_given404OnUpdateAndRowRemovedWhileInFlight_whenSynced_thenNoRecreateSentAndEntryParked() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
@@ -3854,7 +3803,6 @@ class QueueSyncUpTests: XCTestCase {
     func test_given404OnUpdateAndRejectedRecreate_whenSynced_thenParkedLikeAnyRejection() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a2"])
         RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.notFound()) : .failure(self.restError(400, ["error": "create rejected"])) }
 
         let sync = try runQueueSync(options: recreateOptions())
@@ -3862,12 +3810,12 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(labels(), ["PATCH Account/acc1", "RECREATE Account"])
         let entries = try queueEntries()
-        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED"])
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED"])
         XCTAssertEqual(entries[0]["attempts"] as? Int, 1)
         XCTAssertNotNil(try record(QueueSyncUpTests.accounts, "acc1"), "the record keeps its id")
     }
 
-    func test_given404OnUpdateThenDeleteOfSameRecord_whenRecreated_thenDeleteTargetsNewId() throws {
+    func test_given404OnUpdateAndAnotherPendingEntryOfRecord_whenOverwrite_thenNotRecreatedAndParked() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
         try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: "acc1")
@@ -3876,9 +3824,10 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(options: recreateOptions())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["PATCH Account/acc1", "RECREATE Account", "DELETE Account/srv_1"])
-        XCTAssertEqual(try queueEntries().count, 0)
-        XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).count, 0)
+        XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED"])
+        XCTAssertTrue("\(entries[0]["lastError"] ?? "")".contains("other queue entries"), "\(entries[0])")
     }
 
     func test_given404OnUpdateWithStopPolicy_whenLeaveIfChanged_thenParkedAndSyncDone() throws {
