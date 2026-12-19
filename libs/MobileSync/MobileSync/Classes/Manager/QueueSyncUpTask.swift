@@ -523,14 +523,21 @@ public class QueueSyncUpTask: SFSyncTask {
         guard let newId = response?[kCreatedId] as? String, QueueSyncUpTarget.isNonBlank(newId) else {
             return .unexpected(QueueSyncUpTarget.recordError("The server did not return the id of the re-created record"))
         }
+        var dropped = false
         do {
             try transact { transaction in
+                // A sync down may have saved the record, and dropped the entry, while the POST was in flight: the edits queued since target
+                // the row as it is now, and must not follow the new id (the POSTed record is orphaned: a known limitation)
+                guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else {
+                    dropped = true
+                    return
+                }
                 try completeCreate(transaction, entry, serverId: newId)
             }
         } catch {
             return .storeFailure(error as NSError)
         }
-        idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = newId
+        if !dropped { idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = newId }
         return .done
     }
 

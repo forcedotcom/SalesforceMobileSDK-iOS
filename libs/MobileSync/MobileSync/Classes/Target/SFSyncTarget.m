@@ -369,6 +369,14 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                 if (skipValue && [idsToSkip containsObject:skipValue]) {
                     continue; // dirty: record and queue entries stay as they are
                 }
+                // A record addressed by its soup entry id replaces that row, whatever its incoming id: the row is the one to check
+                if (batch.skipFieldName && idsToSkip.count > 0 && record[SOUP_ENTRY_ID]) {
+                    NSDictionary *existing = [transaction retrieveEntries:@[record[SOUP_ENTRY_ID]] fromSoup:batch.soupName error:&blockError].firstObject;
+                    id existingSkipValue = existing ? [SFJsonUtils projectIntoJson:existing path:batch.skipFieldName] : nil;
+                    if (existingSkipValue && [idsToSkip containsObject:existingSkipValue]) {
+                        continue;
+                    }
+                }
                 // Read before the save: the row that the save replaces
                 if (drop) {
                     NSString *queueId = [self queueIdOfReplacedRowForRecord:record batch:batch transaction:transaction error:&blockError];

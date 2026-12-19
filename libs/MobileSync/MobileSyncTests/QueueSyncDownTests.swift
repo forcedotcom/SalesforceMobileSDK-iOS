@@ -850,6 +850,18 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0, "the entries of the row that was replaced go with it")
     }
 
+    func test_givenDirtyLocalCreateAddressedBySoupEntryIdWithServerId_whenSyncDownLeaveIfChanged_thenRowAndEntryKept() throws {
+        let created = try syncManager.createLocal(soupName: QueueSyncDownTests.accounts, record: ["Name": "local", "attributes": ["type": "Account"]])
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        let soupEntryId = try XCTUnwrap(try allRecords(QueueSyncDownTests.accounts).first { $0["Id"] as? String == localId }?[SmartStore.soupEntryId] as? NSNumber)
+        let page: [[String: Any]] = [["Id": "001S", "Name": "server", "attributes": ["type": "Account"], SmartStore.soupEntryId: soupEntryId]]
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [page]), mergeMode: .leaveIfChanged)
+
+        XCTAssertNotNil(try record(QueueSyncDownTests.accounts, localId), "the dirty local row is left as it is")
+        XCTAssertEqual(try queueEntries().count, 1, "its queued create stays")
+    }
+
     func test_givenCreateWithLocalIdInExternalIdField_whenSyncDownReplacesThatLocalRow_thenCreateStaysPlain() throws {
         let indices = ["Id", "MyKey", "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
         try store.registerSoup(withName: "keyed", withIndices: indices)

@@ -3210,6 +3210,56 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
     }
 
+    func test_given404OnTheOnlyEntryAssigningExternalId_whenOverwrite_thenNotRecreatedWithThatKey() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ExtId__c": "X"])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c"]))
+
+        XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
+    }
+
+    func test_givenRecreateInFlightAndEntryDroppedBySyncDown_whenRecreateSucceeds_thenNewEditNotRetargeted() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.method == "RECREATE" else { return }
+            // An OVERWRITE sync down saved the old row while the POST was in flight (dropping the update), then the app edited it again
+            try? store.performTransaction { transaction in
+                do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: ["acc1"]) } catch { transaction.fail(with: error as NSError) }
+            }
+            try? syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "edited"])
+        }
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name"]))
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first?["recordId"] as? String, "acc1", "the new edit still targets the row it was queued for")
+    }
+
+    func test_givenUpdateDroppedWhileInFlight_whenItsPatchIsRejected_thenReplayGoesOnWithOtherEntries() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "b"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "y"])
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.label == "PATCH Account/acc1" else { return }
+            try? store.performTransaction { transaction in
+                do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: ["acc1"]) } catch { transaction.fail(with: error as NSError) }
+            }
+        }
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(labels().contains("PATCH Account/acc2"), "\(labels())")
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
     func test_given404OnUpdateWhoseEntryWasDroppedMeanwhile_whenRecoveryStarts_thenNothingRecreated() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])

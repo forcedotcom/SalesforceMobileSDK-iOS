@@ -212,8 +212,9 @@ public final class SyncQueue: NSObject {
     /// Removes all the entries (any status) of the given records of a soup, inside the transaction of the caller.
     /// Called by the sync down save paths in the same transaction as the save of the records, so that the queue and the
     /// soup stay consistent (the sync down overwrote the local edits): either both are committed or none is.
-    /// Entries are matched on the soup name and the record id; a CREATE entry keeps its local id until it succeeds, so
-    /// it is never matched. The caller checks `hasQueue(in:ids:)` first.
+    /// Entries are matched on the soup name and the record id, whatever their kind: a CREATE entry (whose record id is a local id) is
+    /// matched when the ids include that local id, as the sync down save does for the row it replaces by custom key (the unsent create
+    /// goes with its row). The caller checks `hasQueue(in:ids:)` first.
     /// - Parameters:
     ///   - transaction: the transaction of the save
     ///   - soupName: the soup the records were saved in
