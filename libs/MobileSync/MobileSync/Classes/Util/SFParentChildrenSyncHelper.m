@@ -24,6 +24,7 @@
 
 #import "SFSyncTarget+Internal.h"
 #import "SFParentChildrenSyncHelper.h"
+#import <SalesforceSDKCommon/SFJsonUtils.h>
 #import <SmartStore/SFSmartStore.h>
 #import <SmartStore/SFQuerySpec.h>
 #import <SalesforceSDKCore/SFSDKAppFeatureMarkers.h>
@@ -84,6 +85,10 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
 }
 
 + (void)saveRecordTreesToLocalStore:(SFMobileSyncSyncManager *)syncManager target:(SFSyncTarget *)target parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo recordTrees:(NSArray *)recordTrees syncId:(NSNumber *)syncId {
+    [self saveRecordTreesToLocalStore:syncManager target:target parentInfo:parentInfo childrenInfo:childrenInfo recordTrees:recordTrees syncId:syncId mergeMode:SFSyncStateMergeModeOverwrite];
+}
+
++ (void)saveRecordTreesToLocalStore:(SFMobileSyncSyncManager *)syncManager target:(SFSyncTarget *)target parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo recordTrees:(NSArray *)recordTrees syncId:(NSNumber *)syncId mergeMode:(SFSyncStateMergeMode)mergeMode {
     NSMutableArray * parentRecords = [NSMutableArray new];
     NSMutableArray * childrenRecords = [NSMutableArray new];
     for (NSDictionary * recordTree  in recordTrees) {
@@ -105,11 +110,39 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
         }
     }
 
-    // Saving parents
-    [target saveInLocalStore:syncManager soupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName syncId:syncId lastError:nil cleanFirst:YES];
-    
-    // Saving children
-    [target saveInLocalStore:syncManager soupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName syncId:syncId lastError:nil cleanFirst:YES];
+    // Saving parents and children in one transaction: a tree is saved whole or not at all. With leave-if-changed the ids of the
+    // parents to skip (parent or one of its children dirty) are read in that transaction; the children follow their parent.
+    SFSyncSkipIdsBlock baseSkipIds = [target skipIdsBlockForMergeMode:mergeMode syncManager:syncManager soupName:parentInfo.soupName];
+    // A child that is dirty by its own row also protects the incoming tree that contains it: the dirty-tree query associates the child with
+    // the parent of its local row, which is another one when the child was moved
+    SFSyncSkipIdsBlock skipIds = baseSkipIds ? ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
+        NSSet *ids = baseSkipIds(transaction, error);
+        if (!ids) return nil;
+        NSMutableSet *dirtyChildIds = [NSMutableSet new];
+        NSString *smartSql = [NSString stringWithFormat:@"SELECT {%@:%@} FROM {%@} WHERE {%@:%@} = 1", childrenInfo.soupName, childrenInfo.idFieldName, childrenInfo.soupName, childrenInfo.soupName, kSyncTargetLocal];
+        SFQuerySpec *querySpec = [SFQuerySpec newSmartQuerySpec:smartSql withPageSize:1000];
+        for (NSUInteger page = 0; ; page++) {
+            NSArray *rows = [transaction queryWithQuerySpec:querySpec pageIndex:page whereArgs:nil error:error];
+            if (!rows) return nil;
+            for (NSArray *row in rows) { id childKey = row.firstObject; if (childKey && ![childKey isKindOfClass:[NSNull class]]) [dirtyChildIds addObject:childKey]; } // a dirty child without the custom key reads as NULL
+            if (rows.count < 1000) break;
+        }
+        if (dirtyChildIds.count == 0) return ids;
+        NSMutableSet *result = [ids mutableCopy];
+        for (NSDictionary *tree in recordTrees) {
+            for (NSDictionary *child in tree[childrenInfo.sobjectTypePlural] ?: @[]) {
+                id childId = [SFJsonUtils projectIntoJson:child path:childrenInfo.idFieldName];
+                if (childId && [dirtyChildIds containsObject:childId]) {
+                    id parentId = tree[parentInfo.idFieldName];
+                    if (parentId) [result addObject:parentId];
+                }
+            }
+        }
+        return result;
+    } : nil;
+    SFSyncSaveBatch *parents = [SFSyncSaveBatch batchWithSoupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName skipFieldName:skipIds ? parentInfo.idFieldName : nil];
+    SFSyncSaveBatch *children = [SFSyncSaveBatch batchWithSoupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName skipFieldName:skipIds ? childrenInfo.parentIdFieldName : nil];
+    [target saveInLocalStore:syncManager batches:@[parents, children] syncId:syncId cleanFirst:YES dropQueueEntries:YES skipIds:skipIds];
 }
 
 + (NSArray<NSMutableDictionary*> *)getMutableChildrenFromLocalStore:(SFSmartStore *)store parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo parent:(NSDictionary *)parent {

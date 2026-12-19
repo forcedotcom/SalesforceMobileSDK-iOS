@@ -148,6 +148,19 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
         }
     }
     
+    // The in-transaction variant is not overridden: it reads the dirty records of the soup being saved only, so that a clean
+    // record of a soup is not skipped because a dirty record of another soup has the same key.
+
+    /// The ids that `getIdsToSkip` returns when it is not overridden further (the union across the soups). The save
+    /// subtracts them from the ids of a subclass override, which leaves the ids that the subclass adds.
+    @objc(briefcaseDefaultIdsToSkip:)
+    func briefcaseDefaultIdsToSkip(_ syncManager: SyncManager) -> NSOrderedSet {
+        let ids = infosMap.values.flatMap { info in
+            return super.getIdsToSkip(syncManager, soupName: info.soupName)
+        }
+        return NSOrderedSet(array: ids)
+    }
+
     override public func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
         let ids = infosMap.values.flatMap { info in
             return super.getIdsToSkip(syncManager, soupName: info.soupName)
@@ -318,7 +331,7 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
         }
     }
 
-    // Overriding because records could be in different soups
+    // Overriding because records could be in different soups (the merge mode of the sync down is applied by the super implementation)
     override public func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
         guard let records = records as? [[String: Any]] else { return }
         

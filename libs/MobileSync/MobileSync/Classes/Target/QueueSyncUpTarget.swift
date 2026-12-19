@@ -45,6 +45,8 @@ struct QueueEntry {
     let impreciseFields: [String]
     /// The external id value was a local id when written (see `SyncQueue.plainCreateField`)
     let plainCreate: Bool
+    /// `changes` fields that held a local id replaced by a sync down (see `SyncQueue.localIdFieldsField`)
+    let localIdFields: [String]
 
     init?(_ raw: [String: Any]) {
         guard let entryId = raw[SmartStore.soupEntryId] as? NSNumber,
@@ -65,20 +67,40 @@ struct QueueEntry {
         self.parentRef = raw[SyncQueue.parentRefField] as? String
         self.impreciseFields = raw[SyncQueue.impreciseFieldsField] as? [String] ?? []
         self.plainCreate = raw[SyncQueue.plainCreateField] as? Bool ?? false
+        self.localIdFields = raw[SyncQueue.localIdFieldsField] as? [String] ?? []
     }
+}
+
+/// What the replay does with an entry that the server rejected for a record-level (permanent) reason.
+public enum QueuePermanentErrorPolicy: String {
+    /// The entry and its dependants are parked (`status = PARKED`) and the replay goes on with the rest.
+    case park = "PARK"
+    /// The replay stops at the entry: the sync fails and the entry stays `PENDING` at the head of the queue.
+    case stop = "STOP"
 }
 
 /// A sync-up target that replays the entries of the sync-up queue (`mobilesync_queue`) in `sequence` order,
 /// one at a time, building each request from the entry (not from the dirty flags of the record).
 ///
 /// Use it with `SyncManager.syncUp` and `soupName` set to `SyncQueue.soupName`; the record soup of each entry
-/// is the one named by the entry. `fieldlist`, `createFieldlist`, `updateFieldlist` and `mergeMode` of the sync
-/// are ignored (the changes recorded in the entry decide what is sent); `externalIdFieldName` is honored for
-/// creates. Syncs are replayed by `QueueSyncUpTask`, which `SyncManager` picks for this target.
+/// is the one named by the entry. `createFieldlist` and `updateFieldlist` are ignored (the changes recorded in the
+/// entry decide what is sent); `fieldlist` and `mergeMode` of the sync are read only by the 404-on-update recovery
+/// of an UPDATE; `externalIdFieldName` is honored for creates. Syncs are replayed by `QueueSyncUpTask`, which `SyncManager` picks for this target.
 ///
 /// A record soup must use either the queue or flag-based sync up, never both.
 @objc(SFQueueSyncUpTarget)
 public class QueueSyncUpTarget: SyncUpTarget {
+
+    /// JSON keys of the options.
+    private static let onPermanentErrorKey = "onPermanentError"
+    private static let maxAttemptsKey = "maxAttempts"
+
+    /// What to do with a permanently rejected entry (default `.park`). Persisted with the target.
+    public var onPermanentError: QueuePermanentErrorPolicy = .park
+
+    /// An entry whose `attempts` reaches this value is parked (after a transport or a permanent error).
+    /// `0` (default) means never. Persisted with the target.
+    public var maxAttempts: Int = 0
 
     override public class func build(dict: [AnyHashable: Any]?) -> Self {
         return self.init(dict: dict ?? Dictionary())
@@ -88,9 +110,37 @@ public class QueueSyncUpTarget: SyncUpTarget {
         super.init(createFieldlist: nil, updateFieldlist: nil)
     }
 
-    /// Construct the target from json.
+    /// - Parameters:
+    ///   - onPermanentError: what to do with a permanently rejected entry
+    ///   - maxAttempts: attempts after which an entry is parked, `0` for never
+    /// - Throws: if `maxAttempts` is negative
+    public convenience init(onPermanentError: QueuePermanentErrorPolicy = .park, maxAttempts: Int = 0) throws {
+        guard maxAttempts >= 0 else {
+            throw QueueSyncUpTarget.recordError("maxAttempts must not be negative")
+        }
+        self.init()
+        self.onPermanentError = onPermanentError
+        self.maxAttempts = maxAttempts
+    }
+
+    /// Construct the target from json. Missing option keys mean the defaults; invalid values (unknown policy, negative
+    /// or non-numeric `maxAttempts`) are replaced by the defaults, with a warning, so that a persisted sync always loads.
     override required public init(dict: [AnyHashable: Any]) {
         super.init(dict: dict)
+        if let raw = dict[QueueSyncUpTarget.onPermanentErrorKey] {
+            if let name = raw as? String, let policy = QueuePermanentErrorPolicy(rawValue: name) {
+                onPermanentError = policy
+            } else {
+                MobileSyncLogger.default.w(QueueSyncUpTarget.self, message: "Invalid onPermanentError in the persisted target: using PARK")
+            }
+        }
+        if let raw = dict[QueueSyncUpTarget.maxAttemptsKey] {
+            if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.intValue >= 0, number.doubleValue == Double(number.intValue) {
+                maxAttempts = number.intValue
+            } else {
+                MobileSyncLogger.default.w(QueueSyncUpTarget.self, message: "Invalid maxAttempts in the persisted target: using 0")
+            }
+        }
         // The inherited lists would replace the fieldlist of every request (and cut the changes of an entry): the queue
         // never keeps them, whatever the dict says. The properties are read-only, hence KVC.
         setValue(nil, forKey: "createFieldlist")
@@ -104,6 +154,8 @@ public class QueueSyncUpTarget: SyncUpTarget {
         let dict = super.asDict()
         dict.removeObject(forKey: "createFieldlist")
         dict.removeObject(forKey: "updateFieldlist")
+        dict[QueueSyncUpTarget.onPermanentErrorKey] = onPermanentError.rawValue
+        dict[QueueSyncUpTarget.maxAttemptsKey] = maxAttempts
         return dict
     }
 
@@ -182,6 +234,21 @@ public class QueueSyncUpTarget: SyncUpTarget {
         }
     }
 
+    /// Plain `POST /sobjects/<type>` with the given fields (no upsert whatever the external id field is): used to re-create
+    /// a record that a `404` on an update says is gone.
+    @objc(recreateOnServer:fields:completionBlock:failBlock:)
+    func recreateOnServer(_ objectType: String,
+                          fields: NSDictionary,
+                          completionBlock: @escaping ([AnyHashable: Any]?) -> Void,
+                          failBlock: @escaping (NSError?) -> Void) {
+        let request = RestClient.shared.requestForCreate(withObjectType: objectType, fields: fields as? [String: Any] ?? [:], apiVersion: nil)
+        NetworkUtils.sendRequest(withMobileSyncUserAgent: request) { _, error, _ in
+            failBlock(error as NSError?)
+        } successBlock: { response, _ in
+            completionBlock(response as? [AnyHashable: Any])
+        }
+    }
+
     /// Same request as the one of `SyncUpTarget` for an upsert, with the external id value encoded in the path.
     @objc(upsertOnServer:fields:externalId:completionBlock:failBlock:)
     func upsertOnServer(_ objectType: String,
@@ -240,7 +307,7 @@ public class QueueSyncUpTarget: SyncUpTarget {
     /// The one validation of the external id value of a create. It decides the request, the body, the id lookup,
     /// the destination lookup, the cache key and the deferral.
     func externalIdValue(of entry: QueueEntry) -> ExternalIdValue {
-        guard !entry.plainCreate, let field = upsertField(of: entry), let value = entry.changes[field], !(value is NSNull) else { return .none }
+        guard !isPlainCreate(entry), let field = upsertField(of: entry), let value = entry.changes[field], !(value is NSNull) else { return .none }
         if let string = value as? String {
             return QueueSyncUpTarget.isNonBlank(string) && !SyncTarget.isLocalId(string) ? .key(string) : .none
         }
@@ -315,6 +382,13 @@ public class QueueSyncUpTarget: SyncUpTarget {
         return field
     }
 
+    /// Whether the create must be a plain POST: its external id held a local id that was replaced (by the id of a record created or saved by a sync down).
+    func isPlainCreate(_ entry: QueueEntry) -> Bool {
+        if entry.plainCreate { return true }
+        guard let field = value(forKey: "externalIdFieldName") as? String, !field.isEmpty else { return false }
+        return entry.localIdFields.contains(field)
+    }
+
     /// The external id field if `entry` is a create sent as an upsert.
     func upsertField(of entry: QueueEntry) -> String? {
         guard entry.kind == .create,
@@ -358,6 +432,32 @@ public class QueueSyncUpTarget: SyncUpTarget {
         return error.domain == restErrorDomain && error.code == 404
     }
 
+    /// Whether the server answered `404` with the error code `NOT_FOUND` or `ENTITY_IS_DELETED`: the record no longer exists
+    /// (a bare 404 can also be an unknown or inaccessible object type).
+    static func isRecordGone(_ error: NSError) -> Bool {
+        guard isNotFound(error) else { return false }
+        return errorCodes(in: error.userInfo).contains { $0 == "NOT_FOUND" || $0 == "ENTITY_IS_DELETED" }
+    }
+
+    /// The values of the `errorCode` fields of an error body (the REST error body is an array of `{errorCode, message}`).
+    private static func errorCodes(in value: Any) -> [String] {
+        if let dictionary = value as? [AnyHashable: Any] {
+            var codes: [String] = []
+            for (key, nested) in dictionary {
+                if key as? String == "errorCode", let code = nested as? String {
+                    codes.append(code)
+                } else {
+                    codes.append(contentsOf: errorCodes(in: nested))
+                }
+            }
+            return codes
+        }
+        if let array = value as? [Any] {
+            return array.flatMap { errorCodes(in: $0) }
+        }
+        return []
+    }
+
     /// The error of a failed request as JSON-compatible data: the parsed error body (`userInfo`) or the message.
     static func lastError(_ error: NSError) -> [String: Any] {
         var result = jsonSafe(error.userInfo) as? [String: Any] ?? [:]
@@ -390,7 +490,7 @@ public class QueueSyncUpTarget: SyncUpTarget {
 
     // MARK: Temp-id remapping
 
-    /// Applies the `localId -> serverId` map to an entry: `recordId`, `parentRef` and the top-level string values of
+    /// Applies the `oldId -> newId` map (local ids of replayed creates, or the old server id of a re-created record) to an entry: `recordId`, `parentRef` and the top-level string values of
     /// `changes` that are exactly a known local id. Unknown local ids are left as they are.
     /// - Returns: the new raw entry, or nil if nothing changes.
     static func remapped(_ raw: [String: Any], using idMap: [String: String]) -> [String: Any]? {
@@ -399,21 +499,22 @@ public class QueueSyncUpTarget: SyncUpTarget {
 
     /// Same as `remapped(_:using:)` with two maps: `own` applies to the entry's own `recordId` (the replayed create lives
     /// in the soup of the entry only), `refs` to `parentRef` and `changes` values (local ids are unique store-wide).
-    static func remapped(_ raw: [String: Any], own: [String: String], refs: [String: String]) -> [String: Any]? {
+    /// `keepField` names a `changes` field that is left as it is (the external id field of a create: see `QueueSyncUpTask`).
+    static func remapped(_ raw: [String: Any], own: [String: String], refs: [String: String], keepField: String? = nil) -> [String: Any]? {
         guard !own.isEmpty || !refs.isEmpty else { return nil }
         var result = raw
         var changed = false
-        if let value = raw[SyncQueue.recordIdField] as? String, SyncTarget.isLocalId(value), let serverId = own[value] {
+        if let value = raw[SyncQueue.recordIdField] as? String, let serverId = own[value] {
             result[SyncQueue.recordIdField] = serverId
             changed = true
         }
-        if let value = raw[SyncQueue.parentRefField] as? String, SyncTarget.isLocalId(value), let serverId = refs[value] {
+        if let value = raw[SyncQueue.parentRefField] as? String, let serverId = refs[value] {
             result[SyncQueue.parentRefField] = serverId
             changed = true
         }
         if var changes = raw[SyncQueue.changesField] as? [String: Any] {
-            for (field, value) in changes {
-                if let string = value as? String, SyncTarget.isLocalId(string), let serverId = refs[string] {
+            for (field, value) in changes where field != keepField {
+                if let string = value as? String, let serverId = refs[string] {
                     changes[field] = serverId
                     changed = true
                 }
