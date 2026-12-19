@@ -317,7 +317,7 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Looks up the record that the upsert `entry` would update (once per object type, field and value in a run).
     /// A transport-class failure, or a 2xx answer without a usable id, fails the sync: `bump` says whether the entry gets
     /// its attempt (not when it already got one from the rejection that led here); `then` is not called.
-    private func lookupDestination(_ entry: QueueEntry, bump: Bool, then: @escaping (Destination) -> Void) {
+    private func lookupDestination(_ entry: QueueEntry, bump: Bool, beforeSend: Bool = false, then: @escaping (Destination) -> Void) {
         guard let target = queueTarget, let key = upsertKey(of: entry) else { return then(.notFound) }
         // The entry may have been discarded (a parked upsert) since the replay read it. Every outcome (cached answer, success,
         // inconclusive, record-level error, transport error) goes through `deliver`, which reads the entry again: for an entry
@@ -341,8 +341,9 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         if entryIsGone(entry) { forget(entry); return then(.notFound) }
         // The record never reached the server and a delete of it is queued: that delete drops the upsert, which then needs no destination
-        // (read now, not when the upsert was parked: the delete may have been queued since)
-        if SyncTarget.isLocalId(entry.recordId), pendingLocalDelete(of: entry) { return then(.notFound) }
+        // (read now, not when the upsert was parked: the delete may have been queued since). Not when the upsert is about to be sent
+        // (`beforeSend`): it is deferred if it lands on a blocked record, whatever follows it
+        if !beforeSend, SyncTarget.isLocalId(entry.recordId), pendingLocalDelete(of: entry) { return then(.notFound) }
         target.lookupIdOnServer(key.sobjectType, externalIdField: key.field, externalId: key.value, onComplete: { response in
             if let id = response?[kCreatedId] as? String, QueueSyncUpTarget.isNonBlank(id) {
                 deliver(.found(id), nil)
@@ -428,7 +429,7 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Resolves the destination of the upsert `entry` before it is sent while a block is active. Defers the entry if
     /// the destination is a blocked record (or if the answer is inconclusive), sends it otherwise.
     private func resolveUpsertDestination(_ entry: QueueEntry, type: String, next: Int) {
-        lookupDestination(entry, bump: true) { [self] destination in
+        lookupDestination(entry, bump: true, beforeSend: true) { [self] destination in
             // The lookup answered after a stop or a cancellation: no new request
             if shouldStop() { return }
             // The entry may be gone (removed with the dependants of a discarded entry): it is not sent from this copy
@@ -1372,7 +1373,6 @@ public class QueueSyncUpTask: SFSyncTask {
     private func dependants(of root: QueueEntry, sameDestination: Bool = false) throws -> [QueueEntry] {
         block(root)
         blockers.append(root)
-        guard let position = entryIds.firstIndex(of: root.entryId), position + 1 < entryIds.count else { return [] }
         // The dependants block each other (transitive) while the closure is computed, but the block of a dependant applies only
         // to the entries after it: the sets are restored, and each dependant joins the parked seeds that the replay activates
         // when it passes their sequence (an earlier independent entry of the same record must still be sent)
@@ -1385,10 +1385,13 @@ public class QueueSyncUpTask: SFSyncTask {
                 parkedSeeds.insert(child, at: at)
             }
         }
-        for entryId in entryIds[(position + 1)...] {
-            // An upsert create has a destination to look up before it is parked: the replay loop handles it, unless the sync ends here
-            // (no replay follows): every dependant of the root, by reference or by destination, is parked with it then
-            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry) == nil || sameDestination, isDeferred(loaded.entry) else { continue }
+        // The queue as it is now: an entry appended while the request was in flight depends on the root too
+        for entryId in try SyncQueue.entries(in: store).filter({ $0.status == SyncQueue.Status.pending.rawValue }).map({ $0.entryId }) {
+            guard let loaded = try load(entryId: entryId), loaded.entry.sequence > root.sequence else { continue }
+            // An upsert create of another destination has a destination to look up before it is parked: the replay loop handles it,
+            // unless the sync ends here (no replay follows): every dependant of the root, by reference or by destination, is parked
+            // with it then. One of the same key needs no lookup: its destination is the root's, which is blocked
+            guard upsertKey(of: loaded.entry).map({ sameDestination || blocks.upserts.contains($0.caseFolded) }) ?? true, isDeferred(loaded.entry) else { continue }
             block(loaded.entry)
             result.append(loaded.entry)
         }

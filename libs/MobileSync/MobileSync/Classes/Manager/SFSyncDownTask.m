@@ -50,6 +50,10 @@
         NSSet *legacyIds = [target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName];
         idsToSkip = [NSOrderedSet orderedSetWithSet:legacyIds];
         target.legacyIdsToSkipOfSync = legacyIds;
+    } else if (mergeMode == SFSyncStateMergeModeLeaveIfChanged && [target overridesLegacySave]) {
+        // A legacy saver writes to the store itself, so the check of the save transaction does not reach it: its pages are filtered
+        // with the default dirty ids read when the sync starts, as before the queue (a save that calls super is checked again in the transaction)
+        idsToSkip = [NSOrderedSet orderedSetWithSet:[target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName]];
     }
     
     SFSyncDownTargetFetchErrorBlock failBlock = ^(NSError *error) {
