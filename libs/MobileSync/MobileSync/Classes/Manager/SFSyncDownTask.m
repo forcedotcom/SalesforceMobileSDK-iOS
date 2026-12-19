@@ -40,8 +40,6 @@
     
     __block NSUInteger countFetched = 0;
     __block long long newMaxTimeStamp = sync.maxTimeStamp;
-    // A record left unsaved (its custom key is held by a row with a local change) must be fetched again by the next re-sync: the time stamp stays below it
-    __block long long unsavedCap = LLONG_MAX;
     __block NSOrderedSet* idsToSkip = nil;
     __block SFSyncDownTargetFetchCompleteBlock continueFetchBlockRecurse = ^(NSArray *records) {};
     
@@ -83,7 +81,6 @@
             // Save to smartstore.
             // The merge mode reaches the target's (possibly overridden) cleanAndSaveRecordsToLocalStore:...syncId: through the entry point below.
             // With leave-if-changed, the dirty records are evaluated again in the transaction of the save: the snapshot above does not see a record edited since
-            target.unsavedMinTimeStamp = nil;
             [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId mergeMode:mergeMode];
             if (target.saveError) {
                 // The save (and the removal of the queue entries) was rolled back: fail rather than report records as synced
@@ -93,11 +90,6 @@
             }
             long long maxTimeStampRecords = [target getLatestModificationTimeStamp:records];
             if (maxTimeStampRecords >= 0) newMaxTimeStamp = maxTimeStampRecords > newMaxTimeStamp ? maxTimeStampRecords : newMaxTimeStamp;
-            if (target.unsavedMinTimeStamp) {
-                long long below = target.unsavedMinTimeStamp.longLongValue - 1;
-                unsavedCap = below < unsavedCap ? below : unsavedCap;
-            }
-            if (newMaxTimeStamp > unsavedCap) newMaxTimeStamp = unsavedCap;
             countFetched += records.count;
             
             // Updating maxTimeStamp if records are ordered by latest modification or if we have seen them all

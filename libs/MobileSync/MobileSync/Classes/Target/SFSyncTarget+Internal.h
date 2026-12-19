@@ -84,10 +84,6 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 /// First failure of a save done by a sync down (the save and the removal of the queue entries are rolled back). Checked by the sync down task, which fails the sync.
 @property (nonatomic, strong, nullable) NSError *saveError;
 
-/// The earliest modification time (epoch ms) of the records that the last saves did not save because the row holding their custom key has a local change
-/// (nil if none). The sync down task resets it before a page and keeps the max time stamp of the sync below it, so that a later re-sync fetches those records again.
-@property (nonatomic, strong, nullable) NSNumber *unsavedMinTimeStamp;
-
 @end
 
 NS_ASSUME_NONNULL_END
