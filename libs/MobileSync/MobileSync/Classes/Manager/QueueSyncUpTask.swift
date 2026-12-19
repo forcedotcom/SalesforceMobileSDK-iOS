@@ -450,8 +450,8 @@ public class QueueSyncUpTask: SFSyncTask {
                 if let field = queueTarget?.externalIdFieldName(), !field.isEmpty {
                     laterExternalIdProblem = entries.contains { $0.sequence >= entry.sequence && $0.changes[field] != nil }
                 }
-                // Another entry of the record is parked or deferred (its fields are in the cached row but were not sent): the row is not what the server should get
-                if entries.contains(where: { $0.entryId != entry.entryId && ($0.status == SyncQueue.Status.parked.rawValue || ($0.kind != .delete && isDeferred($0))) }) {
+                // Another entry of the record is parked (its fields are in the cached row but were not sent): the row is not what the server should get
+                if entries.contains(where: { $0.entryId != entry.entryId && $0.status == SyncQueue.Status.parked.rawValue }) {
                     laterExternalIdProblem = true
                 }
                 guard let stored = try record(transaction, entry.soupName, entry.recordId) else { return }
@@ -470,7 +470,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         // The entry was dropped while the update was in flight (by a sync down): nothing is written
         if entryGone { return replay(from: next) }
-        // This entry or a later one assigns the external id (the cached row holds a value that is not validated yet), or another entry of the record is parked or deferred (its fields are in the cached row): nothing is posted from the row
+        // This entry or a later one assigns the external id (the cached row holds a value that is not validated yet), or another entry of the record is parked (its fields are in the cached row), or the external id has no canonical key to compare: nothing is posted from the row
         if laterExternalIdProblem {
             if parkDependant(entry) { replay(from: next) }
             return
@@ -485,6 +485,11 @@ public class QueueSyncUpTask: SFSyncTask {
         if shouldStop() { return }
         // The row holds (from an earlier edit, not from this entry) the key of an older upsert that is rejected or deferred: re-creating the record with that key would let
         // the upsert overwrite this edit once repaired. The entry waits behind it (and the re-create happens on a later run)
+        // A numeric external id that has no canonical key cannot be compared with the older upserts: park
+        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let number = fields[field] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), QueueSyncUpTarget.canonicalString(of: number) == nil {
+            if parkDependant(entry) { replay(from: next) }
+            return
+        }
         if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = fields[field], isBlockedUpsertKey(type: type, field: field, raw: raw) {
             if parkDependant(entry) { replay(from: next) }
             return
