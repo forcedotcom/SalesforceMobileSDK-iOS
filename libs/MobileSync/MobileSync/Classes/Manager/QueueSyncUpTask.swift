@@ -68,6 +68,8 @@ public class QueueSyncUpTask: SFSyncTask {
     private var conservativeTypes = Set<String>()
     /// Upserts (object type, external id field, value) of the blocked creates: they have no server id to compare.
     private var blockedUpserts = Set<UpsertKey>()
+    /// Creates that the failure being written marks accepted-unresolved (the marker is not stored yet when the dependants are computed)
+    private var acceptedAtThisFailure = Set<NSNumber>()
     /// Answers of the destination lookups of this run: a value is looked up once, until a write succeeds.
     private var destinations: [UpsertKey: Destination] = [:]
     /// Parked entries at the start of the run, in `sequence` order: each blocks the later entries from the moment the
@@ -638,7 +640,7 @@ public class QueueSyncUpTask: SFSyncTask {
         var found = false
         try? transact { transaction in
             found = try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
-                $0.kind == .create && $0.raw[SyncQueue.acceptedUnresolvedField] as? Bool == true
+                $0.kind == .create && ($0.raw[SyncQueue.acceptedUnresolvedField] as? Bool == true || acceptedAtThisFailure.contains($0.entryId))
             }
         }
         return found
@@ -1033,6 +1035,8 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// The record is cleaned only if no other entry for it remains: otherwise it stays dirty for the remaining entries.
     private func completeUpdate(_ transaction: SmartStore.Transaction, _ entry: QueueEntry) throws {
+        // The entry may have been dropped while the update was in flight (a sync down saved the record): the saved row is left as it is
+        guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return }
         try transaction.remove(entryIds: [entry.entryId], forSoupNamed: SyncQueue.soupName)
         guard var record = try record(transaction, entry.soupName, entry.recordId) else { return }
         settle(&record, pending: try pendingKinds(transaction, entry.soupName, entry.recordId))
@@ -1183,7 +1187,7 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private var maxAttempts: Int { return max(0, queueTarget?.maxAttempts ?? 0) }
 
-    /// The entries after `root` that the closure of the blocked sets reaches (upserts of another destination, which needs a lookup, and
+    /// The entries after `root` that the closure of the blocked sets reaches (upserts, whose destination needs a lookup, and
     /// the entries that depend on them are left to the loop, except when the sync ends: `sameDestination`).
     /// Roots are blocked first, then every later entry that is deferred joins the closure (transitive).
     private func dependants(of root: QueueEntry, sameDestination: Bool = false) throws -> [QueueEntry] {
@@ -1204,8 +1208,8 @@ public class QueueSyncUpTask: SFSyncTask {
         for entryId in entryIds[(position + 1)...] {
             // An upsert create has a destination to look up before it is parked: the replay loop handles it
             // An upsert create has a destination to look up before it is parked: the replay loop handles it, unless the sync ends here
-            // (no replay follows) and it is of the root's own destination: it is parked with the root then
-            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry).map({ sameDestination && blockedUpserts.contains($0.caseFolded) }) ?? true, isDeferred(loaded.entry) else { continue }
+            // (no replay follows): every dependant of the root, by reference or by destination, is parked with it then
+            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry) == nil || sameDestination, isDeferred(loaded.entry) else { continue }
             block(loaded.entry)
             result.append(loaded.entry)
         }
@@ -1233,6 +1237,8 @@ public class QueueSyncUpTask: SFSyncTask {
         let lastError = QueueSyncUpTarget.lastError(error)
         // The entry may be gone already (a sync down saved its record while the request was in flight): it blocks nothing then
         var children: [QueueEntry] = []
+        if acceptedUnresolved { acceptedAtThisFailure.insert(entry.entryId) }
+        defer { acceptedAtThisFailure.remove(entry.entryId) }
         if park {
             var exists = false
             try transact { transaction in

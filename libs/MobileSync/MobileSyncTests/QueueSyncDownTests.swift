@@ -159,6 +159,21 @@ final class EmptySkipBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
     override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet { return NSOrderedSet() }
 }
 
+/// The hook answers "ABC" and the app's save normalizes the incoming Id to "ABC" before calling super.
+final class NormalizingSkipSyncDownTarget: StubSyncDownTarget {
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
+        return NSOrderedSet(object: "ABC")
+    }
+    override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
+        let normalized = (records as? [[String: Any]] ?? []).map { record -> [String: Any] in
+            var copy = record
+            if let id = record["Id"] as? String { copy["Id"] = id.uppercased() }
+            return copy
+        }
+        super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: normalized, syncId: syncId)
+    }
+}
+
 /// Overrides only the original save, and hands it to another thread (waiting for it) before calling super.
 final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
     override func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
@@ -1097,6 +1112,27 @@ class QueueSyncDownTests: XCTestCase {
 
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "localA1", "the page is saved in one transaction")
         XCTAssertEqual(try entryLabels(), ["accounts/a1/UPDATE/PENDING"])
+    }
+
+    func test_givenOverrideAndSaveNormalizingTheKey_whenSyncDownLeaveIfChanged_thenAnswerAppliedOnceOnIncomingKey() throws {
+        _ = try runSyncDown(NormalizingSkipSyncDownTarget(pages: [[serverAccount("abc", "s1")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "ABC")), "s1", "the filter compared \"abc\" once: the normalized row is saved")
+    }
+
+    func test_givenRowDirtyWhenSyncStartedButCleanWhenPageDelivered_whenSyncDownLeaveIfChanged_thenServerVersionSaved() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "local1")
+        StubSyncDownTarget.beforePage = { [self] _ in
+            // the queue replay finished meanwhile: the row is clean
+            guard var row = try? record(QueueSyncDownTests.accounts, "a1") else { return }
+            for flag in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] { row[flag] = false }
+            _ = try? store.upsert(entries: [row], forSoupNamed: QueueSyncDownTests.accounts, withExternalIdPath: SmartStore.soupEntryId)
+        }
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("a1", "server1")]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server1")
     }
 
     func test_givenTargetOverridingIdsToSkip_whenSyncDownLeaveIfChangedOfTwoPages_thenHookCalledOnceWithSyncSoup() throws {
