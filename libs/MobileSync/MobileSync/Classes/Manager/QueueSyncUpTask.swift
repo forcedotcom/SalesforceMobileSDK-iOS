@@ -1162,13 +1162,17 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// Writes `lastError` and `attempts` + 1 in the entry (and optionally parks it with its dependants, and sets the
     /// `__last_error__` of its record), in one transaction.
-    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false) throws {
+    /// Returns false if the entry is gone (a sync down dropped it while the request was in flight): nothing is written then.
+    @discardableResult
+    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false) throws -> Bool {
         let lastError = QueueSyncUpTarget.lastError(error)
         let children = try park ? dependants(of: entry) : []
+        var written = false
         try transact { transaction in
-            // The entry may have been dropped while the request was in flight (a sync down saved the record): nothing to write then
-            guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return }
-            var raw = entry.raw
+            // Re-read in the transaction: the entry may be gone, or rewritten (its references remapped) since it was read for the replay.
+            // Only the failure fields are updated, on the current row.
+            guard var raw = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] else { return }
+            written = true
             raw[SyncQueue.lastErrorField] = lastError
             raw[SyncQueue.attemptsField] = entry.attempts + 1
             if acceptedUnresolved { raw[SyncQueue.acceptedUnresolvedField] = true }
@@ -1185,6 +1189,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 try upsert(transaction, record, into: entry.soupName)
             }
         }
+        return written
     }
 
     /// Whether the entry reaches `maxAttempts` with the attempt that is being counted.
@@ -1214,13 +1219,15 @@ public class QueueSyncUpTask: SFSyncTask {
     private func permanentFailure(_ entry: QueueEntry, error: NSError, forcePark: Bool = false) -> Bool {
         let stop = policy == .stop && !forcePark
         let park = !stop || reachesMaxAttempts(entry)
+        var recorded = false
         do {
-            try writeFailure(entry, error: error, park: park, includeRecord: park)
+            recorded = try writeFailure(entry, error: error, park: park, includeRecord: park)
         } catch {
             failSync(queueSync, failureMessage: "Could not record the error of queue entry \(entry.sequence)", error: error as NSError)
             return false
         }
-        if stop {
+        // The entry was dropped meanwhile (a sync down saved its record): there is nothing to stop on, the replay goes on
+        if stop && recorded {
             failSync(queueSync, failureMessage: "Queue entry \(entry.sequence) was rejected", error: error)
             return false
         }

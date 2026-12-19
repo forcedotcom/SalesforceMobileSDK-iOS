@@ -124,7 +124,7 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
         for (NSUInteger page = 0; ; page++) {
             NSArray *rows = [transaction queryWithQuerySpec:querySpec pageIndex:page whereArgs:nil error:error];
             if (!rows) return nil;
-            for (NSArray *row in rows) { if (row.firstObject) [dirtyChildIds addObject:row.firstObject]; }
+            for (NSArray *row in rows) { id childKey = row.firstObject; if (childKey && ![childKey isKindOfClass:[NSNull class]]) [dirtyChildIds addObject:childKey]; } // a dirty child without the custom key reads as NULL
             if (rows.count < 1000) break;
         }
         if (dirtyChildIds.count == 0) return ids;

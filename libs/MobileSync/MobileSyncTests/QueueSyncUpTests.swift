@@ -3260,6 +3260,48 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_givenEntryRewrittenWhileInFlight_whenPatchRejected_thenParkedEntryKeepsRewrite() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.label == "PATCH Account/acc1" else { return }
+            // a sync down remapped a reference of the queued entry while its request was in flight
+            guard var raw = try? queueEntries().first else { return }
+            var changes = raw["changes"] as? [String: Any] ?? [:]
+            changes["Name"] = "remapped"
+            raw["changes"] = changes
+            _ = try? store.upsert(entries: [raw], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
+        }
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.restError(400)) : .success(nil) }
+
+        _ = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions())
+
+        let entry = try XCTUnwrap(try queueEntries().first)
+        XCTAssertEqual((entry["changes"] as? [String: Any])?["Name"] as? String, "remapped", "the failure write keeps what a sync down wrote meanwhile")
+        XCTAssertEqual(entry["status"] as? String, SyncQueue.Status.parked.rawValue)
+    }
+
+    func test_givenStopPolicyAndEntryDroppedWhileInFlight_whenItsPatchIsRejected_thenReplayGoesOnWithOtherEntries() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "b"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "y"])
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.label == "PATCH Account/acc1" else { return }
+            try? store.performTransaction { transaction in
+                do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: ["acc1"]) } catch { transaction.fail(with: error as NSError) }
+            }
+        }
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.restError(400)) : .success(nil) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(labels().contains("PATCH Account/acc2"), "\(labels())")
+    }
+
     func test_givenCreateInFlightReplacedBySyncDown_whenPostReturnsOtherId_thenSavedRowNotRekeyed() throws {
         let localId = try createAccount("fresh")
         RecordingQueueTarget.onCall = { [self] call in

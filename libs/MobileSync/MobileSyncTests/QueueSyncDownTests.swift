@@ -838,6 +838,38 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 1)
     }
 
+    func test_givenDecimalCustomKeyDirtyIndexedAsInteger_whenSyncDownLeaveIfChangedWithWholeKey_thenRowAndEntryKept() throws {
+        let indices = [SoupIndex(path: "Id", indexType: kSoupIndexTypeString, columnName: nil), SoupIndex(path: "MyKey", indexType: kSoupIndexTypeInteger, columnName: nil)] +
+            [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].map { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: "numkeyed2", withIndices: indices.compactMap { $0 })
+        try seedServerRecord("numkeyed2", id: "A", type: "Thing", fields: ["MyKey": NSNumber(value: 42.5), "Name": "old"])
+        try edit("numkeyed2", "A", "localA")
+        let page: [[String: Any]] = [["Id": "A", "MyKey": NSNumber(value: 42.0), "Name": "server", "attributes": ["type": "Thing"]]]
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [page], idFieldName: "MyKey"), soupName: "numkeyed2", mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record("numkeyed2", "A")), "localA")
+        XCTAssertEqual(try queueEntries().count, 1)
+    }
+
+    func test_givenDirtyChildWithoutCustomKey_whenParentChildrenSyncDownLeaveIfChanged_thenSyncDoesNotFail() throws {
+        try registerRecordSoup("kids", idPath: "ExtId", extraPaths: ["AccountId", "Id"])
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        _ = try syncManager.createLocal(soupName: "kids", record: ["Name": "offline", "AccountId": "p1", "attributes": ["type": "Contact"]])
+        let parentInfo = ParentInfo.new(withSObjectType: "Account", soupName: QueueSyncDownTests.accounts)
+        let childrenInfo = ChildrenInfo.new(withSObjectType: "Contact", sobjectTypePlural: "Contacts", soupName: "kids", parentIdFieldName: "AccountId", idFieldName: "ExtId", modificationDateFieldName: "LastModifiedDate")
+        let real = ParentChildrenSyncDownTarget.newSyncTarget(with: parentInfo, parentFieldlist: ["Name"], parentSoqlFilter: "", childrenInfo: childrenInfo, childrenFieldlist: ["Name"], relationshipType: RelationshipType.relationpshipLookup)
+        var dict = try XCTUnwrap(real.asDict() as? [AnyHashable: Any])
+        var tree = serverAccount("p2", "serverParent")
+        tree["Contacts"] = [["ExtId": "k1", "Name": "serverChild", "attributes": ["type": "Contact"]]]
+        dict["trees"] = [tree]
+
+        let sync = try runSyncDown(StubParentChildrenSyncDownTarget(dict: dict), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p2")), "serverParent")
+    }
+
     func test_givenSubclassSkippingKeyAlsoDirtyInOtherSoup_whenBriefcaseSaveLeaveIfChanged_thenExplicitSkipHonored() throws {
         try seedServerRecord(QueueSyncDownTests.accounts, id: "42", type: "Account", fields: ["Name": "old"])
         try seedServerRecord(QueueSyncDownTests.contacts, id: "42", type: "Contact", fields: ["Name": "old"])
