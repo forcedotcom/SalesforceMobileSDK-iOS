@@ -669,7 +669,7 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
-    func test_givenTargetKeyedByOtherFieldAndNoSoupEntryId_whenIncomingKeyHeldByOtherRowThanIdHolderAndSyncDownOverwrite_thenNoTwoRowsShareKeyOrId() throws {
+    func test_givenTargetKeyedByOtherFieldAndNoSoupEntryId_whenIncomingKeyHeldByOtherRowThanIdHolderAndSyncDownOverwrite_thenHolderSavedAndStaleKeyOfOtherRowCleared() throws {
         let c = QueueSyncDownTests.custom2
         _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
         _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
@@ -680,6 +680,9 @@ class QueueSyncDownTests: XCTestCase {
         let rows = try allRecords(c)
         XCTAssertEqual(rows.filter { $0["ExtId"] as? String == "K" }.count, 1, "a key is never held by two rows: \(rows)")
         XCTAssertEqual(rows.filter { $0["Id"] as? String == "B" }.count, 1, "an Id is never held by two rows: \(rows)")
+        XCTAssertEqual(rows.first { $0["Id"] as? String == "B" }?["ExtId"] as? String, "K", "the holder of the Id gets the record: \(rows)")
+        XCTAssertNil(rows.first { $0["Id"] as? String == "A" }?["ExtId"], "the stale key of the other row is cleared: \(rows)")
+        XCTAssertEqual(name(rows.first { $0["Id"] as? String == "B" }), "server")
     }
 
     func test_givenTargetOverridingGetIdsToSkipWithRecordIdsAndKeyedByOtherField_whenIncomingIdIsInItsSet_thenRecordSkipped() throws {

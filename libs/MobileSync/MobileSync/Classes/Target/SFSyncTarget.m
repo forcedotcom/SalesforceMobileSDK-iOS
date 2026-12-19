@@ -163,6 +163,22 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     return [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
 }
 
+// A save redirected to the row `holder` (it holds the incoming Id): another row may hold the incoming custom key (the server moved a unique key from
+// that record to this one). Its key is stale, and left in place the lookup on the key would find two rows: it is cleared (a top-level key only), and that
+// record comes back with its own key at its next sync down
+- (BOOL)clearStaleKeyOfOtherRowForRecord:(NSDictionary *)record holder:(NSNumber *)holder batch:(SFSyncSaveBatch *)batch transaction:(SFSmartStoreTransaction *)transaction error:(NSError **)error {
+    NSString *keyField = batch.idFieldName;
+    if (keyField.length == 0 || [keyField isEqualToString:@"Id"] || [keyField containsString:@"."]) return YES;
+    id key = [SFJsonUtils projectIntoJson:record path:keyField];
+    if (![key isKindOfClass:[NSString class]]) return YES;
+    NSNumber *other = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:keyField fieldValue:key error:nil];
+    if (!other || [other isEqualToNumber:holder]) return YES;
+    NSMutableDictionary *stale = [[transaction retrieveEntries:@[other] fromSoup:batch.soupName error:error].firstObject mutableCopy];
+    if (!stale) return error ? *error == nil : YES;
+    [stale removeObjectForKey:keyField];
+    return [transaction upsertEntries:@[stale] toSoup:batch.soupName withExternalIdPath:SOUP_ENTRY_ID error:error] != nil;
+}
+
 // Whether the target overrides getIdsToSkip (the established hook) below the class that defines the in-transaction variant
 // (SFSyncDownTarget, or a target such as the briefcase one that overrides both): it then keeps its own policy
 - (BOOL)overridesIdsToSkip {
@@ -394,6 +410,10 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                     if (carriedRow && ![carriedRow[@"Id"] isEqual:record[@"Id"]]) {
                         NSNumber *holder = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:nil];
                         if (holder && ![holder isEqualToNumber:record[SOUP_ENTRY_ID]]) {
+                            if (![self clearStaleKeyOfOtherRowForRecord:record holder:holder batch:batch transaction:transaction error:&blockError]) {
+                                [transaction failWithError:blockError];
+                                return;
+                            }
                             NSMutableDictionary *byId = [record mutableCopy];
                             byId[SOUP_ENTRY_ID] = holder;
                             record = byId;
@@ -413,13 +433,9 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                         id incomingKey = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
                         id holderKey = [SFJsonUtils projectIntoJson:holderRow path:batch.idFieldName];
                         if (incomingKey && ![incomingKey isEqual:holderKey]) {
-                            // The incoming key is held by yet another row: neither saving by key (the row would get a second holder of the Id)
-                            // nor redirecting to the holder (two rows would share the key) keeps the rows coherent: the record is not saved
-                            if ([incomingKey isKindOfClass:[NSString class]]) {
-                                NSNumber *keyRow = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:batch.idFieldName fieldValue:incomingKey error:nil];
-                                if (keyRow && ![keyRow isEqualToNumber:holder]) {
-                                    continue;
-                                }
+                            if (![self clearStaleKeyOfOtherRowForRecord:record holder:holder batch:batch transaction:transaction error:&blockError]) {
+                                [transaction failWithError:blockError];
+                                return;
                             }
                             NSMutableDictionary *byHolder = [record mutableCopy];
                             byHolder[SOUP_ENTRY_ID] = holder;
