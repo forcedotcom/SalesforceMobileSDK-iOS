@@ -824,6 +824,20 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try entryLabels(), [])
     }
 
+    func test_givenIntegerCustomKeyDirty_whenSyncDownLeaveIfChangedWithDecimalKey_thenRowAndEntryKept() throws {
+        let indices = [SoupIndex(path: "Id", indexType: kSoupIndexTypeString, columnName: nil), SoupIndex(path: "MyKey", indexType: kSoupIndexTypeInteger, columnName: nil)] +
+            [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].map { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
+        try store.registerSoup(withName: "numkeyed", withIndices: indices.compactMap { $0 })
+        try seedServerRecord("numkeyed", id: "A", type: "Thing", fields: ["MyKey": 42, "Name": "old"])
+        try edit("numkeyed", "A", "localA")
+        let page: [[String: Any]] = [["Id": "A", "MyKey": NSNumber(value: 42.0), "Name": "server", "attributes": ["type": "Thing"]]]
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [page], idFieldName: "MyKey"), soupName: "numkeyed", mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record("numkeyed", "A")), "localA")
+        XCTAssertEqual(try queueEntries().count, 1)
+    }
+
     func test_givenSubclassSkippingKeyAlsoDirtyInOtherSoup_whenBriefcaseSaveLeaveIfChanged_thenExplicitSkipHonored() throws {
         try seedServerRecord(QueueSyncDownTests.accounts, id: "42", type: "Account", fields: ["Name": "old"])
         try seedServerRecord(QueueSyncDownTests.contacts, id: "42", type: "Contact", fields: ["Name": "old"])

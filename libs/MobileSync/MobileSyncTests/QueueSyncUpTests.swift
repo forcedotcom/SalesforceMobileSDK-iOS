@@ -3260,6 +3260,29 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_givenCreateInFlightReplacedBySyncDown_whenPostReturnsOtherId_thenSavedRowNotRekeyed() throws {
+        let localId = try createAccount("fresh")
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.method == "POST" else { return }
+            // An OVERWRITE sync down matched the record by its custom key: the local row became 001S in place, the CREATE was dropped
+            try? store.performTransaction { transaction in
+                do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: [localId]) } catch { transaction.fail(with: error as NSError) }
+            }
+            if var row = try? allRecords(QueueSyncUpTests.accounts).first(where: { $0["Id"] as? String == localId }) {
+                row["Id"] = "001S"
+                for name in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] { row[name] = false }
+                _ = try? store.upsert(entries: [row], forSoupNamed: QueueSyncUpTests.accounts, withExternalIdPath: SmartStore.soupEntryId)
+            }
+            try? syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001S", changes: ["Name": "edited"])
+        }
+
+        _ = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions())
+
+        let ids = try allRecords(QueueSyncUpTests.accounts).compactMap { $0["Id"] as? String }
+        XCTAssertEqual(ids, ["001S"], "the row the sync down saved keeps its id")
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["001S"])
+    }
+
     func test_given404OnUpdateWhoseEntryWasDroppedMeanwhile_whenRecoveryStarts_thenNothingRecreated() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])

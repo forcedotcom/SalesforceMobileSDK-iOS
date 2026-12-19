@@ -528,11 +528,7 @@ public class QueueSyncUpTask: SFSyncTask {
             try transact { transaction in
                 // A sync down may have saved the record, and dropped the entry, while the POST was in flight: the edits queued since target
                 // the row as it is now, and must not follow the new id (the POSTed record is orphaned: a known limitation)
-                guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else {
-                    dropped = true
-                    return
-                }
-                try completeCreate(transaction, entry, serverId: newId)
+                dropped = try !completeCreate(transaction, entry, serverId: newId)
             }
         } catch {
             return .storeFailure(error as NSError)
@@ -849,12 +845,13 @@ public class QueueSyncUpTask: SFSyncTask {
                 return .unexpected(QueueSyncUpTarget.recordError("The server did not return the id of the created record"))
             }
         }
+        var createDropped = false
         do {
             try transact { transaction in
                 switch entry.kind {
                 case .create:
                     guard let serverId = serverId else { return }
-                    try completeCreate(transaction, entry, serverId: serverId)
+                    createDropped = try !completeCreate(transaction, entry, serverId: serverId)
                 case .update:
                     try completeUpdate(transaction, entry)
                 case .delete:
@@ -866,7 +863,7 @@ public class QueueSyncUpTask: SFSyncTask {
         } catch {
             return .storeFailure(error as NSError)
         }
-        if entry.kind == .create, let serverId = serverId, SyncTarget.isLocalId(entry.recordId) {
+        if entry.kind == .create, !createDropped, let serverId = serverId, SyncTarget.isLocalId(entry.recordId) {
             idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = serverId
         }
         return .done
@@ -874,7 +871,10 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// Temp-id remapping, in one transaction with the removal of the replayed entry: the record gets the server id
     /// (in place, by soup entry id) and is cleaned, and the pending entries that refer to the local id are rewritten.
-    private func completeCreate(_ transaction: SmartStore.Transaction, _ entry: QueueEntry, serverId: String) throws {
+    /// Returns false, and changes nothing, if the entry is no longer queued (a sync down saved the record and dropped it while the request was in flight).
+    @discardableResult
+    private func completeCreate(_ transaction: SmartStore.Transaction, _ entry: QueueEntry, serverId: String) throws -> Bool {
+        guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return false }
         let localId = entry.recordId
         try transaction.remove(entryIds: [entry.entryId], forSoupNamed: SyncQueue.soupName)
         try rewritePendingEntries(transaction, from: localId, to: serverId, replayed: entry)
@@ -920,6 +920,7 @@ public class QueueSyncUpTask: SFSyncTask {
             // The app removed the record meanwhile: the create succeeded on the server, only the entries are rewritten
             MobileSyncLogger.default.w(QueueSyncUpTask.self, message: "Record \(localId) is no longer in \(entry.soupName)")
         }
+        return true
     }
 
     /// Replaces `localId` by `serverId` in the `recordId` of the entries of the soup of the replayed create, and in the
@@ -1165,6 +1166,8 @@ public class QueueSyncUpTask: SFSyncTask {
         let lastError = QueueSyncUpTarget.lastError(error)
         let children = try park ? dependants(of: entry) : []
         try transact { transaction in
+            // The entry may have been dropped while the request was in flight (a sync down saved the record): nothing to write then
+            guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return }
             var raw = entry.raw
             raw[SyncQueue.lastErrorField] = lastError
             raw[SyncQueue.attemptsField] = entry.attempts + 1
