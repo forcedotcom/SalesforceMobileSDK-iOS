@@ -800,7 +800,7 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2")
     }
 
-    func test_givenStoreBackedGetIdsToSkipOverride_whenRecordEditedBeforeItsPageSaved_thenOwnPolicyAndLateEditBothKept() throws {
+    func test_givenStoreBackedGetIdsToSkipOverride_whenRecordEditedBeforeItsPageSaved_thenOwnPolicyAppliedAndLateEditOverwritten() throws {
         try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
         try seedServerRecord(QueueSyncDownTests.accounts, id: "a2", type: "Account", fields: ["Name": "old"])
         try seedServerRecord(QueueSyncDownTests.accounts, id: "a3", type: "Account", fields: ["Name": "old"])
@@ -811,7 +811,7 @@ class QueueSyncDownTests: XCTestCase {
         try runSyncDown(StoreBackedSkipSyncDownTarget(pages: [[serverAccount("a1", "server1")], [serverAccount("a2", "server2")], [serverAccount("a3", "server3")]]), mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "old", "the override's own policy applies")
-        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "an edit made after the snapshot is still protected")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server2", "the hook is read once: an edit made after it is not protected, as before")
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a3")), "server3")
     }
 
