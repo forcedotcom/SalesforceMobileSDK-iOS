@@ -1385,7 +1385,7 @@ public class QueueSyncUpTask: SFSyncTask {
             // An upsert create has a destination to look up before it is parked: the replay loop handles it
             // An upsert create has a destination to look up before it is parked: the replay loop handles it, unless the sync ends here
             // (no replay follows) and it is of the root's own destination: it is parked with the root then
-            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry).map({ sameDestination && blockedUpserts.contains($0.caseFolded) }) ?? true, isDeferred(loaded.entry) else { continue }
+            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry).map({ sameDestination && blocks.upserts.contains($0.caseFolded) }) ?? true, isDeferred(loaded.entry) else { continue }
             block(loaded.entry)
             result.append(loaded.entry)
         }
