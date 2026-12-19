@@ -183,20 +183,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     if ([self overridesIdsToSkip]) {
         // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction.
         // Its result is used as it is: the target decides which records to skip
-        NSSet *cachedIds = self.legacyIdsToSkipOfSync;
-        if (cachedIds) {
-            // The hook answered once for the whole sync: a record edited since is protected by the dirty rows of the transaction
-            return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
-                // The dirty rows of the soup itself (not the overrides of the dirty query, which add parents of dirty children)
-                NSString *sql = [NSString stringWithFormat:@"SELECT {%@:%@} FROM {%@} WHERE {%@:%@} IN ('true', 1)", soupName, self.idFieldName, soupName, soupName, kSyncTargetLocal];
-                NSOrderedSet *dirty = [self getIdsWithQuery:sql transaction:transaction error:error];
-                if (!dirty) return nil;
-                NSMutableSet *ids = [cachedIds mutableCopy];
-                [ids unionSet:dirty.set];
-                return ids;
-            };
-        }
-        NSSet *legacyIds = [self legacyIdsToSkipOfTarget:target syncManager:syncManager soupName:soupName];
+        NSSet *legacyIds = self.legacyIdsToSkipOfSync ?: [self legacyIdsToSkipOfTarget:target syncManager:syncManager soupName:soupName];
         return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
             return legacyIds;
         };
