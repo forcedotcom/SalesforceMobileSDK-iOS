@@ -791,14 +791,14 @@ With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry tri
 
 ### Sync Down Consistency
 
-The sync-down save paths drop the queue entries (any status) of every record they save, in the same SmartStore transaction as the save (`performTransaction`). Merge mode decides what happens to a record with entries: `OVERWRITE` drops them, `LEAVE_IF_CHANGED` leaves record and entries alone.
+The sync-down save paths drop the queue entries (any status) of every record they save, in the same SmartStore transaction as the save (`performTransaction`). Merge mode decides what happens to a record with entries: `OVERWRITE` drops them; `LEAVE_IF_CHANGED` leaves alone the records that the check finds dirty (by default, rows whose dirty flag is set, with the entries they have). A queue entry does not protect a record by itself: a row with a queued `UPDATE` and a cleared `__local__` flag can be overwritten, and its entry is dropped with the save.
 
 iOS save paths:
 
 | Path | Transaction |
 |---|---|
 | `SFSyncTarget cleanAndSaveRecordsToLocalStore` (SOQL, MRU, SOSL, refresh targets) | One |
-| Briefcase target (goes through the same method once per soup) | One per soup |
+| Briefcase target | One for all the soups of a page (one group per soup and key): a failure rolls back every soup and its queue entry drops |
 | Parent-children tree save | One for the parents and children of a page: a failure saving a child rolls back the parents too |
 | Layout and metadata targets | None (they do not save app records) |
 

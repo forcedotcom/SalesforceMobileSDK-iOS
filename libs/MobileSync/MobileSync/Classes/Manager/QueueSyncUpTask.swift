@@ -452,6 +452,16 @@ public class QueueSyncUpTask: SFSyncTask {
     private func resolveRejectedUpsert(_ entry: QueueEntry, next: Int) {
         // Nothing follows: there is no later entry to protect
         guard next < entryIds.count, let type = entry.sobjectType, upsertKey(of: entry) != nil else { return replay(from: next) }
+        // A sync down may have replaced the record and dropped the entry while the request was in flight: it blocks nothing then
+        var exists = false
+        do {
+            try transact { transaction in
+                exists = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first != nil
+            }
+        } catch {
+            return failSync(queueSync, failureMessage: "Could not read queue entry \(entry.sequence)", error: error as NSError)
+        }
+        guard exists else { return replay(from: next) }
         // Tracked like a deferred upsert: a later write may move its external id to another record
         deferredUpserts.append(entry)
         rejectedUpserts.insert(entry.entryId)
@@ -1352,10 +1362,10 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private var maxAttempts: Int { return max(0, queueTarget?.maxAttempts ?? 0) }
 
-    /// The entries after `root` that the closure of the blocked sets reaches (upserts, whose destination needs a lookup, and
-    /// the entries that depend on them are left to the loop).
+    /// The entries after `root` that the closure of the blocked sets reaches (upserts of another destination, which needs a lookup, and
+    /// the entries that depend on them are left to the loop, except when the sync ends: `sameDestination`).
     /// Roots are blocked first, then every later entry that is deferred joins the closure (transitive).
-    private func dependants(of root: QueueEntry) throws -> [QueueEntry] {
+    private func dependants(of root: QueueEntry, sameDestination: Bool = false) throws -> [QueueEntry] {
         block(root)
         blockers.append(root)
         guard let position = entryIds.firstIndex(of: root.entryId), position + 1 < entryIds.count else { return [] }
@@ -1373,7 +1383,9 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         for entryId in entryIds[(position + 1)...] {
             // An upsert create has a destination to look up before it is parked: the replay loop handles it
-            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry) == nil, isDeferred(loaded.entry) else { continue }
+            // An upsert create has a destination to look up before it is parked: the replay loop handles it, unless the sync ends here
+            // (no replay follows) and it is of the root's own destination: it is parked with the root then
+            guard let loaded = try load(entryId: entryId), upsertKey(of: loaded.entry).map({ sameDestination && blockedUpserts.contains($0.caseFolded) }) ?? true, isDeferred(loaded.entry) else { continue }
             block(loaded.entry)
             result.append(loaded.entry)
         }
@@ -1384,20 +1396,20 @@ public class QueueSyncUpTask: SFSyncTask {
     /// `__last_error__` of its record), in one transaction.
     /// Returns false if the entry is gone (a sync down dropped it while the request was in flight): nothing is written then.
     @discardableResult
-    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false) throws -> Bool {
+    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false, syncEnds: Bool = false) throws -> Bool {
         do {
-            return try writeFailureOnce(entry, error: error, park: park, includeRecord: includeRecord, acceptedUnresolved: acceptedUnresolved)
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: includeRecord, acceptedUnresolved: acceptedUnresolved, syncEnds: syncEnds)
         } catch let writeError {
             // The record soup was removed while the request was in flight: the transaction (the queue write too) is rolled back. The failure is written
             // again without the record, which is gone with its soup
             guard includeRecord else { throw writeError }
             refreshSoupExists(entry.soupName)
             if soupExists(entry.soupName) { throw writeError }
-            return try writeFailureOnce(entry, error: error, park: park, includeRecord: false, acceptedUnresolved: acceptedUnresolved)
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: false, acceptedUnresolved: acceptedUnresolved, syncEnds: syncEnds)
         }
     }
 
-    private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool) throws -> Bool {
+    private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool, syncEnds: Bool) throws -> Bool {
         let lastError = QueueSyncUpTarget.lastError(error)
         // The entry may be gone already (a sync down saved its record while the request was in flight): it blocks nothing then
         var children: [QueueEntry] = []
@@ -1406,7 +1418,7 @@ public class QueueSyncUpTask: SFSyncTask {
             try transact { transaction in
                 exists = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first != nil
             }
-            if exists { children = try dependants(of: entry) }
+            if exists { children = try dependants(of: entry, sameDestination: syncEnds) }
         }
         var written = false
         // (a child left pending because a blocker was retried blocks the later entries as a retried seed, when the replay passes it)
@@ -1526,7 +1538,7 @@ public class QueueSyncUpTask: SFSyncTask {
         let park = !stop || reachesMaxAttempts(entry)
         var recorded = false
         do {
-            recorded = try writeFailure(entry, error: error, park: park, includeRecord: park)
+            recorded = try writeFailure(entry, error: error, park: park, includeRecord: park, syncEnds: stop)
         } catch {
             failSync(queueSync, failureMessage: "Could not record the error of queue entry \(entry.sequence)", error: error as NSError)
             return false
@@ -1543,7 +1555,7 @@ public class QueueSyncUpTask: SFSyncTask {
     /// reaches `maxAttempts`) and the sync fails.
     private func transportFailure(_ entry: QueueEntry, error: NSError, message: String, acceptedUnresolved: Bool = false) {
         do {
-            try writeFailure(entry, error: error, park: reachesMaxAttempts(entry), includeRecord: reachesMaxAttempts(entry), acceptedUnresolved: acceptedUnresolved)
+            try writeFailure(entry, error: error, park: reachesMaxAttempts(entry), includeRecord: reachesMaxAttempts(entry), acceptedUnresolved: acceptedUnresolved, syncEnds: true)
         } catch {
             MobileSyncLogger.default.e(QueueSyncUpTask.self, message: "Could not update the attempts of queue entry \(entry.sequence): \(error)")
         }

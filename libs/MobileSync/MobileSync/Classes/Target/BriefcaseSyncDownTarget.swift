@@ -335,18 +335,17 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
     override public func cleanAndSaveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: [Any], syncId: NSNumber) {
         guard let records = records as? [[String: Any]] else { return }
         
-        let soupRecords = Dictionary(grouping: records) { record -> String? in
-            return briefcaseInfo(for: record)?.soupName
+        // One group per soup and key (the object types of a soup can have different keys), all saved in one transaction
+        struct GroupKey: Hashable { let soupName: String; let idFieldName: String }
+        let grouped = Dictionary(grouping: records) { record -> GroupKey? in
+            return briefcaseInfo(for: record).map { GroupKey(soupName: $0.soupName, idFieldName: $0.idFieldName) }
         }
-        
-        // Each object type is saved (and its dirty records read) by its own key, not by the target-wide one
-        let targetIdFieldName = idFieldName
-        defer { idFieldName = targetIdFieldName }
-        soupRecords.forEach { (soupName: String?, soupRecords: [[String : Any]]) in
-            guard let soupName = soupName else { return }
-            idFieldName = soupRecords.first.flatMap { briefcaseInfo(for: $0)?.idFieldName } ?? targetIdFieldName
-            super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: soupRecords, syncId: syncId)
+        let groups: [[String: Any]] = grouped.compactMap { (key, groupRecords) in
+            guard let key = key else { return nil }
+            return ["soupName": key.soupName, "idFieldName": key.idFieldName, "records": groupRecords]
         }
+        let args: [String: Any] = ["syncManager": syncManager, "syncId": syncId, "groups": groups]
+        perform(NSSelectorFromString("briefcaseCleanAndSaveGroups:"), with: args)
     }
     
     func briefcaseInfo(for record: [String: Any]) -> BriefcaseObjectInfo? {

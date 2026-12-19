@@ -2814,6 +2814,42 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(create["attempts"] as? Int, 1)
     }
 
+    func test_givenRejectedUpsertWhoseEntryWasDroppedMeanwhile_whenLaterUpdateOfItsDestination_thenUpdateStillSent() throws {
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "srvC", type: "Contact", fields: ["LastName": "c"])
+        let created = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("a", extra: ["ExtId__c": "e1"]))
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvC", changes: ["LastName": "c2"])
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvC"]) }
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.method == "UPSERT" {
+                // a sync down replaced the local record while the request was in flight: its entries are gone
+                try? store.performTransaction { transaction in
+                    do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: [localId]) } catch { transaction.fail(with: error as NSError) }
+                }
+            }
+        }
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(labels().contains("PATCH Contact/srvC"), "the dropped upsert blocks nothing: \(labels())")
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenTwoUpsertCreatesOfSameKeyAndMaxAttemptsOne_whenFirstFailsWith503_thenBothParkedAndSyncFails() throws {
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("first", extra: ["ExtId__c": "e1"]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("second", extra: ["ExtId__c": "e1"]))
+        let target = accountsUpsertTarget()
+        target.maxAttempts = 1
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(503)) : .success(nil) }
+
+        let sync = try runQueueSync(target: target)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"], "the same destination is parked with its root")
+    }
+
     func test_givenParkedRecord_whenUpdateLocalAgain_thenNewEntryPendingAndParkedAsDependantWithoutSending() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
