@@ -436,8 +436,21 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         var fields: [String: Any] = [:]
         var rowFound = false
+        var entryGone = false
+        var laterExternalIdProblem = false
         do {
             try transact { transaction in
+                // A sync down may have replaced the row and dropped the entry while the update was in flight: the row is then not the one this entry edited
+                guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else {
+                    entryGone = true
+                    return
+                }
+                // A later entry of the record that gives the external id a value that cannot be sent exactly: the cached row already holds the rounded value
+                if let field = queueTarget?.externalIdFieldName(), !field.isEmpty {
+                    laterExternalIdProblem = try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
+                        $0.sequence > entry.sequence && $0.changes[field] != nil && queueTarget?.externalIdProblem(of: $0) != nil
+                    }
+                }
                 guard let stored = try record(transaction, entry.soupName, entry.recordId) else { return }
                 rowFound = true
                 for name in fieldlist where stored[name] != nil && name != idField && name != "attributes" && !name.hasPrefix("__") && !name.hasPrefix("_soup") {
@@ -451,6 +464,13 @@ public class QueueSyncUpTask: SFSyncTask {
             }
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
+        }
+        // The entry was dropped while the update was in flight (by a sync down): nothing is written
+        if entryGone { return replay(from: next) }
+        // A later queued entry rejects the external id that the cached row holds: the entry waits behind it instead of posting a rounded value
+        if laterExternalIdProblem {
+            if parkDependant(entry) { replay(from: next) }
+            return
         }
         // The row disappeared while the update was in flight (deleted locally, or removed by a sync down): nothing to re-create from
         guard rowFound else {

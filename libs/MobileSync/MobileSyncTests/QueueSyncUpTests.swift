@@ -3092,6 +3092,54 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
     }
 
+    func test_given404OnUpdateWhoseRowHoldsKeyOfParkedUpsert_whenLaterEditOfOtherField_thenStillNotRecreated() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "ExtId__c": "X", "Phone": "1"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "newer"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Phone": "2"])
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.method == "UPSERT" { return .failure(self.restError(400)) }
+            return call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
+        }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c", "Phone"]))
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED", "PARKED"])
+    }
+
+    func test_given404OnUpdateWhoseEntryWasDroppedMeanwhile_whenRecoveryStarts_thenNothingRecreated() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        RecordingQueueTarget.onCall = { [self] call in
+            // a sync down overwrote the record while the update was in flight: its entries are gone
+            if call.objectId == "acc1" {
+                try? store.performTransaction { transaction in
+                    do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: ["acc1"]) } catch { transaction.fail(with: error as NSError) }
+                }
+            }
+        }
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        let sync = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions())
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Account/acc1"], "no re-create from the replacement row")
+    }
+
+    func test_given404OnUpdateAndLaterEntryAssigningImpreciseExternalId_whenOverwrite_thenNotRecreatedWithRoundedValue() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ExtId__c": NSDecimalNumber(string: "1234567890123456789.5")])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c"]))
+
+        XCTAssertFalse(labels().contains("RECREATE Account"), "the rounded external id must not be posted: \(labels())")
+    }
+
     func test_givenStopRequestedWhileUpdateInFlight_when404_thenNoRecreate() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])

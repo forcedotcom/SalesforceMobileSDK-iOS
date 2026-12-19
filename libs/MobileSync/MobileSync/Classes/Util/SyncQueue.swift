@@ -258,7 +258,13 @@ public final class SyncQueue: NSObject {
             while true {
                 let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: [localId, "%\(literal)%"]) as? [[Any]] ?? []
                 for case let raw as [String: Any] in rows.compactMap({ $0.first }) {
-                    if let mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: idMap) { rewritten.append(mapped) }
+                    if var mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: idMap) {
+                        // A create that held the local id in one of its fields (possibly its external id) stays a plain create: it must not turn into an upsert on the server id
+                        if raw[kindField] as? String == Kind.create.rawValue, let changes = raw[changesField] as? [String: Any], changes.values.contains(where: { ($0 as? String) == localId }) {
+                            mapped[plainCreateField] = true
+                        }
+                        rewritten.append(mapped)
+                    }
                 }
                 if rows.count < Int(pageSize) { break }
                 page += 1

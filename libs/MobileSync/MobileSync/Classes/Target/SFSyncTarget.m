@@ -150,19 +150,16 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     return cls;
 }
 
-// The ids of the getIdsToSkip hook, without the ones that a target adds by default for every soup (the union that the briefcase target returns):
-// the dirty records of the soup being saved are read in the transaction of the save, so that they are precise
+// The ids of the getIdsToSkip hook. A target that overrides the hook (below the briefcase default) gets its full result: it may skip a key explicitly that is also
+// dirty in another soup. Otherwise only the dirty records of the soup being saved are skipped, read in the transaction of the save, so that they are precise
 - (NSSet *)legacyIdsToSkipOfTarget:(SFSyncDownTarget *)target syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName {
-    NSSet *ids = [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
     SEL defaults = NSSelectorFromString(@"briefcaseDefaultIdsToSkip:");
     if ([target respondsToSelector:defaults]) {
-        IMP imp = [target methodForSelector:defaults];
-        NSOrderedSet *(*call)(id, SEL, id) = (void *)imp;
-        NSMutableSet *extra = [ids mutableCopy];
-        [extra minusSet:[call(target, defaults, syncManager) set]];
-        return extra;
+        Class legacyClass = [self classDefiningSelector:@selector(getIdsToSkip:soupName:) of:[target class]];
+        Class defaultsClass = [self classDefiningSelector:defaults of:[target class]];
+        if (legacyClass == defaultsClass) return [NSSet set];
     }
-    return ids;
+    return [[target getIdsToSkip:syncManager soupName:soupName] set] ?: [NSSet set];
 }
 
 // With leave-if-changed, the dirty records are evaluated again in the transaction of the save (the snapshot taken when the sync down started is stale for a record edited since)
