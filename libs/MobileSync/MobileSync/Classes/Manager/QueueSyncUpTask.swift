@@ -655,7 +655,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 fields[name] = (value as? String).flatMap { QueueSyncUpTarget.mappedId($0, in: refs) } ?? value
             }
             // The ids of the records that have a parked entry (canonical form: the queue holds 15 characters where the cached row may hold 18)
-            parkedRecordIds = Set(try parkedEntries().map { QueueSyncUpTask.orderKey($0.recordId) })
+            parkedRecordIds = Set(try SyncQueue.entries(in: store, status: .parked).map { QueueSyncUpTask.orderKey($0.recordId) })
         } catch {
             // The record soup was removed while the update was in flight: the row is gone with it
             refreshSoupExists(entry.soupName)
@@ -688,7 +688,7 @@ public class QueueSyncUpTask: SFSyncTask {
             if parkDependant(entry) { replay(from: next) }
             return
         }
-        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = fields[field], isBlockedUpsertKey(type: type, field: field, raw: raw) {
+        if let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = fields[field], blocks.isBlockedUpsertKey(type: type, field: field, raw: raw) {
             if parkDependant(entry) { replay(from: next) }
             return
         }
@@ -699,7 +699,7 @@ public class QueueSyncUpTask: SFSyncTask {
         let proceed: () -> Void = { [self] in
             let laterMapped: [Any] = laterValues.map { value in (value as? String).flatMap { QueueSyncUpTarget.mappedId($0, in: refMap) } ?? value }
             let unsafe = (Array(fields.values) + laterMapped).compactMap { $0 as? String }.contains {
-                SyncTarget.isLocalId($0) || parkedRecordIds.contains(QueueSyncUpTask.orderKey($0)) || blockedIds.contains(QueueSyncUpTask.orderKey($0))
+                SyncTarget.isLocalId($0) || parkedRecordIds.contains(QueueSyncUpTask.orderKey($0)) || blocks.ids.contains(QueueSyncUpTask.orderKey($0))
             }
             if unsafe {
                 let reason = QueueSyncUpTarget.recordError("404 on update: not re-created: references a record that is parked or not yet created")
