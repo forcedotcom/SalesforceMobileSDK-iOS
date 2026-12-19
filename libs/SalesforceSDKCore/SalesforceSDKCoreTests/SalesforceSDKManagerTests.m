@@ -34,6 +34,7 @@
 #import "SFUserAccount+Internal.h"
 #import "SFOAuthCredentials+Internal.h"
 #import "SFSDKAppFeatureMarkers.h"
+#import <SalesforceSDKCommon/NSUserDefaults+SFAdditions.h>
 #import "SFOAuthTestFlowCoordinatorDelegate.h"
 #import "SFLoginViewController.h"
 #import "SFSDKAuthRootController.h"
@@ -790,6 +791,34 @@ static SFSDKDelayedAuthConfigNetworkStub *sDelayedAuthConfigNetworkStub;
 
     // Cleanup
     [SFSDKAppFeatureMarkers unregisterAppFeature:@"ZZ"];
+}
+
+- (void)test_givenNoOrBlankWebViewUserAgent_whenUserAgentString_thenHasNoTrailingWhitespace {
+    SalesforceSDKManager *mgr = [SalesforceSDKManager sharedManager];
+    NSUserDefaults *defaults = [NSUserDefaults msdkUserDefaults];
+    NSString *savedWebViewUA = [defaults stringForKey:@"web_view_user_agent"];
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+
+    // nil / empty / whitespace-only WebView user agent -> no trailing space
+    for (id webViewUA in @[[NSNull null], @"", @"  "]) {
+        [defaults removeObjectForKey:@"web_view_user_agent"];
+        [mgr setValue:([webViewUA isEqual:[NSNull null]] ? nil : webViewUA) forKey:@"webViewUserAgent"];
+        if ([webViewUA isEqual:[NSNull null]]) {
+            [defaults removeObjectForKey:@"web_view_user_agent"];
+        }
+        NSString *ua = [mgr userAgentString:@"" forUser:nil];
+        XCTAssertEqualObjects(ua, [ua stringByTrimmingCharactersInSet:ws], @"UA must not have leading/trailing whitespace for webViewUA '%@'; got '%@'", webViewUA, ua);
+        XCTAssertEqualObjects(ua, [mgr sdkUserAgentString:@"" forUser:nil]);
+    }
+
+    // Real WebView user agent -> appended after a single space, still no trailing whitespace
+    [mgr setValue:@"Mozilla/5.0 TestWebView " forKey:@"webViewUserAgent"];
+    NSString *ua = [mgr userAgentString:@"" forUser:nil];
+    XCTAssertTrue([ua hasSuffix:@" Mozilla/5.0 TestWebView"], @"got '%@'", ua);
+
+    // Restore
+    [mgr setValue:savedWebViewUA forKey:@"webViewUserAgent"];
+    if (savedWebViewUA == nil) [defaults removeObjectForKey:@"web_view_user_agent"];
 }
 
 - (void)test_givenCurrentUserWithPerUserFeature_whenGlobalsOnlyUserAgentForNilUser_thenExcludesPerUserFlag {

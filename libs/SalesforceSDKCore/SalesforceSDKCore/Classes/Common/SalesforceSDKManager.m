@@ -1046,9 +1046,13 @@ static NSString *SFSDKISO8601StringFromDate(NSDate *date) {
 }
 
 - (NSString *)userAgentString:(NSString *)qualifier forUser:(SFUserAccount *)user resolveCurrentUser:(BOOL)resolveCurrentUser {
-    return [NSString stringWithFormat:@"%@ %@",
-            [self sdkUserAgentString:qualifier forUser:user resolveCurrentUser:resolveCurrentUser],
-            self.webViewUserAgent == nil ? @"" : self.webViewUserAgent];
+    NSString *sdkUserAgent = [self sdkUserAgentString:qualifier forUser:user resolveCurrentUser:resolveCurrentUser];
+    NSString *webViewUserAgent = [self.webViewUserAgent stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // Only append the WebView user agent when there is one, so the header never ends with a trailing space
+    // (some identity providers, e.g. PingFederate 13, reject it).
+    return webViewUserAgent.length > 0
+        ? [NSString stringWithFormat:@"%@ %@", sdkUserAgent, webViewUserAgent]
+        : sdkUserAgent;
 }
 
 // The SDK's own user agent string — SDK version, device/app info, app type, and ftr_ markers —
