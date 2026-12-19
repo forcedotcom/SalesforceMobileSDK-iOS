@@ -81,6 +81,9 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 - (NSSet *)legacyIdsToSkipOfTarget:(SFSyncDownTarget *)target syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;
 - (nullable SFSyncSkipIdsBlock)skipIdsBlockForMergeMode:(SFSyncStateMergeMode)mergeMode syncManager:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;
 
+/// The answer of getIdsToSkip that the sync down task read once when the sync started (leave-if-changed, target that overrides the hook). The saves of the sync use it as it is, instead of calling the hook again on each page.
+@property (nonatomic, strong, nullable) NSSet *legacyIdsToSkipOfSync;
+
 /// First failure of a save done by a sync down (the save and the removal of the queue entries are rolled back). Checked by the sync down task, which fails the sync.
 @property (nonatomic, strong, nullable) NSError *saveError;
 

@@ -183,6 +183,19 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     if ([self overridesIdsToSkip]) {
         // The legacy hook may read the store, which a transaction rejects: evaluate it now, outside the transaction.
         // Its result is used as it is: the target decides which records to skip
+        NSSet *cachedIds = self.legacyIdsToSkipOfSync;
+        if (cachedIds) {
+            // The hook answered once for the whole sync: a record edited since is protected by the dirty rows of the transaction
+            return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
+                // The dirty rows of the soup itself (not the overrides of the dirty query, which add parents of dirty children)
+                NSString *sql = [NSString stringWithFormat:@"SELECT {%@:%@} FROM {%@} WHERE {%@:%@} IN ('true', 1)", soupName, self.idFieldName, soupName, soupName, kSyncTargetLocal];
+                NSOrderedSet *dirty = [self getIdsWithQuery:sql transaction:transaction error:error];
+                if (!dirty) return nil;
+                NSMutableSet *ids = [cachedIds mutableCopy];
+                [ids unionSet:dirty.set];
+                return ids;
+            };
+        }
         NSSet *legacyIds = [self legacyIdsToSkipOfTarget:target syncManager:syncManager soupName:soupName];
         return ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
             return legacyIds;
@@ -251,7 +264,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 #pragma mark - Helper methods
 
 - (NSString*) getDirtyRecordIdsSql:(NSString*)soupName idField:(NSString*)idField {
-    return [NSString stringWithFormat:@"SELECT {%@:%@} FROM {%@} WHERE {%@:%@} = 1 ORDER BY {%@:%@} ASC",
+    return [NSString stringWithFormat:@"SELECT {%@:%@} FROM {%@} WHERE {%@:%@} IN ('true', 1) ORDER BY {%@:%@} ASC",
                                       soupName, idField, soupName, soupName, kSyncTargetLocal, soupName, idField];
 }
 
@@ -350,14 +363,15 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     // (a record addressed by its soup entry id replaces that row whatever its Id: the check by ids does not cover it)
     BOOL addressedBySoupEntryId = NO;
     for (SFSyncSaveBatch *batch in batches) for (NSDictionary *record in batch.records) if (record[SOUP_ENTRY_ID]) addressedBySoupEntryId = YES;
-    BOOL drop = dropQueueEntries && (addressedBySoupEntryId || [SFSDKSyncQueue hasQueueEntriesToDropInStore:smartStore ids:allIds]);
+    // (no queue soup, no queue entry to drop or to read)
+    BOOL queueExists = [smartStore soupExists:SFSDKSyncQueue.soupName];
+    BOOL drop = dropQueueEntries && queueExists && (addressedBySoupEntryId || [SFSDKSyncQueue hasQueueEntriesToDropInStore:smartStore ids:allIds]);
 
     // Saving in bulk (and dropping the queue entries), in one transaction
     __block NSError *blockError = nil;
     NSError *transactionError = nil;
     // The soups that can hold a record by its Id (for the references to a local id: read before the transaction)
     NSMutableArray<NSString *> *idSoups = [NSMutableArray new];
-    BOOL queueExists = [smartStore soupExists:SFSDKSyncQueue.soupName];
     if (drop) {
         for (NSString *name in smartStore.allSoupNames) {
             for (SFSoupIndex *index in [smartStore indicesForSoup:name]) if ([index.path isEqualToString:@"Id"]) { [idSoups addObject:name]; break; }
@@ -430,7 +444,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                 [transaction failWithError:blockError];
                 return;
             }
-            if (remaps.count > 0 && queueExists && ![SFSDKSyncQueue remapReferencesInTransaction:transaction idMap:remaps idSoups:idSoups replacedIn:batch.soupName error:&blockError]) {
+            if (remaps.count > 0 && ![SFSDKSyncQueue remapReferencesInTransaction:transaction idMap:remaps idSoups:idSoups replacedIn:batch.soupName error:&blockError]) {
                 [transaction failWithError:blockError];
                 return;
             }
