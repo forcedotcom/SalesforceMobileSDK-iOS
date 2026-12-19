@@ -413,6 +413,14 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                         id incomingKey = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
                         id holderKey = [SFJsonUtils projectIntoJson:holderRow path:batch.idFieldName];
                         if (incomingKey && ![incomingKey isEqual:holderKey]) {
+                            // The incoming key is held by yet another row: neither saving by key (the row would get a second holder of the Id)
+                            // nor redirecting to the holder (two rows would share the key) keeps the rows coherent: the record is not saved
+                            if ([incomingKey isKindOfClass:[NSString class]]) {
+                                NSNumber *keyRow = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:batch.idFieldName fieldValue:incomingKey error:nil];
+                                if (keyRow && ![keyRow isEqualToNumber:holder]) {
+                                    continue;
+                                }
+                            }
                             NSMutableDictionary *byHolder = [record mutableCopy];
                             byHolder[SOUP_ENTRY_ID] = holder;
                             record = byHolder;
@@ -422,6 +430,10 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                 id skipValue = batch.skipFieldName ? [SFJsonUtils projectIntoJson:record path:batch.skipFieldName] : nil;
                 if (skipValue && [idsToSkip containsObject:skipValue]) {
                     continue; // dirty: record and queue entries stay as they are
+                }
+                // A target overriding getIdsToSkip answers with record ids: the incoming Id is compared too when the save goes by another key
+                if (batch.skipFieldName && ![batch.skipFieldName isEqualToString:@"Id"] && [self overridesIdsToSkip] && [record[@"Id"] isKindOfClass:[NSString class]] && [idsToSkip containsObject:record[@"Id"]]) {
+                    continue;
                 }
                 // A record addressed by its soup entry id replaces that row, whatever its incoming id: the row is the one to check
                 // (not when the target overrides getIdsToSkip: its answer is used as it is)

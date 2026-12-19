@@ -96,6 +96,13 @@ final class PolicySkipSyncDownTarget: StubSyncDownTarget {
     }
 }
 
+/// A target keyed by another field whose getIdsToSkip override answers with record Ids
+final class IdPolicySkipSyncDownTarget: StubSyncDownTarget {
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
+        return NSOrderedSet(object: "B")
+    }
+}
+
 /// A custom target whose getIdsToSkip reads the store (calls super) and adds its own policy, without overriding the in-transaction variant.
 final class StoreBackedSkipSyncDownTarget: StubSyncDownTarget {
     override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet {
@@ -660,6 +667,29 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.map { $0.label }, ["PATCH Custom__c/B"])
         XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenTargetKeyedByOtherFieldAndNoSoupEntryId_whenIncomingKeyHeldByOtherRowThanIdHolderAndSyncDownOverwrite_thenNoTwoRowsShareKeyOrId() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        let incoming: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "attributes": ["type": "Custom__c"]]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        let rows = try allRecords(c)
+        XCTAssertEqual(rows.filter { $0["ExtId"] as? String == "K" }.count, 1, "a key is never held by two rows: \(rows)")
+        XCTAssertEqual(rows.filter { $0["Id"] as? String == "B" }.count, 1, "an Id is never held by two rows: \(rows)")
+    }
+
+    func test_givenTargetOverridingGetIdsToSkipWithRecordIdsAndKeyedByOtherField_whenIncomingIdIsInItsSet_thenRecordSkipped() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "old", "ExtId": "eOld"])
+        let incoming: [String: Any] = ["Id": "B", "ExtId": "eNew", "Name": "server", "attributes": ["type": "Custom__c"]]
+
+        try runSyncDown(IdPolicySkipSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: c, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(c, "B", idField: "Id")), "old", "the override names the record by its Id")
     }
 
     func test_givenTargetOverridingGetIdsToSkip_whenIncomingNewKeyAddressesRowOfSkippedOldKey_thenRecordSaved() throws {

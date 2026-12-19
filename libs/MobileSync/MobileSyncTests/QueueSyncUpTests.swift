@@ -3271,6 +3271,39 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertTrue("\(entry["lastError"] ?? "")".contains("No record with"), "\(entry)")
     }
 
+    func test_given404OnUpdate_whenRecordSoupRemovedWhileRequestInFlightAndLeaveIfChanged_thenEntryParkedNotSyncFailure() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.label == "PATCH Account/acc1" { store.removeSoup(QueueSyncUpTests.accounts) }
+        }
+
+        let sync = try runQueueSync(options: recreateOptions(.leaveIfChanged, fieldlist: ["Name"]))
+
+        XCTAssertEqual(sync.status, .done, "a removed soup is not a failed sync: \(sync.error ?? "")")
+        XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
+        let entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == "acc1" })
+        XCTAssertEqual(entry["status"] as? String, "PARKED", "\(entry)")
+    }
+
+    func test_givenSoupRecreatedWithOtherRowWhileDeleteInFlight_whenDeleteSucceeds_thenOtherRowKept() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: "acc1")
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.label == "DELETE Account/acc1" else { return }
+            store.removeSoup(QueueSyncUpTests.accounts)
+            try? registerRecordSoup(QueueSyncUpTests.accounts)
+            _ = try? seedServerRecord(QueueSyncUpTests.accounts, id: "other", type: "Account", fields: ["Name": "b"])
+        }
+
+        let sync = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name"]))
+
+        XCTAssertEqual(sync.status, .done, "\(sync.error ?? "")")
+        XCTAssertNotNil(try record(QueueSyncUpTests.accounts, "other"), "the row of the replacement soup must survive")
+    }
+
     func test_given404OnRename_whenKeyUpdateMovesParkedUpsertDestinationToReparentTarget_thenUpdateParkedAndNotRecreated() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Contact", fields: ["Name": "a"])
         try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000002AAA", type: "Account", fields: ["Name": "b", "ExtId__c": "old"])

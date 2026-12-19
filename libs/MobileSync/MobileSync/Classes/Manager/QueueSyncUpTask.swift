@@ -1246,6 +1246,19 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Returns false if the entry is gone (a sync down dropped it while the request was in flight): nothing is written then.
     @discardableResult
     private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false) throws -> Bool {
+        do {
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: includeRecord, acceptedUnresolved: acceptedUnresolved)
+        } catch let writeError {
+            // The record soup was removed while the request was in flight: the transaction (the queue write too) is rolled back. The failure is written
+            // again without the record, which is gone with its soup
+            guard includeRecord else { throw writeError }
+            refreshSoupExists(entry.soupName)
+            if soupExists(entry.soupName) { throw writeError }
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: false, acceptedUnresolved: acceptedUnresolved)
+        }
+    }
+
+    private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool) throws -> Bool {
         let lastError = QueueSyncUpTarget.lastError(error)
         let children = try park ? dependants(of: entry) : []
         var written = false
