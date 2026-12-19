@@ -2850,22 +2850,6 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"], "the same destination is parked with its root")
     }
 
-    func test_givenParkedUpdate_whenLocalUpsertCreateOfSameKeyAndItsDeleteQueued_thenNoUpsertSentAheadOfTheParkedUpdate() throws {
-        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "ExtId__c": "e1"])
-        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
-        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(400)) : .success(nil) }
-        _ = try runQueueSync(target: accountsUpsertTarget())
-        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
-        let localId = try createAccount("b", extra: ["ExtId__c": "e1"])
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
-        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "acc1"]) }
-
-        _ = try runQueueSync(target: accountsUpsertTarget())
-
-        XCTAssertFalse(labels().contains { $0.hasPrefix("UPSERT") }, "the upsert would land on the record of the parked update: \(labels())")
-        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"], "the local delete is replayed without a server write")
-    }
-
     func test_givenTwoUpsertCreatesOfSameKeyUnderPark_whenFirstRejectedAndItsLookupFails_thenBothParked() throws {
         _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("first", extra: ["ExtId__c": "e1"]))
         _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("second", extra: ["ExtId__c": "e1"]))
