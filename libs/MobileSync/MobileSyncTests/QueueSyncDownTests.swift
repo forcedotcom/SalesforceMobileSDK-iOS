@@ -535,29 +535,7 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName), "sync down does not create the queue soup")
     }
 
-    func test_givenIncomingRecordAddressingPlaceholderRowWithoutId_whenSyncDownOverwrite_thenEntriesOfOtherRowWithThatIdKept() throws {
-        try seedServerRecord(QueueSyncDownTests.accounts, id: "X", type: "Account", fields: ["Name": "old"])
-        try edit(QueueSyncDownTests.accounts, "X", "localX")
-        let placeholder = try XCTUnwrap(store.upsert(entries: [["Name": "placeholder", "attributes": ["type": "Account"]]], forSoupNamed: QueueSyncDownTests.accounts).first as? [String: Any])
-        var incoming = serverAccount("X", "server")
-        incoming[SmartStore.soupEntryId] = placeholder[SmartStore.soupEntryId]
-
-        try runSyncDown(StubSyncDownTarget(pages: [[incoming]]), mergeMode: .overwrite)
-
-        XCTAssertEqual(try entryLabels(), ["accounts/X/UPDATE/PENDING"], "the placeholder row had no Id: the update of the other row stays")
-    }
-
-    func test_givenIncomingRecordAddressingPlaceholderRowWithIdOfAnotherRow_whenSyncDownOverwriteThenSyncUp_thenNoDuplicateIdAndEditSent() throws {
-        try seedServerRecord(QueueSyncDownTests.accounts, id: "X", type: "Account", fields: ["Name": "old"])
-        try edit(QueueSyncDownTests.accounts, "X", "localX")
-        let placeholder = try XCTUnwrap(store.upsert(entries: [["Name": "placeholder", "attributes": ["type": "Account"]]], forSoupNamed: QueueSyncDownTests.accounts).first as? [String: Any])
-        var incoming = serverAccount("X", "server")
-        incoming[SmartStore.soupEntryId] = placeholder[SmartStore.soupEntryId]
-
-        try runSyncDown(StubSyncDownTarget(pages: [[incoming]]), mergeMode: .overwrite)
-
-        XCTAssertEqual(try allRecords(QueueSyncDownTests.accounts).filter { $0["Id"] as? String == "X" }.count, 1, "an Id is never held by two rows")
-        XCTAssertEqual(try entryLabels(), ["accounts/X/UPDATE/PENDING"])
+    private func replayQueue() throws -> SyncState {
         RecordingQueueTarget.reset()
         let expectation = self.expectation(description: "queue sync finished")
         var finished = false
@@ -565,7 +543,43 @@ class QueueSyncDownTests: XCTestCase {
             if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !finished { finished = true; expectation.fulfill() }
         }
         wait(for: [expectation], timeout: 30)
-        let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+        return try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+    }
+
+    private func seedClash() throws -> [String: Any] {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "X", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "X", "localX")
+        let placeholder = try XCTUnwrap(store.upsert(entries: [["Name": "placeholder", "attributes": ["type": "Account"]]], forSoupNamed: QueueSyncDownTests.accounts).first as? [String: Any])
+        var incoming = serverAccount("X", "server")
+        incoming[SmartStore.soupEntryId] = placeholder[SmartStore.soupEntryId]
+        return incoming
+    }
+
+    func test_givenCarriedRowWithOtherIdAndIncomingIdHeldByAnotherRow_whenSyncDownOverwriteThenSyncUp_thenSavedByIdNoDuplicateAndQueueEmpty() throws {
+        let incoming = try seedClash()
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]]), mergeMode: .overwrite)
+
+        let rows = try allRecords(QueueSyncDownTests.accounts).filter { $0["Id"] as? String == "X" }
+        XCTAssertEqual(rows.count, 1, "an Id is never held by two rows")
+        XCTAssertEqual(name(rows.first), "server", "the server version wins on the row that holds the Id")
+        XCTAssertEqual(try entryLabels(), [], "the overwrite drops the queued edit of that row")
+        let sync = try replayQueue()
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.count, 0)
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenCarriedRowWithOtherIdAndIncomingIdHeldByDirtyRow_whenSyncDownLeaveIfChangedThenSyncUp_thenEditKeptAndSent() throws {
+        let incoming = try seedClash()
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]]), mergeMode: .leaveIfChanged)
+
+        let rows = try allRecords(QueueSyncDownTests.accounts).filter { $0["Id"] as? String == "X" }
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(name(rows.first), "localX")
+        XCTAssertEqual(try entryLabels(), ["accounts/X/UPDATE/PENDING"])
+        let sync = try replayQueue()
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.map { $0.label }, ["PATCH Account/X"])
         XCTAssertEqual(try queueEntries().count, 0)

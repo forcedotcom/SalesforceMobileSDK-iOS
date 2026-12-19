@@ -378,7 +378,24 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             NSMutableArray *recordsFromServer = [NSMutableArray new];
             NSMutableArray *idsToDrop = drop ? [NSMutableArray new] : nil;
             NSMutableDictionary<NSString *, NSString *> *remaps = drop ? [NSMutableDictionary new] : nil;
-            for (NSDictionary *record in preparedBatches[i]) {
+            for (__strong NSDictionary *record in preparedBatches[i]) {
+                // A soup entry id naming a row whose Id differs from the incoming one, while another row holds the incoming Id, cannot be honored
+                // (two rows would end up with the same Id and the queued edit could not replay): the save goes by the Id, to the row that holds it
+                if (record[SOUP_ENTRY_ID] && [batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
+                    NSDictionary *carriedRow = [transaction retrieveEntries:@[record[SOUP_ENTRY_ID]] fromSoup:batch.soupName error:&blockError].firstObject;
+                    if (blockError) {
+                        [transaction failWithError:blockError];
+                        return;
+                    }
+                    if (carriedRow && ![carriedRow[@"Id"] isEqual:record[@"Id"]]) {
+                        NSNumber *holder = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:nil];
+                        if (holder && ![holder isEqualToNumber:record[SOUP_ENTRY_ID]]) {
+                            NSMutableDictionary *byId = [record mutableCopy];
+                            [byId removeObjectForKey:SOUP_ENTRY_ID];
+                            record = byId;
+                        }
+                    }
+                }
                 id skipValue = batch.skipFieldName ? [SFJsonUtils projectIntoJson:record path:batch.skipFieldName] : nil;
                 if (skipValue && [idsToSkip containsObject:skipValue]) {
                     continue; // dirty: record and queue entries stay as they are
@@ -389,18 +406,6 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                     NSDictionary *existing = [transaction retrieveEntries:@[record[SOUP_ENTRY_ID]] fromSoup:batch.soupName error:&blockError].firstObject;
                     id existingSkipValue = existing ? [SFJsonUtils projectIntoJson:existing path:batch.skipFieldName] : nil;
                     if (existingSkipValue && [idsToSkip containsObject:existingSkipValue]) {
-                        continue;
-                    }
-                }
-                // A record that replaces a row by its soup entry id but whose Id belongs to another row would leave two rows with the same Id
-                // (and the queued edit of the other row would fail the next sync up): it is not saved, the other row and its entries stay
-                if (drop && record[SOUP_ENTRY_ID] && [batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
-                    NSNumber *ownerEntryId = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:&blockError];
-                    if (blockError) {
-                        [transaction failWithError:blockError];
-                        return;
-                    }
-                    if (ownerEntryId && ![ownerEntryId isEqualToNumber:record[SOUP_ENTRY_ID]]) {
                         continue;
                     }
                 }
