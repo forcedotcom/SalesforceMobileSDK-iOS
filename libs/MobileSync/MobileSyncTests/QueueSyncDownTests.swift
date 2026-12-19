@@ -147,6 +147,12 @@ final class SkippingKeyBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
     }
 }
 
+final class KeySkipBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
+    override init(infos: [BriefcaseObjectInfo], countIdsPerRetrieve: Int?) { super.init(infos: infos, countIdsPerRetrieve: countIdsPerRetrieve) }
+    required convenience init(dict: [AnyHashable: Any]) { self.init(infos: [], countIdsPerRetrieve: nil) }
+    override func getIdsToSkip(_ syncManager: SyncManager, soupName: String) -> NSOrderedSet { return NSOrderedSet(array: ["K"]) }
+}
+
 final class EmptySkipBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
     override init(infos: [BriefcaseObjectInfo], countIdsPerRetrieve: Int?) { super.init(infos: infos, countIdsPerRetrieve: countIdsPerRetrieve) }
     required convenience init(dict: [AnyHashable: Any]) { self.init(infos: [], countIdsPerRetrieve: nil) }
@@ -1050,6 +1056,47 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try entryLabels(), ["customs/local_c/CREATE/PENDING"], "the create of the local row is dropped")
         XCTAssertEqual((try queueEntries().first?["changes"] as? [String: Any])?["AccountId"] as? String, "001S")
         XCTAssertEqual(target.idFieldName, "Id", "the target-wide key is restored")
+    }
+
+    func test_givenBriefcaseOverrideSkippingObjectKey_whenLeaveIfChangedSavesRecordWithOtherId_thenOverrideAppliedOnTargetKeyOnly() throws {
+        try registerRecordSoup("briefM", idPath: "Match__c", extraPaths: ["Id"])
+        let info = BriefcaseObjectInfo(soupName: "briefM", sobjectType: "Account", fieldlist: ["Name"], idFieldName: "Match__c", modificationDateFieldName: nil)
+        let target = KeySkipBriefcaseSyncDownTarget(infos: [info], countIdsPerRetrieve: nil)
+        let records: [[String: Any]] = [["Id": "001S", "Match__c": "K", "Name": "server", "attributes": ["type": "Account"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: "briefM", records: records, syncId: NSNumber(value: 1), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(try allRecords("briefM").compactMap { $0["Id"] as? String }, ["001S"], "the hook is applied on the target-wide key, as before: Id 001S is not skipped")
+    }
+
+    func test_givenSoupSharedByObjectsOfDifferentKeys_whenBriefcaseSavesMixedPage_thenEachRecordSavedByItsOwnKey() throws {
+        try registerRecordSoup("briefM", idPath: "Match__c", extraPaths: ["Id"])
+        let created = try syncManager.createLocal(soupName: "briefM", record: ["Name": "offline", "Match__c": "K2", "attributes": ["type": "Contact"]])
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        let accountInfo = BriefcaseObjectInfo(soupName: "briefM", sobjectType: "Account", fieldlist: ["Name"])
+        let contactInfo = BriefcaseObjectInfo(soupName: "briefM", sobjectType: "Contact", fieldlist: ["Name"], idFieldName: "Match__c", modificationDateFieldName: nil)
+        let target = BriefcaseSyncDownTarget(infos: [accountInfo, contactInfo])
+        let records: [[String: Any]] = [["Id": "001A", "Name": "acc", "attributes": ["type": "Account"]],
+                                        ["Id": "003C", "Match__c": "K2", "Name": "con", "attributes": ["type": "Contact"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: "briefM", records: records, syncId: NSNumber(value: 1), mergeMode: .overwrite)
+
+        XCTAssertEqual(try allRecords("briefM").compactMap { $0["Id"] as? String }.sorted(), ["001A", "003C"], "the contact replaced the local row \(localId)")
+        XCTAssertEqual(try queueEntries().count, 0, "the create of the local row is dropped")
+    }
+
+    func test_givenBriefcasePageWithSecondSoupFailing_whenOverwriteSaves_thenFirstSoupAndItsEntryDropRolledBack() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "a1", "localA1")
+        let accountInfo = BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])
+        let contactInfo = BriefcaseObjectInfo(soupName: "noSuchSoup", sobjectType: "Contact", fieldlist: ["Name"])
+        let target = BriefcaseSyncDownTarget(infos: [accountInfo, contactInfo])
+        let records: [[String: Any]] = [serverAccount("a1", "serverA1"), ["Id": "c1", "Name": "serverC1", "attributes": ["type": "Contact"]]]
+
+        target.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: QueueSyncDownTests.accounts, records: records, syncId: NSNumber(value: 1), mergeMode: .overwrite)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "localA1", "the page is saved in one transaction")
+        XCTAssertEqual(try entryLabels(), ["accounts/a1/UPDATE/PENDING"])
     }
 
     func test_givenTargetOverridingIdsToSkip_whenSyncDownLeaveIfChangedOfTwoPages_thenHookCalledOnceWithSyncSoup() throws {

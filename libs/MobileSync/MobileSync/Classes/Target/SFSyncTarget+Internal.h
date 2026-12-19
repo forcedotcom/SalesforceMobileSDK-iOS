@@ -32,6 +32,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Ids of the records not to save, computed inside the transaction of the save (nil with an error if it fails).
+typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transaction, NSError * _Nullable * _Nullable error);
+
 /// Records to save in one soup, as part of a save done in one transaction (a page of a sync down can span several soups).
 @interface SFSyncSaveBatch : NSObject
 @property (nonatomic, copy, readonly) NSString *soupName;
@@ -40,11 +43,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, readonly) NSString *idFieldName;
 /// Field of the records compared to the ids to skip (nil: the records are never skipped). Its value is the record's own id, or the id of its parent for the children of a record tree.
 @property (nonatomic, copy, readonly, nullable) NSString *skipFieldName;
+/// Ids to skip for this batch only (the ones of the save apply when nil)
+@property (nonatomic, copy, nullable) SFSyncSkipIdsBlock skipIds;
 + (instancetype)batchWithSoupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName skipFieldName:(nullable NSString *)skipFieldName;
 @end
-
-/// Ids of the records not to save, computed inside the transaction of the save (nil with an error if it fails).
-typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transaction, NSError * _Nullable * _Nullable error);
 
 @interface SFSyncTarget ()
 

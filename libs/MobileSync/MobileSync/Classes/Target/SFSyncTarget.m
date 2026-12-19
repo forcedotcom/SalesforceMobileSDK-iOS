@@ -143,6 +143,34 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     [self saveInLocalStore:syncManager batches:@[batch] syncId:syncId cleanFirst:YES dropQueueEntries:drop skipIds:skipIds];
 }
 
+// Saves the records of a briefcase page in one transaction: `args` holds the syncManager, the syncId and the groups of records
+// ({soupName, records, idFieldName}, one per soup and key). The key of a group finds the row that a record replaces. The hook getIdsToSkip
+// (target-wide key, read once) or, by default, the dirty rows of each soup by its own key decide what is skipped.
+// Not part of the interface: called by selector from the briefcase target (Swift cannot see this header)
+- (void)briefcaseCleanAndSaveGroups:(NSDictionary *)args {
+    SFMobileSyncSyncManager *syncManager = args[@"syncManager"];
+    NSNumber *syncId = args[@"syncId"];
+    NSArray<NSDictionary *> *groups = args[@"groups"];
+    if (groups.count == 0) return;
+    BOOL leaveIfChanged = [self currentSaveMergeMode] == SFSyncStateMergeModeLeaveIfChanged;
+    BOOL override = leaveIfChanged && [self overridesIdsToSkip];
+    SFSyncSkipIdsBlock skipIds = leaveIfChanged ? [self skipIdsBlockForMergeMode:SFSyncStateMergeModeLeaveIfChanged syncManager:syncManager soupName:groups.firstObject[@"soupName"]] : nil;
+    NSMutableArray<SFSyncSaveBatch *> *batches = [NSMutableArray new];
+    for (NSDictionary *group in groups) {
+        NSString *soupName = group[@"soupName"];
+        NSString *idField = group[@"idFieldName"];
+        SFSyncSaveBatch *batch = [SFSyncSaveBatch batchWithSoupName:soupName records:group[@"records"] idFieldName:idField
+                                                     skipFieldName:!leaveIfChanged ? nil : (override ? self.idFieldName : idField)];
+        if (leaveIfChanged && !override) {
+            batch.skipIds = ^NSSet *(SFSmartStoreTransaction *transaction, NSError **error) {
+                return [[self getDirtyRecordIdsInTransaction:transaction soupName:soupName idField:idField error:error] set];
+            };
+        }
+        [batches addObject:batch];
+    }
+    [self saveInLocalStore:syncManager batches:batches syncId:syncId cleanFirst:YES dropQueueEntries:YES skipIds:override ? skipIds : nil];
+}
+
 // The class of the hierarchy of `cls` that implements `selector` (the most derived one that does not just inherit it)
 - (Class)classDefiningSelector:(SEL)selector of:(Class)cls {
     while (class_getSuperclass(cls) && class_getMethodImplementation(cls, selector) == class_getMethodImplementation(class_getSuperclass(cls), selector)) {
@@ -366,16 +394,24 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     }
     BOOL committed = [smartStore performTransaction:^(SFSmartStoreTransaction *transaction) {
         // Leave-if-changed: dirty records are evaluated here, in the transaction that saves, so that nothing can edit a record between the check and the save
-        NSSet *idsToSkip = nil;
+        NSSet *allIdsToSkip = nil;
         if (skipIds) {
-            idsToSkip = skipIds(transaction, &blockError);
-            if (!idsToSkip) {
+            allIdsToSkip = skipIds(transaction, &blockError);
+            if (!allIdsToSkip) {
                 [transaction failWithError:blockError ?: [NSError errorWithDomain:@"SFSyncTarget" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not read the dirty records"}]];
                 return;
             }
         }
         for (NSUInteger i = 0; i < batches.count; i++) {
             SFSyncSaveBatch *batch = batches[i];
+            NSSet *idsToSkip = allIdsToSkip;
+            if (batch.skipIds) {
+                idsToSkip = batch.skipIds(transaction, &blockError);
+                if (!idsToSkip) {
+                    [transaction failWithError:blockError ?: [NSError errorWithDomain:@"SFSyncTarget" code:1 userInfo:@{NSLocalizedDescriptionKey: @"Could not read the dirty records"}]];
+                    return;
+                }
+            }
             NSMutableArray *recordsFromSmartStore = [NSMutableArray new];
             NSMutableArray *recordsFromServer = [NSMutableArray new];
             NSMutableArray *idsToDrop = drop ? [NSMutableArray new] : nil;
