@@ -3786,6 +3786,54 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertTrue(recreate.fields["Phone"] is NSNull, "a cleared field is sent as an explicit null: \(recreate.fields)")
     }
 
+    func test_givenRejectedUpdateWhoseEntriesWereDroppedMeanwhile_whenDependantPending_thenDependantStillSent() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "c1", type: "Contact", fields: ["LastName": "c"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "x"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "c1", changes: ["AccountId": "acc1"])
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.objectId == "acc1" {
+                try? store.performTransaction { transaction in
+                    do { try SyncQueue.dropEntries(in: transaction, soupName: QueueSyncUpTests.accounts, ids: ["acc1"]) } catch { transaction.fail(with: error as NSError) }
+                }
+            }
+        }
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(target: RecordingQueueTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "LastName", "AccountId"]))
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(labels().contains("PATCH Contact/c1"), "the entry that blocked it is gone: the dependant is sent, not parked: \(labels())")
+    }
+
+    func test_givenInconclusiveUpsertDestination_when404OnUpdateWithServerIdInBody_thenParkedNotRecreated() throws {
+        let target = accountsUpsertTarget()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(300)) }
+        RecordingQueueTarget.responder = { call in
+            if call.method == "UPSERT" { return .failure(self.restError(300)) }
+            return call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
+        }
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "e1"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ParentId": "001000000000001AAA"])
+
+        _ = try runQueueSync(target: target, options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c", "ParentId"]))
+
+        XCTAssertFalse(labels().contains("RECREATE Account"), "an unresolved destination may hold the referenced id: \(labels())")
+    }
+
+    func test_given404OnUpdateOfExternalIdCleared_whenRecreated_thenNullSentExplicitly() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "ExtId__c": "e1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ExtId__c": NSNull()])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ExtId__c"]))
+
+        let recreate = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.method == "RECREATE" }, "\(labels())")
+        XCTAssertTrue(recreate.fields["ExtId__c"] is NSNull, "\(recreate.fields)")
+    }
+
     func test_given404OnUpdateRecreated_whenLaterCreateUsesOldServerIdAsExternalId_thenStillSentAsUpsert() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

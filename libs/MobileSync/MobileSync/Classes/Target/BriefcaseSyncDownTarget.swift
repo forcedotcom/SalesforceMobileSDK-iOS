@@ -339,8 +339,12 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
             return briefcaseInfo(for: record)?.soupName
         }
         
+        // Each object type is saved (and its dirty records read) by its own key, not by the target-wide one
+        let targetIdFieldName = idFieldName
+        defer { idFieldName = targetIdFieldName }
         soupRecords.forEach { (soupName: String?, soupRecords: [[String : Any]]) in
             guard let soupName = soupName else { return }
+            idFieldName = soupRecords.first.flatMap { briefcaseInfo(for: $0)?.idFieldName } ?? targetIdFieldName
             super.cleanAndSaveRecordsToLocalStore(syncManager: syncManager, soupName: soupName, records: soupRecords, syncId: syncId)
         }
     }

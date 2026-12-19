@@ -626,12 +626,12 @@ public class QueueSyncUpTask: SFSyncTask {
                 var body: [String: Any] = [:]
                 let modificationDate = queueTarget?.modificationDateFieldName ?? ""
                 let refs = refMap
-                for name in fieldlist where stored[name] != nil && name != "Id" && name != idField && name != keyField && name != modificationDate && name != "attributes" && !name.hasPrefix("__") && !name.hasPrefix("_soup") {
+                for name in fieldlist where stored[name] != nil && name != "Id" && name != idField && name != modificationDate && name != "attributes" && !name.hasPrefix("__") && !name.hasPrefix("_soup") {
                     let value = ownChanges[name] ?? stored[name]!
                     body[name] = (value as? String).flatMap { refs[$0] } ?? value
                 }
                 let queuedIds = try queuedRecordKeys(transaction)
-                let unresolvedDestination = deferredUpserts.contains { staleUpserts.contains($0.entryId) }
+                let unresolvedDestination = !conservativeTypes.isEmpty || deferredUpserts.contains { staleUpserts.contains($0.entryId) }
                 let unsafe = body.values.contains { value in
                     guard let string = value as? String else { return false }
                     let key = QueueSyncUpTask.orderKey(string)
@@ -1399,7 +1399,15 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool) throws -> Bool {
         let lastError = QueueSyncUpTarget.lastError(error)
-        let children = try park ? dependants(of: entry) : []
+        // The entry may be gone already (a sync down saved its record while the request was in flight): it blocks nothing then
+        var children: [QueueEntry] = []
+        if park {
+            var exists = false
+            try transact { transaction in
+                exists = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first != nil
+            }
+            if exists { children = try dependants(of: entry) }
+        }
         var written = false
         // (a child left pending because a blocker was retried blocks the later entries as a retried seed, when the replay passes it)
         var waiting: [QueueEntry] = []

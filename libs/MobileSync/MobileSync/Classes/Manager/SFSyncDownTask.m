@@ -44,7 +44,12 @@
     __block SFSyncDownTargetFetchCompleteBlock continueFetchBlockRecurse = ^(NSArray *records) {};
     
     if (mergeMode == SFSyncStateMergeModeLeaveIfChanged) {
-        idsToSkip = [NSOrderedSet orderedSetWithSet:[target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName]];
+        NSSet *legacyIds = [target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName];
+        idsToSkip = [NSOrderedSet orderedSetWithSet:legacyIds];
+        // The hook is called once per sync: the saves of the pages reuse this answer
+        target.legacyIdsToSkipOfSync = [target overridesIdsToSkip] ? legacyIds : nil;
+    } else {
+        target.legacyIdsToSkipOfSync = nil;
     }
     
     SFSyncDownTargetFetchErrorBlock failBlock = ^(NSError *error) {
