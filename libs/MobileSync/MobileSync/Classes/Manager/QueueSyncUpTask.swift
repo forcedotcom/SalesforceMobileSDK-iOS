@@ -631,7 +631,7 @@ public class QueueSyncUpTask: SFSyncTask {
                     body[name] = (value as? String).flatMap { refs[$0] } ?? value
                 }
                 let queuedIds = try queuedRecordKeys(transaction)
-                let unresolvedDestination = !conservativeTypes.isEmpty || deferredUpserts.contains { staleUpserts.contains($0.entryId) }
+                let unresolvedDestination = !blocks.conservativeTypes.isEmpty || deferredUpserts.contains { staleUpserts.contains($0.entryId) }
                 let unsafe = body.values.contains { value in
                     guard let string = value as? String else { return false }
                     let key = QueueSyncUpTask.orderKey(string)
