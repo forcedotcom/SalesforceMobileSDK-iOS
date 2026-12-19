@@ -3074,6 +3074,26 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnRename_whenLaterReparentToParkedAccount_thenRecreateOmitsTheParkedReference() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "b"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "b1"])
+        // parked by an earlier run
+        let parked = try queueEntries().compactMap { $0[SmartStore.soupEntryId] as? NSNumber }
+        try store.performTransaction { transaction in
+            do { try SyncQueue.park(entryIds: parked, in: transaction) } catch { transaction.fail(with: error as NSError) }
+        }
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ParentId__c": "acc2"])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name", "ParentId__c"]))
+
+        let recreate = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.label == "RECREATE Account" }, "\(labels())")
+        XCTAssertEqual(recreate.fields["Name"] as? String, "a1")
+        XCTAssertNil(recreate.fields["ParentId__c"], "the reference to a record with a parked entry is not sent early")
+    }
+
     func test_given404OnUpdateAndLaterEntryReferencesUnsentCreate_whenOverwrite_thenRecreateBodyLeavesThatFieldToTheQueue() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

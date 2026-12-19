@@ -468,6 +468,9 @@ public class QueueSyncUpTask: SFSyncTask {
             // A reference to a local id that is not replaced yet (a create further in the queue) is not sent: the entry that carries
             // it is replayed after that create, or parked behind it if it is rejected
             for (name, value) in fields where (value as? String).map({ SyncTarget.isLocalId($0) }) ?? false { fields[name] = nil }
+            // Nor a reference to a record that has a parked entry: the edit that set it (queued later, a dependant of the parked entry) would be applied early
+            let parkedRecordIds = Set(try parkedEntries().map { $0.recordId })
+            for (name, value) in fields where (value as? String).map({ parkedRecordIds.contains($0) }) ?? false { fields[name] = nil }
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
         }

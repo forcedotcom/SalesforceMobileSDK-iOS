@@ -754,7 +754,7 @@ An `UPDATE` answered with HTTP 404 and error code `NOT_FOUND` or `ENTITY_IS_DELE
 - Pass the `fieldlist` to `SyncOptions.newSyncOptions(forSyncUp:mergeMode:)`. It is ignored for everything else.
 - If the local row was removed while the update was in flight, nothing is re-created: the entry gets a normal record-level permanent error.
 - A stop requested while the update is in flight is honored before the re-create: nothing is posted, the entry stays pending.
-- A field of the cached row that still holds a local id (a reference to a create further in the queue) is left out of the re-create body: the entry that carries it is replayed after that create, or parked behind it if it is rejected.
+- A field of the cached row that still holds a local id (a reference to a create further in the queue) is left out of the re-create body: the entry that carries it is replayed after that create, or parked behind it if it is rejected. So is a field that holds the id of a record that has a parked entry.
 - If the cached row holds the external id of an older upsert that is rejected or deferred (and this entry does not assign it), the record is not re-created: the entry is parked as a dependant of that upsert, so the repaired upsert cannot overwrite the newer edit.
 
 ### Sync Down Consistency
