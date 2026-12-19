@@ -491,7 +491,14 @@ public class QueueSyncUpTask: SFSyncTask {
             // The ids of the records that have a parked entry (canonical form: the queue holds 15 characters where the cached row may hold 18)
             parkedRecordIds = Set(try parkedEntries().map { QueueSyncUpTask.orderKey($0.recordId) })
         } catch {
-            return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
+            // The record soup was removed while the update was in flight: the row is gone with it
+            refreshSoupExists(entry.soupName)
+            if soupExists(entry.soupName) {
+                return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
+            }
+            rowFound = false
+            entryGone = false
+            laterExternalIdProblem = false
         }
         // The entry was dropped while the update was in flight (by a sync down): nothing is written
         if entryGone { return replay(from: next) }
@@ -628,11 +635,11 @@ public class QueueSyncUpTask: SFSyncTask {
         return assignsBlockedUpsertKey(entry)
     }
 
-    /// An update that gives a blocked upsert's external id to its record, together with other fields, cannot be sent: the older
-    /// upsert would land on that record at the next run and overwrite those newer fields. (Alone, the key is harmless: later
-    /// entries of that record wait.)
+    /// An update that gives a blocked upsert's external id to its record cannot be sent, alone or with other fields: the older
+    /// upsert would land on that record at the next run and overwrite the newer values it already received (or receives with
+    /// this update). The update waits behind the upsert, and with it the later entries of that record.
     private func assignsBlockedUpsertKey(_ entry: QueueEntry) -> Bool {
-        guard entry.kind == .update, entry.changes.count > 1, let type = entry.sobjectType,
+        guard entry.kind == .update, let type = entry.sobjectType,
               let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = entry.changes[field] else { return false }
         return isBlockedUpsertKey(type: type, field: field, raw: raw)
     }

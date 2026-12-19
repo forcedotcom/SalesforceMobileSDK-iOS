@@ -342,6 +342,10 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             if (dropQueueEntries && [idValue isKindOfClass:[NSString class]]) {
                 [allIds addObject:idValue];
             }
+            // Queue entries are keyed by the Id (the key of the target can be another field)
+            if (dropQueueEntries && ![batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]]) {
+                [allIds addObject:record[@"Id"]];
+            }
         }
         [preparedBatches addObject:prepared];
     }
@@ -393,6 +397,25 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                             NSMutableDictionary *byId = [record mutableCopy];
                             byId[SOUP_ENTRY_ID] = holder;
                             record = byId;
+                        }
+                    }
+                }
+                // No soup entry id, and the save goes by another key than the Id: the record can carry the Id of a row that has another value of that
+                // key (the key changed on the server). The key would not find that row and the save would insert a second row with the same Id
+                if (!record[SOUP_ENTRY_ID] && ![batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
+                    NSNumber *holder = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:nil];
+                    if (holder) {
+                        NSDictionary *holderRow = [transaction retrieveEntries:@[holder] fromSoup:batch.soupName error:&blockError].firstObject;
+                        if (blockError) {
+                            [transaction failWithError:blockError];
+                            return;
+                        }
+                        id incomingKey = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
+                        id holderKey = [SFJsonUtils projectIntoJson:holderRow path:batch.idFieldName];
+                        if (incomingKey && ![incomingKey isEqual:holderKey]) {
+                            NSMutableDictionary *byHolder = [record mutableCopy];
+                            byHolder[SOUP_ENTRY_ID] = holder;
+                            record = byHolder;
                         }
                     }
                 }

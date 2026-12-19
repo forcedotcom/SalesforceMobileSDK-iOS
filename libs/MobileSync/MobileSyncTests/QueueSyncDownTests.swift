@@ -626,6 +626,42 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    private func seedKeyedHolder() throws -> [String: Any] {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "old", "ExtId": "eOld"])
+        try edit(c, "B", "localB")
+        return ["Id": "B", "ExtId": "eNew", "Name": "server", "attributes": ["type": "Custom__c"]]
+    }
+
+    func test_givenTargetKeyedByOtherFieldAndNoSoupEntryId_whenIncomingIdHeldByRowWithOtherKeyAndSyncDownOverwrite_thenHolderSavedNoDuplicate() throws {
+        let incoming = try seedKeyedHolder()
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom2, mergeMode: .overwrite)
+
+        let rows = try allRecords(QueueSyncDownTests.custom2).filter { $0["Id"] as? String == "B" }
+        XCTAssertEqual(rows.count, 1, "an Id is never held by two rows")
+        XCTAssertEqual(name(rows.first), "server")
+        XCTAssertEqual(try entryLabels(), [])
+        let sync = try replayQueue()
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenTargetKeyedByOtherFieldAndNoSoupEntryId_whenIncomingIdHeldByDirtyRowWithOtherKeyAndSyncDownLeaveIfChanged_thenDirtyRowKeptAndSent() throws {
+        let incoming = try seedKeyedHolder()
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom2, mergeMode: .leaveIfChanged)
+
+        let rows = try allRecords(QueueSyncDownTests.custom2).filter { $0["Id"] as? String == "B" }
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(name(rows.first), "localB")
+        XCTAssertEqual(try entryLabels(), ["customs2/B/UPDATE/PENDING"])
+        let sync = try replayQueue()
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.map { $0.label }, ["PATCH Custom__c/B"])
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
     func test_givenTargetOverridingGetIdsToSkip_whenIncomingNewKeyAddressesRowOfSkippedOldKey_thenRecordSaved() throws {
         try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
         let row = try XCTUnwrap(try record(QueueSyncDownTests.accounts, "a1"))

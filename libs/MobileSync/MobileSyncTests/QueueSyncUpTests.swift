@@ -2050,9 +2050,9 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(target: accountsUpsertTarget())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact", "PATCH Contact/srvB", "LOOKUP Contact"],
-                       "the write invalidated the cache: X is looked up again, and the newer edit of its new destination waits")
-        XCTAssertEqual(try queueEntries().count, 4)
+        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact"],
+                       "the update that gives X to srvB waits behind the blocked upsert of X, so X never moves in this run")
+        XCTAssertEqual(try queueEntries().count, 5)
     }
 
     func test_givenSingleUpsertRejected_whenSynced_thenNoLookupAndRecordLevelError() throws {
@@ -2121,8 +2121,8 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(target: accountsUpsertTarget())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact", "PATCH Contact/srvB", "LOOKUP Contact"])
-        XCTAssertEqual(try queueEntries().count, 4)
+        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact"], "the update that gives X to srvB waits behind the blocked upsert of X")
+        XCTAssertEqual(try queueEntries().count, 5)
     }
 
     /// Nobody owns X when the deferred upsert looks it up (404, cached); a later write gives X to B: the next edit of B
@@ -2144,8 +2144,8 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(target: accountsUpsertTarget())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact", "PATCH Contact/srvB", "LOOKUP Contact"])
-        XCTAssertEqual(try queueEntries().count, 3)
+        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact"], "the update that gives X to srvB waits behind the blocked upsert of X, and with it the next edit of srvB")
+        XCTAssertEqual(try queueEntries().count, 4)
     }
 
     /// The upsert is deferred because its destination (looked up while a block is active) is the blocked record A;
@@ -2167,7 +2167,7 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(target: accountsUpsertTarget())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["PATCH Contact/srvA", "LOOKUP Contact", "PATCH Contact/srvC", "LOOKUP Contact"])
+        XCTAssertEqual(labels(), ["PATCH Contact/srvA", "LOOKUP Contact", "PATCH Contact/srvD"], "the key update of srvC waits behind the deferred upsert; srvD is a record the upsert does not target")
         XCTAssertEqual(try queueEntries().count, 3)
     }
 
@@ -2191,8 +2191,8 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(target: accountsUpsertTarget())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact", "PATCH Contact/\(contactB)", "LOOKUP Contact"])
-        XCTAssertEqual(try queueEntries().count, 3)
+        XCTAssertEqual(labels(), ["POST Account", "LOOKUP Contact"], "the update that gives X to the contact waits behind the blocked upsert, and the create that refers to it")
+        XCTAssertEqual(try queueEntries().count, 4)
     }
 
     /// The upsert is rejected (not deferred); its destination looks like "not found", then a write gives its external id to
@@ -2213,9 +2213,8 @@ class QueueSyncUpTests: XCTestCase {
         let sync = try runQueueSync(target: accountsUpsertTarget())
 
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(labels().filter { !$0.hasPrefix("LOOKUP") }.count, 2, "\(labels())")
-        XCTAssertEqual(labels().last, "LOOKUP Contact", "\(labels())")
-        XCTAssertEqual(try queueEntries().count, 2)
+        XCTAssertEqual(labels().filter { !$0.hasPrefix("LOOKUP") }, ["UPSERT Contact"], "the key update and the newer edit wait behind the rejected upsert: \(labels())")
+        XCTAssertEqual(try queueEntries().count, 3)
 
         // Retry once the app un-parks the rejected upsert: it (now landing on srvC) goes first, then the newer edit
         try SyncQueue.unpark(store: store)
@@ -2224,7 +2223,8 @@ class QueueSyncUpTests: XCTestCase {
         RecordingQueueTarget.responder = { _ in .success(nil) }
         try runQueueSync(target: accountsUpsertTarget())
         let writes = labels().dropFirst(firstRun).filter { !$0.hasPrefix("LOOKUP") }
-        XCTAssertEqual(writes.count, 2, "\(labels())")
+        XCTAssertEqual(writes.count, 3, "\(labels())")
+        XCTAssertEqual(writes.first, "UPSERT Contact", "the upsert goes first: \(labels())")
         XCTAssertEqual(writes.last, "PATCH Contact/srvC", "\(labels())")
         XCTAssertEqual(try queueEntries().count, 0)
     }
@@ -2955,9 +2955,9 @@ class QueueSyncUpTests: XCTestCase {
         let second = try reSync(name: "q")
 
         XCTAssertEqual(second.status, .done)
-        XCTAssertEqual(RecordingQueueTarget.calls.dropFirst(before).filter { $0.method == "PATCH" }.count, 1,
-                       "the newer edit must not be sent before the parked older upsert, which now lands on this record")
-        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+        XCTAssertEqual(RecordingQueueTarget.calls.dropFirst(before).filter { $0.method == "PATCH" }.count, 0,
+                       "neither the update that gives X to the record nor the newer edit is sent before the parked older upsert")
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED", "PARKED"])
     }
 
     func test_givenThousandsOfParkedUpsertsSharingAKey_whenNextRunReplays_thenNoStackOverflow() throws {
@@ -3237,6 +3237,37 @@ class QueueSyncUpTests: XCTestCase {
 
         XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
         let entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == "acc1" }, "the entry is not dropped")
+        XCTAssertTrue("\(entry["lastError"] ?? "")".contains("No record with"), "\(entry)")
+    }
+
+    func test_givenParkedUpsertWithOlderName_whenNewerNameSentThenKeyOnlyUpdateQueued_thenKeyUpdateWaitsSoRetryCannotRestoreOldName() throws {
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "srvB", type: "Contact", fields: ["LastName": "b"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("old", extra: ["ExtId__c": "K"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvB", changes: ["LastName": "new"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvB", changes: ["ExtId__c": "K"])
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(target: accountsUpsertTarget())
+
+        XCTAssertEqual(sync.status, .done, "\(labels())")
+        XCTAssertFalse(RecordingQueueTarget.calls.contains { $0.method == "PATCH" && $0.fields["ExtId__c"] != nil }, "the key must not move to srvB while the older upsert is parked: \(labels())")
+        XCTAssertTrue(try queueEntries().contains { $0["recordId"] as? String == "srvB" && $0["changes"] as? [String: Any] != nil && ($0["changes"] as? [String: Any])?["ExtId__c"] != nil })
+    }
+
+    func test_given404OnUpdate_whenRecordSoupRemovedWhileRequestInFlight_thenRecordErrorNotSyncFailure() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.label == "PATCH Account/acc1" { store.removeSoup(QueueSyncUpTests.accounts) }
+        }
+
+        let sync = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name"]))
+
+        XCTAssertEqual(sync.status, .done, "a removed soup is a missing row, not a failed sync: \(sync.error ?? "")")
+        XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
+        let entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == "acc1" })
         XCTAssertTrue("\(entry["lastError"] ?? "")".contains("No record with"), "\(entry)")
     }
 
