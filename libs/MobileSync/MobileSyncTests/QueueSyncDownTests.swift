@@ -522,6 +522,19 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName), "sync down does not create the queue soup")
     }
 
+    func test_givenStoreWithoutQueueSoupAndCustomIdFieldOnLocalRow_whenSyncDownOverwrite_thenRecordSavedAndNoQueueSoupCreated() throws {
+        try seedServerRecord(QueueSyncDownTests.custom, id: "x1", type: "Custom__c", idField: "ExtId", fields: ["Name": "old", "Id": "local_123_456"])
+        store.removeSoup(SyncQueue.soupName)
+        var server = serverAccount("x1", "server", idField: "ExtId")
+        server["Id"] = "a00000000000001AAA"
+
+        let sync = try runSyncDown(StubSyncDownTarget(pages: [[server]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom, mergeMode: .overwrite)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.custom, "x1", idField: "ExtId")), "server")
+        XCTAssertFalse(store.soupExists(forName: SyncQueue.soupName), "sync down does not create the queue soup")
+    }
+
     // MARK: AC23 more than a chunk
 
     func test_givenMoreIdsThanChunk_whenSyncDownOverwrite_thenAllEntriesDropped() throws {

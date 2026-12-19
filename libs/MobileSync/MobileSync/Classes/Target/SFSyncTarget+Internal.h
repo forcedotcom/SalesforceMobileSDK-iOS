@@ -57,6 +57,7 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 
 /// Saves the batches in one transaction (see `saveInLocalStore:...dropQueueEntries:`). With `skipIds` (merge mode leave-if-changed), the ids to skip are
 /// computed after the transaction started: the records whose `skipFieldName` value is in the set are neither saved nor have their queue entries dropped.
+/// The ids come from the skip policy of the caller: no further dirty check is made here, so the guarantee is the one of that policy.
 /// A failure is kept in saveError.
 - (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager batches:(NSArray<SFSyncSaveBatch *> *)batches syncId:(nullable NSNumber *)syncId cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(nullable SFSyncSkipIdsBlock)skipIds;
 

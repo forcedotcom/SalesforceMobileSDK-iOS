@@ -384,10 +384,10 @@ public class QueueSyncUpTask: SFSyncTask {
         // Tracked like a deferred upsert: a later write may move its external id to another record
         deferredUpserts.append(entry)
         rejectedUpserts.insert(entry.entryId)
-        lookupDestination(entry, bump: false) { [self] destination in
-            blockDestination(destination, type: type)
-            replay(from: next)
-        }
+        // Looked up when an entry that could address the destination is reached (as for an upsert whose destination went stale): an
+        // entry that sends nothing, such as the delete of this record (it never reached the server), does not depend on the network
+        staleUpserts.insert(entry.entryId)
+        replay(from: next)
     }
 
     /// A write changed the server and may have moved an external id: the cached destinations are dropped and the deferred
@@ -476,7 +476,8 @@ public class QueueSyncUpTask: SFSyncTask {
             for (name, value) in fields where (value as? String).map({ SyncTarget.isLocalId($0) }) ?? false { fields[name] = nil }
             // Nor a reference to a record that has a parked entry: the edit that set it (queued later, a dependant of the parked entry) would be applied early
             // (ids are compared in their canonical form: the queue holds 15 characters where the cached row may hold 18)
-            let parkedRecordIds = Set(try parkedEntries().map { QueueSyncUpTask.orderKey($0.recordId) })
+            // (and one that a parked or rejected upsert resolved to in this run: replay would park the entry that sets it)
+            let parkedRecordIds = Set(try parkedEntries().map { QueueSyncUpTask.orderKey($0.recordId) }).union(blockedIds)
             for (name, value) in fields where (value as? String).map({ parkedRecordIds.contains(QueueSyncUpTask.orderKey($0)) }) ?? false { fields[name] = nil }
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)

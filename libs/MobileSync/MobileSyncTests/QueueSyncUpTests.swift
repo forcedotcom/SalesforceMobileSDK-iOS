@@ -3129,6 +3129,52 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
+    func test_given404OnUpdate_whenRowReferencesCreateSentEarlierInTheRun_thenRecreateCarriesTheServerId() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        let parent = try createAccount("parent")
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ParentId__c": parent])
+        RecordingQueueTarget.responder = { call in
+            if call.method == "POST" && call.label != "RECREATE Account" { return .success(["id": "001000000000099AAA"]) }
+            return call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
+        }
+
+        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name", "ParentId__c"]))
+
+        let recreate = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.label == "RECREATE Account" }, "\(labels())")
+        XCTAssertEqual(recreate.fields["ParentId__c"] as? String, "001000000000099AAA", "\(labels())")
+    }
+
+    func test_given404OnRename_whenReparentedToServerRecordThatParkedUpsertResolvesTo_thenRecreateOmitsIt() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000001AAA", type: "Account", fields: ["Name": "target"])
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.accounts, record: newAccount("older", extra: ["ExtId__c": "X"]))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["ParentId__c": "001000000000001AAA"])
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "001000000000001"]) }
+        RecordingQueueTarget.responder = { call in
+            if call.method == "UPSERT" { return .failure(self.restError(400)) }
+            return call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil)
+        }
+
+        _ = try runQueueSync(target: accountsUpsertTarget(), options: recreateOptions(.overwrite, fieldlist: ["Name", "ParentId__c"]))
+
+        if let recreate = RecordingQueueTarget.calls.first(where: { $0.label == "RECREATE Account" }) {
+            XCTAssertNil(recreate.fields["ParentId__c"], "replay would park the reparent: the re-create must not carry it")
+        }
+    }
+
+    func test_givenUpsertCreateAndLocalDelete_whenUpsertRejected_thenDeleteRunsWithoutLookup() throws {
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(503)) }
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400, ["error": "bad"])) }
+
+        let sync = try runQueueSync(target: upsertTarget())
+
+        XCTAssertEqual(sync.status, .done, "\(labels())")
+        XCTAssertEqual(try queueEntries().count, 0, "\(labels())")
+    }
+
     func test_given404OnUpdateAndLaterEntryReferencesUnsentCreate_whenOverwrite_thenRecreateBodyLeavesThatFieldToTheQueue() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])

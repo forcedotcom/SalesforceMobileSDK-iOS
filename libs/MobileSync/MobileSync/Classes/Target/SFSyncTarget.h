@@ -83,7 +83,7 @@ extern NSString * const kSyncTargetLastError;
  * Save records in local store (marked as clean), as a sync down with the given merge mode does.
  * With merge mode leave-if-changed, records that are dirty (see getIdsToSkip) at the time of the save are left alone, with
  * their queue entries: the check is made in the transaction that saves the records, so a record edited after the sync down
- * started (but before its page was saved) is not overwritten. With overwrite, same as the method without merge mode.
+ * started (but before its page was saved) is not overwritten. That guarantee holds with the default skip policy only: a target that overrides getIdsToSkip decides alone, and its answer is used as it is. With overwrite, same as the method without merge mode.
  * This is the entry point used by sync downs. It calls cleanAndSaveRecordsToLocalStore:soupName:records:syncId:, which is the method
  * to override to customize how a page is saved (the merge mode applies to the default save and to the built-in targets that override it).
  * @param syncManager The sync manager
