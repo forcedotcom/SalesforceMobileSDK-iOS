@@ -695,6 +695,60 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(try record(c, "B", idField: "Id")), "old", "the override names the record by its Id")
     }
 
+    func test_givenOtherRowHoldingIncomingKeyIsDirty_whenRedirectedSaveOverwrite_thenDirtyRowKeepsItsKey() throws {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "K"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "b", "ExtId": "J"])
+        try edit(c, "A", "localA")
+        let incoming: [String: Any] = ["Id": "B", "ExtId": "K", "Name": "server", "attributes": ["type": "Custom__c"]]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: c, mergeMode: .overwrite)
+
+        XCTAssertEqual(try record(c, "A", idField: "Id")?["ExtId"] as? String, "K", "the key of a row with a local change is never cleared")
+        XCTAssertEqual(try entryLabels(), ["customs2/A/UPDATE/PENDING"])
+    }
+
+    func test_givenOtherRowHoldsIncomingDottedKey_whenRedirectedSaveOverwrite_thenStaleDottedKeyCleared() throws {
+        try registerRecordSoup("dotted", idPath: "Parent.Id", extraPaths: ["Id"])
+        _ = try seedServerRecord("dotted", id: "A", type: "Thing", fields: ["Name": "a", "Parent": ["Id": "P1"]])
+        _ = try seedServerRecord("dotted", id: "B", type: "Thing", fields: ["Name": "b", "Parent": ["Id": "P2"]])
+        let incoming: [String: Any] = ["Id": "B", "Parent": ["Id": "P1"], "Name": "server", "attributes": ["type": "Thing"]]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "Parent.Id"), soupName: "dotted", mergeMode: .overwrite)
+
+        let rows = try allRecords("dotted")
+        XCTAssertEqual(rows.filter { ($0["Parent"] as? [String: Any])?["Id"] as? String == "P1" }.count, 1, "\(rows)")
+        XCTAssertEqual(rows.filter { $0["Id"] as? String == "B" }.count, 1)
+        XCTAssertEqual(name(try record("dotted", "B", idField: "Id")), "server")
+        let store = try XCTUnwrap(self.store)
+        let query = try XCTUnwrap(QuerySpec.buildExactQuerySpec(soupName: "dotted", path: "Parent.Id", matchKey: "P1", orderPath: "Id", order: .ascending, pageSize: 10))
+        XCTAssertEqual(try store.query(using: query, startingFromPageIndex: 0).count, 1)
+    }
+
+    func test_givenRowAndQueuedEditUnderFifteenCharacterId_whenSyncDownOverwriteWithEighteenCharacterForm_thenOneRowAndEditDropped() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "001000000000001", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "001000000000001", "local")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("001000000000001AAA", "server")]]), mergeMode: .overwrite)
+
+        let rows = try allRecords(QueueSyncDownTests.accounts)
+        XCTAssertEqual(rows.count, 1, "\(rows)")
+        XCTAssertEqual(name(rows.first), "server")
+        XCTAssertEqual(try entryLabels(), [])
+    }
+
+    func test_givenDirtyRowUnderFifteenCharacterId_whenSyncDownLeaveIfChangedWithEighteenCharacterForm_thenRowAndEditKept() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "001000000000001", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "001000000000001", "local")
+
+        try runSyncDown(StubSyncDownTarget(pages: [[serverAccount("001000000000001AAA", "server")]]), mergeMode: .leaveIfChanged)
+
+        let rows = try allRecords(QueueSyncDownTests.accounts)
+        XCTAssertEqual(rows.count, 1, "\(rows)")
+        XCTAssertEqual(name(rows.first), "local")
+        XCTAssertEqual(try entryLabels().count, 1)
+    }
+
     func test_givenTargetOverridingGetIdsToSkip_whenIncomingNewKeyAddressesRowOfSkippedOldKey_thenRecordSaved() throws {
         try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
         let row = try XCTUnwrap(try record(QueueSyncDownTests.accounts, "a1"))

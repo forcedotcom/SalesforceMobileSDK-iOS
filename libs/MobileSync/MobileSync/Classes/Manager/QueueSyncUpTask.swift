@@ -245,6 +245,9 @@ public class QueueSyncUpTask: SFSyncTask {
             // Entry that cannot be replayed: record-level error
             if let problem = problem(with: entry, recordExists: recordExists) {
                 if !permanentFailure(entry, error: QueueSyncUpTarget.recordError(problem)) { return }
+                // An upsert parked before its request (its row is gone) still owns a destination on the server: a newer edit of the record that
+                // owns its key must not overtake it, so the destination is tracked like the one of a rejected upsert
+                if upsertKey(of: entry) != nil { return resolveRejectedUpsert(entry, next: index + 1) }
                 index += 1
                 continue
             }

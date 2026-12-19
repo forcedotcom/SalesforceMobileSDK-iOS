@@ -3240,6 +3240,21 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertTrue("\(entry["lastError"] ?? "")".contains("No record with"), "\(entry)")
     }
 
+    func test_givenUpsertParkedBeforeRequestBecauseRowEvicted_whenNewerUpdateOfRecordOwningItsKey_thenUpdateWaits() throws {
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "srvB", type: "Contact", fields: ["LastName": "b"])
+        let created = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("old", extra: ["ExtId__c": "K"]))
+        let localId = try XCTUnwrap(created["Id"] as? String)
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "srvB", changes: ["LastName": "new"])
+        try store.remove(entryIds: [try XCTUnwrap(try record(QueueSyncUpTests.contacts, localId)?[SmartStore.soupEntryId] as? NSNumber)], forSoupNamed: QueueSyncUpTests.contacts)
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvB"]) }
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+
+        _ = try runQueueSync(target: upsertTarget())
+
+        XCTAssertFalse(labels().contains("PATCH Contact/srvB"), "the edit must not overtake the parked upsert that would land on srvB: \(labels())")
+        XCTAssertTrue(try queueEntries().contains { $0["recordId"] as? String == "srvB" })
+    }
+
     func test_givenParkedUpsertWithOlderName_whenNewerNameSentThenKeyOnlyUpdateQueued_thenKeyUpdateWaitsSoRetryCannotRestoreOldName() throws {
         try seedServerRecord(QueueSyncUpTests.contacts, id: "srvB", type: "Contact", fields: ["LastName": "b"])
         _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("old", extra: ["ExtId__c": "K"]))
