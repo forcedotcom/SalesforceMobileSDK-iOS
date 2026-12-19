@@ -380,8 +380,8 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             NSMutableDictionary<NSString *, NSString *> *remaps = drop ? [NSMutableDictionary new] : nil;
             for (__strong NSDictionary *record in preparedBatches[i]) {
                 // A soup entry id naming a row whose Id differs from the incoming one, while another row holds the incoming Id, cannot be honored
-                // (two rows would end up with the same Id and the queued edit could not replay): the save goes by the Id, to the row that holds it
-                if (record[SOUP_ENTRY_ID] && [batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
+                // (two rows would end up with the same Id and the queued edit could not replay): the save goes to the row that holds it (whatever the key of the target)
+                if (record[SOUP_ENTRY_ID] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
                     NSDictionary *carriedRow = [transaction retrieveEntries:@[record[SOUP_ENTRY_ID]] fromSoup:batch.soupName error:&blockError].firstObject;
                     if (blockError) {
                         [transaction failWithError:blockError];
@@ -391,7 +391,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                         NSNumber *holder = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:nil];
                         if (holder && ![holder isEqualToNumber:record[SOUP_ENTRY_ID]]) {
                             NSMutableDictionary *byId = [record mutableCopy];
-                            [byId removeObjectForKey:SOUP_ENTRY_ID];
+                            byId[SOUP_ENTRY_ID] = holder;
                             record = byId;
                         }
                     }

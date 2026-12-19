@@ -448,6 +448,7 @@ public class QueueSyncUpTask: SFSyncTask {
         var entryGone = false
         var laterExternalIdProblem = false
         var currentChanges: [String: Any] = [:]
+        var laterValues: [Any] = []
         var parkedRecordIds = Set<String>()
         do {
             try transact { transaction in
@@ -460,6 +461,8 @@ public class QueueSyncUpTask: SFSyncTask {
                 currentChanges = QueueEntry(currentRaw)?.changes ?? entry.changes
                 // This entry or a later one of the record assigns the external id field
                 let entries = try pendingEntries(transaction, entry.soupName, entry.recordId)
+                // What the later pending edits of the record set: it is in the cached row too, and reaches the server in the re-create body
+                laterValues = entries.filter { $0.sequence > entry.sequence }.flatMap { Array($0.changes.values) }
                 if let field = queueTarget?.externalIdFieldName(), !field.isEmpty {
                     laterExternalIdProblem = entries.contains { $0.sequence >= entry.sequence && $0.changes[field] != nil }
                 }
@@ -469,7 +472,8 @@ public class QueueSyncUpTask: SFSyncTask {
                 }
                 guard let stored = try record(transaction, entry.soupName, entry.recordId) else { return }
                 rowFound = true
-                for name in fieldlist where stored[name] != nil && name != idField && name != "attributes" && !name.hasPrefix("__") && !name.hasPrefix("_soup") {
+                let modificationDate = queueTarget?.modificationDateFieldName ?? ""
+                for name in fieldlist where stored[name] != nil && name != idField && name != modificationDate && name != "attributes" && !name.hasPrefix("__") && !name.hasPrefix("_soup") {
                     fields[name] = stored[name]
                 }
             }
@@ -518,9 +522,10 @@ public class QueueSyncUpTask: SFSyncTask {
         // A reference to a record that is parked, blocked or not created yet is neither sent nor left out (the record would be re-created
         // unlinked and marked clean): the update is parked, and the re-create happens on a later run. A write of this run may have moved
         // the destination of a parked upsert: those lookups are refreshed first
-        let referenceValues = fields.values.compactMap { $0 as? String }.filter { QueueSyncUpTask.looksLikeId($0) }
+        let referenceValues = (Array(fields.values) + laterValues).compactMap { $0 as? String }.filter { QueueSyncUpTask.looksLikeId($0) }
         let proceed: () -> Void = { [self] in
-            let unsafe = fields.values.compactMap { $0 as? String }.contains {
+            let laterMapped: [Any] = laterValues.map { value in (value as? String).flatMap { refMap[$0] } ?? value }
+            let unsafe = (Array(fields.values) + laterMapped).compactMap { $0 as? String }.contains {
                 SyncTarget.isLocalId($0) || parkedRecordIds.contains(QueueSyncUpTask.orderKey($0)) || blockedIds.contains(QueueSyncUpTask.orderKey($0))
             }
             if unsafe {

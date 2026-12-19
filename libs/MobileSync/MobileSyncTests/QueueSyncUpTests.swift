@@ -3192,6 +3192,54 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertTrue("\(entry["lastError"] ?? "")".contains("not re-created"), "\(entry)")
     }
 
+    func test_given404OnFirstEdit_whenLaterPendingEditReferencesParkedRecordOutsideFieldlist_thenNothingRecreatedAndUpdateParked() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "b"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "b1"])
+        let parked = try queueEntries().compactMap { $0[SmartStore.soupEntryId] as? NSNumber }
+        try store.performTransaction { transaction in
+            do { try SyncQueue.park(entryIds: parked, in: transaction) } catch { transaction.fail(with: error as NSError) }
+        }
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Phone": "p1"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1", "ParentId__c": "acc2"])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Phone", "Name"]))
+
+        XCTAssertFalse(labels().contains("RECREATE Account"), "part of the later edit (Name) must not reach the server before it is parked: \(labels())")
+        let first = try XCTUnwrap(try queueEntries().filter { $0["recordId"] as? String == "acc1" }.min { ($0["sequence"] as? Int ?? 0) < ($1["sequence"] as? Int ?? 0) })
+        XCTAssertEqual(status(first), "PARKED")
+    }
+
+    func test_given404OnUpdate_whenFieldlistHoldsModificationDate_thenRecreateBodyOmitsIt() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a", "LastModifiedDate": "2020-01-01T00:00:00.000+0000"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+
+        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name", "LastModifiedDate"]))
+
+        let recreate = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.label == "RECREATE Account" }, "\(labels())")
+        XCTAssertEqual(recreate.fields["Name"] as? String, "a1")
+        XCTAssertNil(recreate.fields["LastModifiedDate"], "the read-only modification date is not sent, as in a normal update")
+    }
+
+    func test_given404OnUpdate_whenRowEvictedWhileRequestInFlight_thenRecordErrorNotSilentlyPending() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
+        RecordingQueueTarget.responder = { call in call.label == "PATCH Account/acc1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.label == "PATCH Account/acc1", let row = try? record(QueueSyncUpTests.accounts, "acc1"), let soupEntryId = row[SmartStore.soupEntryId] as? NSNumber {
+                try? store.remove(entryIds: [soupEntryId], forSoupNamed: QueueSyncUpTests.accounts)
+            }
+        }
+
+        _ = try runQueueSync(options: recreateOptions(.overwrite, fieldlist: ["Name"]))
+
+        XCTAssertFalse(labels().contains("RECREATE Account"), "\(labels())")
+        let entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == "acc1" }, "the entry is not dropped")
+        XCTAssertTrue("\(entry["lastError"] ?? "")".contains("No record with"), "\(entry)")
+    }
+
     func test_given404OnRename_whenKeyUpdateMovesParkedUpsertDestinationToReparentTarget_thenUpdateParkedAndNotRecreated() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Contact", fields: ["Name": "a"])
         try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000002AAA", type: "Account", fields: ["Name": "b", "ExtId__c": "old"])

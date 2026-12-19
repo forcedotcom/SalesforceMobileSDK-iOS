@@ -191,6 +191,7 @@ class QueueSyncDownTests: XCTestCase {
     private static let accounts = "accounts"
     private static let contacts = "contacts"
     private static let custom = "customs"
+    private static let custom2 = "customs2"
 
     private var store: SmartStore!
     private var syncManager: SyncManager!
@@ -202,6 +203,7 @@ class QueueSyncDownTests: XCTestCase {
         try registerRecordSoup(QueueSyncDownTests.accounts)
         try registerRecordSoup(QueueSyncDownTests.contacts, extraPaths: ["AccountId"])
         try registerRecordSoup(QueueSyncDownTests.custom, idPath: "ExtId")
+        try registerRecordSoup(QueueSyncDownTests.custom2, idPath: "ExtId", extraPaths: ["Id"])
         syncManager = try XCTUnwrap(SyncManager.sharedInstance(store: store))
     }
 
@@ -582,6 +584,45 @@ class QueueSyncDownTests: XCTestCase {
         let sync = try replayQueue()
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.map { $0.label }, ["PATCH Account/X"])
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    private func seedKeyedClash() throws -> [String: Any] {
+        let c = QueueSyncDownTests.custom2
+        _ = try seedServerRecord(c, id: "A", type: "Custom__c", fields: ["Name": "a", "ExtId": "eA"])
+        _ = try seedServerRecord(c, id: "B", type: "Custom__c", fields: ["Name": "old", "ExtId": "eB"])
+        try edit(c, "B", "localB")
+        let carried = try XCTUnwrap(try record(c, "A", idField: "Id"))
+        return ["Id": "B", "ExtId": "eNew", "Name": "server", "attributes": ["type": "Custom__c"], SmartStore.soupEntryId: carried[SmartStore.soupEntryId] as Any]
+    }
+
+    func test_givenTargetKeyedByOtherFieldAndClashingSoupEntryId_whenSyncDownOverwriteThenSyncUp_thenHolderRowSavedNoDuplicate() throws {
+        let incoming = try seedKeyedClash()
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom2, mergeMode: .overwrite)
+
+        let rows = try allRecords(QueueSyncDownTests.custom2).filter { $0["Id"] as? String == "B" }
+        XCTAssertEqual(rows.count, 1, "an Id is never held by two rows")
+        XCTAssertEqual(name(rows.first), "server")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.custom2, "A")), "a", "the carried row is left alone")
+        XCTAssertEqual(try entryLabels(), [])
+        let sync = try replayQueue()
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenTargetKeyedByOtherFieldAndClashingSoupEntryId_whenSyncDownLeaveIfChangedThenSyncUp_thenDirtyHolderKeptAndSent() throws {
+        let incoming = try seedKeyedClash()
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]], idFieldName: "ExtId"), soupName: QueueSyncDownTests.custom2, mergeMode: .leaveIfChanged)
+
+        let rows = try allRecords(QueueSyncDownTests.custom2).filter { $0["Id"] as? String == "B" }
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(name(rows.first), "localB")
+        XCTAssertEqual(try entryLabels(), ["customs2/B/UPDATE/PENDING"])
+        let sync = try replayQueue()
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.map { $0.label }, ["PATCH Custom__c/B"])
         XCTAssertEqual(try queueEntries().count, 0)
     }
 
