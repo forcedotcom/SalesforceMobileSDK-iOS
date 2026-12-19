@@ -1003,6 +1003,28 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(Set(entry["localIdFields"] as? [String] ?? []), ["AccountId", "ExtId__c"], "both fields held a local id: the create stays a plain create")
     }
 
+    func test_givenOneLocalIdUnambiguousAndOneInTwoSoups_whenSyncDownReplacesBothRows_thenOnlyUnambiguousReferenceRewritten() throws {
+        let one = try XCTUnwrap(try syncManager.createLocal(soupName: QueueSyncDownTests.accounts, record: ["Name": "one", "attributes": ["type": "Account"]])["Id"] as? String)
+        let two = try XCTUnwrap(try syncManager.createLocal(soupName: QueueSyncDownTests.accounts, record: ["Name": "two", "attributes": ["type": "Account"]])["Id"] as? String)
+        let rows = try allRecords(QueueSyncDownTests.accounts)
+        let oneEntryId = try XCTUnwrap(rows.first { $0["Id"] as? String == one }?[SmartStore.soupEntryId] as? NSNumber)
+        let twoEntryId = try XCTUnwrap(rows.first { $0["Id"] as? String == two }?[SmartStore.soupEntryId] as? NSNumber)
+        // an older store: the second local id also names a row of another soup
+        try seedServerRecord(QueueSyncDownTests.contacts, id: two, type: "Contact", fields: ["Name": "same id"])
+        _ = try store.upsert(entries: [SyncQueue.buildEntry(sequence: 1000, soupName: QueueSyncDownTests.custom, recordId: "local_c", sobjectType: "Thing", kind: .create, changes: ["Name": "c", "AccountId": one, "ExtId__c": two])], forSoupNamed: SyncQueue.soupName)
+        let page: [[String: Any]] = [
+            ["Id": "001A", "Name": "s1", "attributes": ["type": "Account"], SmartStore.soupEntryId: oneEntryId],
+            ["Id": "001B", "Name": "s2", "attributes": ["type": "Account"], SmartStore.soupEntryId: twoEntryId]]
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [page]), mergeMode: .overwrite)
+
+        let entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == "local_c" })
+        let changes = try XCTUnwrap(entry["changes"] as? [String: Any])
+        XCTAssertEqual(changes["AccountId"] as? String, "001A")
+        XCTAssertEqual(changes["ExtId__c"] as? String, two, "which record the reference meant cannot be told")
+        XCTAssertEqual(Set(entry["localIdFields"] as? [String] ?? []), ["AccountId"], "only the rewritten field has local provenance")
+    }
+
     func test_givenSoupIndexingIdButNotLocalFlag_whenSyncDownLeaveIfChanged_thenDirtyRowAndEntryNotLost() throws {
         let indices = ["Id", "Name"].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
         try store.registerSoup(withName: "noflag", withIndices: indices)

@@ -260,7 +260,7 @@ public final class SyncQueue: NSObject {
     @objc(remapReferencesInTransaction:idMap:idSoups:replacedIn:error:)
     static func remapReferences(in transaction: SmartStore.Transaction, idMap: [String: String], idSoups: [String], replacedIn: String) throws {
         let pageSize: UInt = 1000
-        for (localId, _) in idMap {
+        for (localId, serverId) in idMap {
             // Older stores made local ids unique per soup only: when several soups hold that id, the references cannot be attributed to one record
             if try soupsUsing(localId: localId, idSoups: idSoups, replacedIn: replacedIn, in: transaction).count > 1 { continue }
             let data = try JSONSerialization.data(withJSONObject: [localId])
@@ -272,11 +272,11 @@ public final class SyncQueue: NSObject {
             while true {
                 let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: [localId, "%\(literal)%"]) as? [[Any]] ?? []
                 for case let raw as [String: Any] in rows.compactMap({ $0.first }) {
-                    if var mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: idMap) {
+                    if var mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: [localId: serverId]) {
                         // The fields of a create that held the local id: when one is the external id field the create stays a plain create (it must not become an upsert on the server id)
                         if raw[kindField] as? String == Kind.create.rawValue, let changes = raw[changesField] as? [String: Any] {
-                            // every id of the map: the rewrite replaces them all in this pass, the next iteration would no longer find them
-                            let replaced = changes.filter { ($0.value as? String).map { idMap[$0] != nil } ?? false }.keys
+                            // only this id (the ones of the other iterations are merged when their pass rereads the entry)
+                            let replaced = changes.filter { ($0.value as? String) == localId }.keys
                             if !replaced.isEmpty {
                                 mapped[localIdFieldsField] = Array(Set((raw[localIdFieldsField] as? [String] ?? []) + replaced)).sorted()
                             }
