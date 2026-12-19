@@ -446,10 +446,13 @@ public class QueueSyncUpTask: SFSyncTask {
                     return
                 }
                 // This entry or a later one of the record assigns the external id field
+                let entries = try pendingEntries(transaction, entry.soupName, entry.recordId)
                 if let field = queueTarget?.externalIdFieldName(), !field.isEmpty {
-                    laterExternalIdProblem = try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
-                        $0.sequence >= entry.sequence && $0.changes[field] != nil
-                    }
+                    laterExternalIdProblem = entries.contains { $0.sequence >= entry.sequence && $0.changes[field] != nil }
+                }
+                // Another entry of the record is parked or deferred (its fields are in the cached row but were not sent): the row is not what the server should get
+                if entries.contains(where: { $0.entryId != entry.entryId && ($0.status == SyncQueue.Status.parked.rawValue || ($0.kind != .delete && isDeferred($0))) }) {
+                    laterExternalIdProblem = true
                 }
                 guard let stored = try record(transaction, entry.soupName, entry.recordId) else { return }
                 rowFound = true
@@ -467,7 +470,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         // The entry was dropped while the update was in flight (by a sync down): nothing is written
         if entryGone { return replay(from: next) }
-        // This entry or a later one assigns the external id: the cached row holds a value that is not validated yet (it may be rounded), so nothing is posted from it
+        // This entry or a later one assigns the external id (the cached row holds a value that is not validated yet), or another entry of the record is parked or deferred (its fields are in the cached row): nothing is posted from the row
         if laterExternalIdProblem {
             if parkDependant(entry) { replay(from: next) }
             return
@@ -1036,6 +1039,8 @@ public class QueueSyncUpTask: SFSyncTask {
     private func completeDelete(_ transaction: SmartStore.Transaction, _ entry: QueueEntry) throws {
         // The record is gone: every other entry for it goes too (earlier entries of a record that never reached the
         // server, or leftovers of one that did)
+        // The entry may have been dropped while the delete was in flight (a sync down saved the record): what is queued now is newer than the delete
+        guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return }
         var ids = try entryIds(transaction, entry.soupName, entry.recordId)
         if !ids.contains(entry.entryId) { ids.append(entry.entryId) }
         try transaction.remove(entryIds: ids, forSoupNamed: SyncQueue.soupName)

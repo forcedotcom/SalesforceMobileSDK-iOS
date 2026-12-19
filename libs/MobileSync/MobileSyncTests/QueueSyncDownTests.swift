@@ -837,6 +837,19 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "42")), "old", "the subclass asked to skip that key")
     }
 
+    func test_givenRecordAddressedBySoupEntryIdWithOtherId_whenSyncDownOverwrite_thenEntriesOfReplacedRowDropped() throws {
+        let row = try seedServerRecord(QueueSyncDownTests.accounts, id: "001A", type: "Account", fields: ["Name": "a"])
+        let soupEntryId = try XCTUnwrap(row[SmartStore.soupEntryId] as? NSNumber)
+        try edit(QueueSyncDownTests.accounts, "001A", "local")
+        XCTAssertEqual(try queueEntries().count, 1)
+        let page: [[String: Any]] = [["Id": "001B", "Name": "server", "attributes": ["type": "Account"], SmartStore.soupEntryId: soupEntryId]]
+
+        _ = try runSyncDown(StubSyncDownTarget(pages: [page]), mergeMode: .overwrite)
+
+        XCTAssertNil(try record(QueueSyncDownTests.accounts, "001A"))
+        XCTAssertEqual(try queueEntries().count, 0, "the entries of the row that was replaced go with it")
+    }
+
     func test_givenCreateWithLocalIdInExternalIdField_whenSyncDownReplacesThatLocalRow_thenCreateStaysPlain() throws {
         let indices = ["Id", "MyKey", "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted].compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) }
         try store.registerSoup(withName: "keyed", withIndices: indices)

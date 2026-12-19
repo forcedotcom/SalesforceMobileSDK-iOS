@@ -340,7 +340,10 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     }
 
     // Checked outside of the transaction (the store cannot be called from inside one)
-    BOOL drop = dropQueueEntries && [SFSDKSyncQueue hasQueueEntriesToDropInStore:smartStore ids:allIds];
+    // (a record addressed by its soup entry id replaces that row whatever its Id: the check by ids does not cover it)
+    BOOL addressedBySoupEntryId = NO;
+    for (SFSyncSaveBatch *batch in batches) for (NSDictionary *record in batch.records) if (record[SOUP_ENTRY_ID]) addressedBySoupEntryId = YES;
+    BOOL drop = dropQueueEntries && (addressedBySoupEntryId || [SFSDKSyncQueue hasQueueEntriesToDropInStore:smartStore ids:allIds]);
 
     // Saving in bulk (and dropping the queue entries), in one transaction
     __block NSError *blockError = nil;
@@ -420,18 +423,19 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 // the value of the id field, which can be the Id of an unrelated row.
 - (nullable NSString *)queueIdOfReplacedRowForRecord:(NSDictionary *)record batch:(SFSyncSaveBatch *)batch transaction:(SFSmartStoreTransaction *)transaction error:(NSError **)error {
     NSString *queueId = nil;
-    if ([batch.idFieldName isEqualToString:@"Id"]) {
+    NSNumber *soupEntryId = record[SOUP_ENTRY_ID];
+    if (!soupEntryId && [batch.idFieldName isEqualToString:@"Id"]) {
         queueId = record[@"Id"];
     } else {
-        NSNumber *soupEntryId = record[SOUP_ENTRY_ID];
         // The id field is a path that SmartStore follows when it upserts (`Parent.Id`): resolved the same way
         id idValue = [SFJsonUtils projectIntoJson:record path:batch.idFieldName];
         if (!soupEntryId && [idValue isKindOfClass:[NSString class]]) {
             soupEntryId = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:batch.idFieldName fieldValue:idValue error:error];
         }
         if (!soupEntryId) return nil;
+        // A record addressed by its soup entry id replaces that row, whatever the incoming Id: the entries are those of the row
         NSDictionary *existing = [transaction retrieveEntries:@[soupEntryId] fromSoup:batch.soupName error:error].firstObject;
-        queueId = existing[@"Id"];
+        queueId = existing[@"Id"] ?: ([batch.idFieldName isEqualToString:@"Id"] ? record[@"Id"] : nil);
     }
     return [queueId isKindOfClass:[NSString class]] && queueId.length > 0 ? queueId : nil;
 }
