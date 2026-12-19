@@ -547,6 +547,42 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(try entryLabels(), ["accounts/X/UPDATE/PENDING"], "the placeholder row had no Id: the update of the other row stays")
     }
 
+    func test_givenIncomingRecordAddressingPlaceholderRowWithIdOfAnotherRow_whenSyncDownOverwriteThenSyncUp_thenNoDuplicateIdAndEditSent() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "X", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "X", "localX")
+        let placeholder = try XCTUnwrap(store.upsert(entries: [["Name": "placeholder", "attributes": ["type": "Account"]]], forSoupNamed: QueueSyncDownTests.accounts).first as? [String: Any])
+        var incoming = serverAccount("X", "server")
+        incoming[SmartStore.soupEntryId] = placeholder[SmartStore.soupEntryId]
+
+        try runSyncDown(StubSyncDownTarget(pages: [[incoming]]), mergeMode: .overwrite)
+
+        XCTAssertEqual(try allRecords(QueueSyncDownTests.accounts).filter { $0["Id"] as? String == "X" }.count, 1, "an Id is never held by two rows")
+        XCTAssertEqual(try entryLabels(), ["accounts/X/UPDATE/PENDING"])
+        RecordingQueueTarget.reset()
+        let expectation = self.expectation(description: "queue sync finished")
+        var finished = false
+        let started = try syncManager.syncUp(target: RecordingQueueTarget(), options: SyncOptions.newSyncOptions(forSyncUp: [], mergeMode: .overwrite), soupName: SyncQueue.soupName, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !finished { finished = true; expectation.fulfill() }
+        }
+        wait(for: [expectation], timeout: 30)
+        let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.map { $0.label }, ["PATCH Account/X"])
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenTargetOverridingGetIdsToSkip_whenIncomingNewKeyAddressesRowOfSkippedOldKey_thenRecordSaved() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "a1", type: "Account", fields: ["Name": "old"])
+        let row = try XCTUnwrap(try record(QueueSyncDownTests.accounts, "a1"))
+        var incoming = serverAccount("a1new", "server")
+        incoming[SmartStore.soupEntryId] = row[SmartStore.soupEntryId]
+
+        try runSyncDown(PolicySkipSyncDownTarget(pages: [[incoming]]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1new")), "server", "the override compares the incoming key only")
+        XCTAssertNil(try record(QueueSyncDownTests.accounts, "a1"))
+    }
+
     // MARK: AC23 more than a chunk
 
     func test_givenMoreIdsThanChunk_whenSyncDownOverwrite_thenAllEntriesDropped() throws {

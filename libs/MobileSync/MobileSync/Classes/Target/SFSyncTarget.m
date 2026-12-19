@@ -392,6 +392,18 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                         continue;
                     }
                 }
+                // A record that replaces a row by its soup entry id but whose Id belongs to another row would leave two rows with the same Id
+                // (and the queued edit of the other row would fail the next sync up): it is not saved, the other row and its entries stay
+                if (drop && record[SOUP_ENTRY_ID] && [batch.idFieldName isEqualToString:@"Id"] && [record[@"Id"] isKindOfClass:[NSString class]] && [record[@"Id"] length] > 0) {
+                    NSNumber *ownerEntryId = [transaction lookupSoupEntryIdForSoupName:batch.soupName forFieldPath:@"Id" fieldValue:record[@"Id"] error:&blockError];
+                    if (blockError) {
+                        [transaction failWithError:blockError];
+                        return;
+                    }
+                    if (ownerEntryId && ![ownerEntryId isEqualToNumber:record[SOUP_ENTRY_ID]]) {
+                        continue;
+                    }
+                }
                 // Read before the save: the row that the save replaces
                 if (drop) {
                     NSString *queueId = [self queueIdOfReplacedRowForRecord:record batch:batch transaction:transaction error:&blockError];

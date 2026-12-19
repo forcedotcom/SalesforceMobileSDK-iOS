@@ -581,7 +581,7 @@ SFParentChildrenSyncUpTarget *target =
 
 ## Sync-Up Queue and Local Write API
 
-The sync manager can record local changes in an ordered queue, one entry per change, for any number of record soups. `QueueSyncUpTarget` replays the queue in the order the changes were made, sending only the fields that changed. The flag-based sync-up targets do not read the queue, and apps that never call the write API are unaffected.
+The sync manager can record local changes in an ordered queue, one entry per change, for any number of record soups. `QueueSyncUpTarget` replays the queue in the order the changes were made, sending only the fields that changed. The flag-based sync-up targets do not read the queue. Besides `QueueSyncUpTarget`, a sync down in `OVERWRITE` mode also reads and removes the queued entries of the records it saves (see [sync down](#sync-down-consistency)), when the queue soup exists. Apps that never call the write API are unaffected.
 
 
 
@@ -772,6 +772,7 @@ iOS save paths:
 
 iOS details:
 - **Matching:** ids are matched on `(soupName, recordId)`, in chunks of 500. Queue entries are keyed by the record's `Id`: with a target whose `idFieldName` is another field, the entries dropped are those of the `Id` of the row that the save replaces (read in the transaction before the save; none for a new row), not those of the id field's value, which can be the `Id` of an unrelated row. A dotted id field (`Parent.Id`) is followed the way SmartStore follows it when it upserts. If the store has no queue soup, nothing happens and nothing is created.
+- **Placeholder row:** an `OVERWRITE` save of a record addressed by its soup entry id (`_soupEntryId`) whose `Id` already belongs to another row is skipped: two rows never hold the same `Id`, and the other row keeps its queued entries (they are replayed normally). A target that overrides `getIdsToSkip` is not affected by this rule beyond its own answer, which is compared on the incoming key only.
 - **`LEAVE_IF_CHANGED` re-check:** dirtiness is read again inside the save transaction, so an edit made while the sync down runs is never overwritten. A parent-children sync skips the whole tree when the parent or any child is dirty, a child being dirty by its own row too (a child moved locally to another parent protects the incoming tree of its former parent). With the default briefcase target a record is skipped when it is dirty in the soup being saved: the dirty rows of its other soups never cause a skip. A subclass that overrides `getIdsToSkip:soupName:` (even to return `super`'s result plus its own key) gets the aggregated dirty ids of all the soups, as before; its answer replaces the default and is used as it is (it is not additive, and the never-overwritten guarantee of the previous bullet is only as good as that answer), including in a parent-children sync down, where no child-dirty check is added on top. The dirty flag is compared as a number, so it is found whether or not the soup indexes `__local__`.
 - **Failure:** if the transaction fails, the sync down fails (status `failed`) and the page is not reported as saved.
 - **Internal API:** the entries are removed through `SyncQueue.dropEntries` (not public).
