@@ -28,6 +28,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class SFMobileSyncSyncManager;
+@class SFSmartStoreTransaction;
 
 typedef void (^SFSyncDownTargetFetchCompleteBlock) (NSArray* _Nullable records) NS_SWIFT_NAME(SyncDownCompletionBlock);
 typedef void (^SFSyncDownTargetFetchErrorBlock) (NSError * _Nullable e) NS_SWIFT_NAME(SyncDownErrorBlock);
@@ -110,9 +111,19 @@ NS_SWIFT_NAME(SyncDownTarget)
  * during a sync down with merge mode leave-if-changed
  * @param syncManager The sync manager
  * @param soupName The soup
- * @return set of ids
+ * @return set of ids. An override replaces the default (dirty records): it is not additive, and it is used as it is.
  */
 - (NSOrderedSet *)getIdsToSkip:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName;
+
+/**
+ * Same as getIdsToSkip but reads the store through the given transaction. Called by the save of a sync down with merge mode
+ * leave-if-changed, inside the transaction that saves the records. A target that overrides getIdsToSkip but not this method keeps its own policy: its answer replaces the default dirty check and is used as it is (not added to it).
+ * @param transaction The transaction of the save
+ * @param soupName The soup
+ * @param error Set if the ids could not be read
+ * @return set of ids, nil on failure
+ */
+- (nullable NSOrderedSet *)getIdsToSkipInTransaction:(SFSmartStoreTransaction *)transaction soupName:(NSString *)soupName error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(getIdsToSkip(in:soupName:));
 
 /**
  * Enum to/from string helper methods

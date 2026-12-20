@@ -3,4 +3,4 @@
 //
 
 #import "SyncManagerTestCase.h"
-
+#import "TestSyncDownTarget.h"

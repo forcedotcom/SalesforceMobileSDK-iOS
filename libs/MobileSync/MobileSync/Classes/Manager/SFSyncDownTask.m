@@ -23,6 +23,7 @@
  */
 
 #import "SFSyncDownTask.h"
+#import "SFSyncTarget+Internal.h"
 
 @implementation SFSyncDownTask
 
@@ -42,8 +43,17 @@
     __block NSOrderedSet* idsToSkip = nil;
     __block SFSyncDownTargetFetchCompleteBlock continueFetchBlockRecurse = ^(NSArray *records) {};
     
-    if (mergeMode == SFSyncStateMergeModeLeaveIfChanged) {
-        idsToSkip = [target getIdsToSkip:self.syncManager soupName:soupName];
+    target.legacyIdsToSkipOfSync = nil;
+    if (mergeMode == SFSyncStateMergeModeLeaveIfChanged && [target overridesIdsToSkip]) {
+        // A target that overrides the hook gets what dev141 did: the hook is read once, its answer filters the pages (by the target key) and nothing else is checked.
+        // Without an override, nothing is filtered before the save: the dirty rows are read in the transaction of the save, when a record cleaned since the fetch must not be skipped
+        NSSet *legacyIds = [target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName];
+        idsToSkip = [NSOrderedSet orderedSetWithSet:legacyIds];
+        target.legacyIdsToSkipOfSync = legacyIds;
+    } else if (mergeMode == SFSyncStateMergeModeLeaveIfChanged && [target overridesLegacySave]) {
+        // A legacy saver writes to the store itself, so the check of the save transaction does not reach it: its pages are filtered
+        // with the default dirty ids read when the sync starts, as before the queue (a save that calls super is checked again in the transaction)
+        idsToSkip = [NSOrderedSet orderedSetWithSet:[target legacyIdsToSkipOfTarget:target syncManager:self.syncManager soupName:soupName]];
     }
     
     SFSyncDownTargetFetchErrorBlock failBlock = ^(NSError *error) {
@@ -78,7 +88,15 @@
             NSArray* recordsToSave = idsToSkip && idsToSkip.count > 0 ? [strongSelf  removeWithIds:records idsToSkip:idsToSkip idField:target.idFieldName] : records;
             
             // Save to smartstore.
-            [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId];
+            // The merge mode reaches the target's (possibly overridden) cleanAndSaveRecordsToLocalStore:...syncId: through the entry point below.
+            // With leave-if-changed, the dirty records are evaluated again in the transaction of the save: the snapshot above does not see a record edited since
+            [target cleanAndSaveRecordsToLocalStore:self.syncManager soupName:soupName records:recordsToSave syncId:syncId mergeMode:mergeMode];
+            if (target.saveError) {
+                // The save (and the removal of the queue entries) was rolled back: fail rather than report records as synced
+                [strongSelf failSync:sync failureMessage:@"Saving the records in the local store failed" error:target.saveError];
+                continueFetchBlockRecurse = nil;
+                return;
+            }
             long long maxTimeStampRecords = [target getLatestModificationTimeStamp:records];
             if (maxTimeStampRecords >= 0) newMaxTimeStamp = maxTimeStampRecords > newMaxTimeStamp ? maxTimeStampRecords : newMaxTimeStamp;
             countFetched += records.count;

@@ -56,7 +56,7 @@ extension SyncDownTarget {
     }
 
     func nonDirtyRecordsIds(syncManager: SyncManager, soupName: String, idField: String, additionalPredicate: String) throws -> NSOrderedSet {
-        let sql = "SELECT {\(soupName):\(idField)} FROM {\(soupName)} WHERE {\(soupName):\(kSyncTargetLocal)} = '0' \(additionalPredicate) ORDER BY {\(soupName):\(idField)} ASC"
+        let sql = "SELECT {\(soupName):\(idField)} FROM {\(soupName)} WHERE {\(soupName):\(kSyncTargetLocal)} = 0 \(additionalPredicate) ORDER BY {\(soupName):\(idField)} ASC"
 
         return try idsWithQuery(sql, syncManager: syncManager)
     }

@@ -60,6 +60,8 @@ public final class SyncQueue: NSObject {
     /// Set on a create whose external id value was a local id when it was written: the create stays a plain POST after
     /// the local id is remapped to a server id.
     static let plainCreateField = "plainCreate"
+    /// `changes` fields of a CREATE whose local id value was replaced by the server id of a record that a sync down saved in place of the local one
+    static let localIdFieldsField = "localIdFields"
     /// Set on a create whose upsert the server accepted (204) without the record being identified: a delete of the record
     /// must not discard it as "never sent".
     static let acceptedUnresolvedField = "acceptedUnresolved"
@@ -132,6 +134,170 @@ public final class SyncQueue: NSObject {
         // MAX of no rows still returns one row holding NULL
         let max = ((rows.first as? [Any])?.first as? NSNumber)?.intValue ?? 0
         return max + 1
+    }
+
+    // MARK: Parking and dropping
+
+    /// Sets the status of entries of the queue, in the given transaction. Entries that no longer exist are skipped.
+    static func setStatus(_ status: Status, forEntryIds entryIds: [NSNumber], in transaction: SmartStore.Transaction) throws {
+        guard !entryIds.isEmpty else { return }
+        let rows = try transaction.retrieve(usingSoupEntryIds: entryIds, fromSoupNamed: soupName)
+        var updated: [[String: Any]] = []
+        for case var raw as [String: Any] in rows {
+            raw[statusField] = status.rawValue
+            updated.append(raw)
+        }
+        guard !updated.isEmpty else { return }
+        let saved = try transaction.upsert(entries: updated, forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId)
+        if saved.count != updated.count {
+            throw LocalWriteError.storeFailure.error("The queue entries were not saved")
+        }
+    }
+
+    /// Parks entries: they are no longer replayed until they are unparked.
+    static func park(entryIds: [NSNumber], in transaction: SmartStore.Transaction) throws {
+        try setStatus(.parked, forEntryIds: entryIds, in: transaction)
+    }
+
+    /// Puts parked entries back to `PENDING` (all the parked entries if `entryIds` is nil). The next replay sends them
+    /// in `sequence` order. `lastError` and `attempts` are kept.
+    static func unpark(store: SmartStore, entryIds: [NSNumber]? = nil) throws {
+        var ids = entryIds
+        if ids == nil {
+            let smartSql = "SELECT {\(soupName):\(SmartStore.soupEntryId)} FROM {\(soupName)} WHERE {\(soupName):\(statusField)} = '\(Status.parked.rawValue)'"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 100000) else {
+                throw LocalWriteError.storeFailure.error("Could not build the queue query")
+            }
+            let rows = try store.query(using: querySpec, startingFromPageIndex: 0) as? [[Any]] ?? []
+            ids = rows.compactMap { $0.first as? NSNumber }
+        }
+        let toUnpark = ids ?? []
+        try store.performTransaction { transaction in
+            do {
+                try setStatus(.pending, forEntryIds: toUnpark, in: transaction)
+            } catch {
+                transaction.fail(with: error as NSError)
+            }
+        }
+    }
+
+    /// Number of record ids per query of `dropEntries`.
+    static let dropChunkSize = 500
+
+    /// Removes all the entries (any status) of the given records of a soup, in its own transaction. Used when the
+    /// removal does not need to be atomic with a save (see `dropEntries(in transaction:...)` for the sync down paths).
+    /// Does nothing if the store has no queue soup.
+    /// - Throws: the store error; nothing is removed then.
+    static func dropEntries(in store: SmartStore, soupName recordSoupName: String, ids: [Any]) throws {
+        guard hasQueue(in: store, ids: ids) else { return }
+        var failure: Error?
+        try store.performTransaction { transaction in
+            do {
+                try dropEntries(in: transaction, soupName: recordSoupName, ids: ids)
+            } catch {
+                failure = error
+                transaction.fail(with: error as NSError)
+            }
+        }
+        if let failure = failure { throw failure }
+    }
+
+    /// Whether `dropEntries` has anything to do: the store has a queue soup and there are string ids.
+    /// Checked outside of a transaction (the store cannot be called from inside one).
+    @objc(hasQueueEntriesToDropInStore:ids:)
+    static func hasQueue(in store: SmartStore, ids: [Any]) -> Bool {
+        return ids.contains { $0 is String } && store.soupExists(forName: soupName)
+    }
+
+    /// Removes all the entries (any status) of the given records of a soup, inside the transaction of the caller.
+    /// Called by the sync down save paths in the same transaction as the save of the records, so that the queue and the
+    /// soup stay consistent (the sync down overwrote the local edits): either both are committed or none is.
+    /// Entries are matched on the soup name and the record id, whatever their kind: a CREATE entry (whose record id is a local id) is
+    /// matched when the ids include that local id, as the sync down save does for the row it replaces by custom key (the unsent create
+    /// goes with its row). The caller checks `hasQueue(in:ids:)` first.
+    /// - Parameters:
+    ///   - transaction: the transaction of the save
+    ///   - soupName: the soup the records were saved in
+    ///   - ids: the ids of the saved records (non-strings are ignored)
+    @objc(dropEntriesInTransaction:soupName:ids:error:)
+    static func dropEntries(in transaction: SmartStore.Transaction, soupName recordSoupName: String, ids: [Any]) throws {
+        let recordIds = ids.compactMap { $0 as? String }
+        let pageSize: UInt = 1000
+        var start = 0
+        while start < recordIds.count {
+            let chunk = Array(recordIds[start..<min(start + dropChunkSize, recordIds.count)])
+            start += dropChunkSize
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let smartSql = "SELECT {\(soupName):\(SmartStore.soupEntryId)} FROM {\(soupName)} WHERE {\(soupName):\(soupNameField)} = ? AND {\(soupName):\(recordIdField)} IN (\(placeholders))"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else { continue }
+            let args: [Any] = [recordSoupName] + chunk
+            var entryIds: [NSNumber] = []
+            var page: UInt = 0
+            while true {
+                let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: args)
+                entryIds.append(contentsOf: rows.compactMap { ($0 as? [Any])?.first as? NSNumber })
+                if rows.count < pageSize { break }
+                page += 1
+            }
+            if !entryIds.isEmpty {
+                try transaction.remove(entryIds: entryIds, forSoupNamed: soupName)
+            }
+        }
+    }
+
+    /// Replaces local ids by the given ids in the `parentRef` and the top-level string values of `changes` of the entries (the entries of
+    /// the records that carried those local ids are removed by `dropEntries` first). Called by the sync down save when a row of an unsent
+    /// create is replaced by the record of the server.
+    /// `idSoups`: the soups that have an index on `Id` (read before the transaction: a store cannot be called from inside one).
+    @objc(remapReferencesInTransaction:idMap:idSoups:replacedIn:error:)
+    static func remapReferences(in transaction: SmartStore.Transaction, idMap: [String: String], idSoups: [String], replacedIn: String) throws {
+        let pageSize: UInt = 1000
+        for (localId, serverId) in idMap {
+            // Older stores made local ids unique per soup only: when several soups hold that id, the references cannot be attributed to one record
+            if try soupsUsing(localId: localId, idSoups: idSoups, replacedIn: replacedIn, in: transaction).count > 1 { continue }
+            let data = try JSONSerialization.data(withJSONObject: [localId])
+            let literal = String(data: data, encoding: .utf8).map { String($0.dropFirst().dropLast()) } ?? "\"\(localId)\""
+            let smartSql = "SELECT {\(soupName):_soup} FROM {\(soupName)} WHERE {\(soupName):\(parentRefField)} = ? OR {\(soupName):\(changesField)} LIKE ?"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else { continue }
+            var rewritten: [[String: Any]] = []
+            var page: UInt = 0
+            while true {
+                let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: [localId, "%\(literal)%"]) as? [[Any]] ?? []
+                for case let raw as [String: Any] in rows.compactMap({ $0.first }) {
+                    if var mapped = QueueSyncUpTarget.remapped(raw, own: [:], refs: [localId: serverId]) {
+                        // The fields of a create that held the local id: when one is the external id field the create stays a plain create (it must not become an upsert on the server id)
+                        if raw[kindField] as? String == Kind.create.rawValue, let changes = raw[changesField] as? [String: Any] {
+                            // only this id (the ones of the other iterations are merged when their pass rereads the entry)
+                            let replaced = changes.filter { ($0.value as? String) == localId }.keys
+                            if !replaced.isEmpty {
+                                mapped[localIdFieldsField] = Array(Set((raw[localIdFieldsField] as? [String] ?? []) + replaced)).sorted()
+                            }
+                        }
+                        rewritten.append(mapped)
+                    }
+                }
+                if rows.count < Int(pageSize) { break }
+                page += 1
+            }
+            if !rewritten.isEmpty {
+                _ = try transaction.upsert(entries: rewritten, forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId)
+            }
+        }
+    }
+
+    /// The soups that hold (or held: `replacedIn`) a record with this Id, or a queue entry of such a record.
+    private static func soupsUsing(localId: String, idSoups: [String], replacedIn: String, in transaction: SmartStore.Transaction) throws -> Set<String> {
+        // the row that was replaced held the id too
+        var soups: Set<String> = [replacedIn]
+        for name in idSoups where name != soupName {
+            if (try? transaction.lookupSoupEntryId(soupNamed: name, fieldPath: "Id", fieldValue: localId)) ?? nil != nil { soups.insert(name) }
+        }
+        let smartSql = "SELECT {\(soupName):_soup} FROM {\(soupName)} WHERE {\(soupName):\(recordIdField)} = ?"
+        if let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1000) {
+            let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: [localId]) as? [[Any]] ?? []
+            for case let raw as [String: Any] in rows.compactMap({ $0.first }) { if let soup = raw[soupNameField] as? String { soups.insert(soup) } }
+        }
+        return soups
     }
 
     /// Builds a pending queue entry.
