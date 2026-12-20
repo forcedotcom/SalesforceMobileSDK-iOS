@@ -264,7 +264,7 @@ extension SyncManager {
         // The cached sync manager does not register the queue again if an app dropped all soups.
         // Cannot be done inside the transaction.
         SyncQueue.setupQueueSoupIfNeeded(store)
-        SyncQueue.registerFeatureMarker(for: store)
+        SFSDKAppFeatureMarkers.registerAppFeature(kSFAppFeatureSyncQueue, forUser: store.userAccount)
 
         var result: [String: Any]?
         try store.performTransaction { transaction in

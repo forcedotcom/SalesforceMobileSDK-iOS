@@ -184,22 +184,6 @@ class LocalWriteTests: XCTestCase {
         XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
     }
 
-    func test_givenGlobalStoreAndCurrentUser_whenCreateLocal_thenCurrentUserMarked() throws {
-        let user = try fakeUser("Current")
-        let original = UserAccountManager.shared.currentUserAccount
-        UserAccountManager.shared.currentUserAccount = user
-        defer {
-            UserAccountManager.shared.currentUserAccount = original
-            SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: user)
-        }
-        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: user)
-
-        try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
-
-        XCTAssertTrue(SFSDKAppFeatureMarkers.appFeatures(forUser: user).contains(kSFAppFeatureSyncQueue))
-        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
-    }
-
     func test_givenRecord_whenCreateLocal_thenRecordAndCreateEntryAreSaved() throws {
         let saved = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme", extra: ["Phone": "123"]))
 

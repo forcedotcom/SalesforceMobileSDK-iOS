@@ -25,7 +25,6 @@
 //  WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import Foundation
-import SalesforceSDKCore
 import SmartStore
 
 /// The sync-up queue: a soup (`mobilesync_queue`, one per store) holding the ordered list of local changes
@@ -99,11 +98,6 @@ public final class SyncQueue: NSObject {
     }
 
     // MARK: Registration
-
-    /// Registers the SQ app feature: the store's user, else the current user, else globally.
-    static func registerFeatureMarker(for store: SmartStore) {
-        SFSDKAppFeatureMarkers.registerAppFeature(kSFAppFeatureSyncQueue, forUser: store.userAccount ?? UserAccountManager.shared.currentUserAccount)
-    }
 
     /// Registers the queue soup in the given store if it is missing. If it exists with index paths or index
     /// types that differ from the expected specs (in any order), it is altered (with re-indexing) to match them.
