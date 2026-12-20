@@ -44,6 +44,8 @@
 		B7D3CABA218BA32B00780B72 /* SFLoggerTests.m in Sources */ = {isa = PBXBuildFile; fileRef = B7D3CAB9218BA32B00780B72 /* SFLoggerTests.m */; };
 		B7D3CABE218BC80600780B72 /* SFSDKSafeMutableArrayTests.m in Sources */ = {isa = PBXBuildFile; fileRef = B7D3CABB218BC80600780B72 /* SFSDKSafeMutableArrayTests.m */; };
 		B7D3CABF218BC80600780B72 /* SFSDKSafeMutableDictionaryTests.m in Sources */ = {isa = PBXBuildFile; fileRef = B7D3CABC218BC80600780B72 /* SFSDKSafeMutableDictionaryTests.m */; };
+		AA11BB22CC33DD44EE55FF03 /* SFSwiftDetectUtilSwiftTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF04 /* SFSwiftDetectUtilSwiftTests.swift */; };
+		AA11BB22CC33DD44EE55FF01 /* SFSwiftDetectUtilTests.m in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF02 /* SFSwiftDetectUtilTests.m */; };
 		B7D3CAC0218BC80600780B72 /* SFSDKSafeMutableSetTests.m in Sources */ = {isa = PBXBuildFile; fileRef = B7D3CABD218BC80600780B72 /* SFSDKSafeMutableSetTests.m */; };
 		F27137BD28405BB8003B3D69 /* SalesforceSDKCommonTestApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F27137BC28405BB8003B3D69 /* SalesforceSDKCommonTestApp.swift */; };
 		F27137BF28405BB8003B3D69 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F27137BE28405BB8003B3D69 /* ContentView.swift */; };
@@ -111,6 +113,8 @@
 		B7D3CAB9218BA32B00780B72 /* SFLoggerTests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SFLoggerTests.m; sourceTree = "<group>"; };
 		B7D3CABB218BC80600780B72 /* SFSDKSafeMutableArrayTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SFSDKSafeMutableArrayTests.m; sourceTree = "<group>"; };
 		B7D3CABC218BC80600780B72 /* SFSDKSafeMutableDictionaryTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SFSDKSafeMutableDictionaryTests.m; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF04 /* SFSwiftDetectUtilSwiftTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SFSwiftDetectUtilSwiftTests.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF02 /* SFSwiftDetectUtilTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SFSwiftDetectUtilTests.m; sourceTree = "<group>"; };
 		B7D3CABD218BC80600780B72 /* SFSDKSafeMutableSetTests.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SFSDKSafeMutableSetTests.m; sourceTree = "<group>"; };
 		F27137BA28405BB8003B3D69 /* SalesforceSDKCommonTestApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SalesforceSDKCommonTestApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F27137BC28405BB8003B3D69 /* SalesforceSDKCommonTestApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SalesforceSDKCommonTestApp.swift; sourceTree = "<group>"; };
@@ -198,6 +202,8 @@
 				B7D3CABB218BC80600780B72 /* SFSDKSafeMutableArrayTests.m */,
 				B7D3CABC218BC80600780B72 /* SFSDKSafeMutableDictionaryTests.m */,
 				B7D3CABD218BC80600780B72 /* SFSDKSafeMutableSetTests.m */,
+				AA11BB22CC33DD44EE55FF02 /* SFSwiftDetectUtilTests.m */,
+				AA11BB22CC33DD44EE55FF04 /* SFSwiftDetectUtilSwiftTests.swift */,
 			);
 			path = SalesforceSDKCommonTests;
 			sourceTree = "<group>";
@@ -518,6 +524,8 @@
 				B7182B012614346B00867BFE /* KeychainHelperTests.swift in Sources */,
 				B7D3CABE218BC80600780B72 /* SFSDKSafeMutableArrayTests.m in Sources */,
 				B7D3CAC0218BC80600780B72 /* SFSDKSafeMutableSetTests.m in Sources */,
+				AA11BB22CC33DD44EE55FF01 /* SFSwiftDetectUtilTests.m in Sources */,
+				AA11BB22CC33DD44EE55FF03 /* SFSwiftDetectUtilSwiftTests.swift in Sources */,
 				B7D3CABF218BC80600780B72 /* SFSDKSafeMutableDictionaryTests.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
