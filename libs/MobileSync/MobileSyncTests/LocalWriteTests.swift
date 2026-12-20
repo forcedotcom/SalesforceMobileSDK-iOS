@@ -26,6 +26,7 @@
 
 import XCTest
 @testable import MobileSync
+import SalesforceSDKCore
 import SmartStore
 
 /// Network-free tests of the local write API (`createLocal`, `updateLocal`, `deleteLocal`) on a global store.
@@ -42,9 +43,11 @@ class LocalWriteTests: XCTestCase {
         try registerRecordSoup(LocalWriteTests.accounts)
         try registerRecordSoup(LocalWriteTests.contacts)
         syncManager = try XCTUnwrap(SyncManager.sharedInstance(store: store))
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
     }
 
     override func tearDown() {
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         LocalIdGenerator.generate = { SyncTarget.createLocalId() }
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: LocalWriteTests.storeName)
@@ -129,6 +132,22 @@ class LocalWriteTests: XCTestCase {
     }
 
     // MARK: createLocal
+
+    func test_givenLocalWrites_whenCalled_thenSyncQueueFeatureRegistered() throws {
+        let registered = { SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue) }
+        XCTAssertFalse(registered())
+        let saved = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
+        XCTAssertTrue(registered())
+        let id = try XCTUnwrap(saved["Id"] as? String)
+
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
+        try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "Acme2"])
+        XCTAssertTrue(registered())
+
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
+        try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: id)
+        XCTAssertTrue(registered())
+    }
 
     func test_givenRecord_whenCreateLocal_thenRecordAndCreateEntryAreSaved() throws {
         let saved = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme", extra: ["Phone": "123"]))

@@ -25,6 +25,7 @@
 //  WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import Foundation
+import SalesforceSDKCore
 import SmartStore
 
 /// Codes of the errors raised by the local write API, in the `kSFMobileSyncErrorDomain` domain
@@ -263,6 +264,7 @@ extension SyncManager {
         // The cached sync manager does not register the queue again if an app dropped all soups.
         // Cannot be done inside the transaction.
         SyncQueue.setupQueueSoupIfNeeded(store)
+        SFSDKAppFeatureMarkers.registerAppFeature(kSFAppFeatureSyncQueue, forUser: store.userAccount)
 
         var result: [String: Any]?
         try store.performTransaction { transaction in

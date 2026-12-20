@@ -158,9 +158,11 @@ class QueueSyncUpTests: XCTestCase {
         try registerRecordSoup(QueueSyncUpTests.accounts)
         try registerRecordSoup(QueueSyncUpTests.contacts)
         syncManager = try XCTUnwrap(SyncManager.sharedInstance(store: store))
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
     }
 
     override func tearDown() {
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
         RecordingQueueTarget.reset()
@@ -1092,6 +1094,30 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertNotNil(started)
         XCTAssertEqual(try queueEntries().count, 1)
         XCTAssertTrue(RecordingQueueTarget.calls.isEmpty)
+    }
+
+    // MARK: SQ feature flag
+
+    func test_givenQueueSyncUpTarget_whenSyncRuns_thenSyncQueueFeatureRegistered() throws {
+        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
+        try runQueueSync()
+        XCTAssertEqual(kSFAppFeatureSyncQueue, "SQ")
+        XCTAssertTrue(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
+    }
+
+    func test_givenFlagBasedSyncUp_whenSyncRuns_thenSyncQueueFeatureNotRegistered() throws {
+        let expectation = self.expectation(description: "flag-based sync finished")
+        let options = SyncOptions.newSyncOptions(forSyncUp: ["Name"], mergeMode: .overwrite)
+        var finished = false
+        let started = syncManager.syncUp(target: CollectionSyncUpTarget(), options: options, soupName: QueueSyncUpTests.contacts) { sync in
+            if sync.isDone() && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+        XCTAssertNotNil(started)
+        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
     }
 
     // MARK: names and reSync

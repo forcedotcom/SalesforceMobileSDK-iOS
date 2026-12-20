@@ -64,6 +64,7 @@ NSString * const kSFAppFeatureTokenFormatOpaque            = @"OT";
 NSString * const kSFAppFeatureBeacon                       = @"BN";
 // App-registered: the SDK never registers this itself. The app calls +registerAppFeature: at startup.
 NSString * const kSFAppFeatureSkills                       = @"SK";
+NSString * const kSFAppFeatureSyncQueue                    = @"SQ";
 
 static NSMutableSet<NSString *> *SFSDKAppFeatureMarkersSet = nil;
 static dispatch_queue_t SFSDKAppFeatureDispatchQueue = nil;
