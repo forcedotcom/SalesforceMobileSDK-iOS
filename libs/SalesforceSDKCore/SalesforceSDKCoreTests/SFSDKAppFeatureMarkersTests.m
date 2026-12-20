@@ -171,6 +171,25 @@
                   @"registerAppFeature:forUser: should save PS to user.persistedFeatureFlags");
 }
 
+- (void)test_givenFeatureAlreadyRegisteredForUser_whenRegisteredAgain_thenUserNotPersistedAgain {
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    XCTAssertTrue([self.userA.persistedFeatureFlags containsObject:@"PS"]);
+    // a persist would rewrite the flags from the in-memory set
+    self.userA.persistedFeatureFlags = [NSSet setWithObject:@"SENTINEL"];
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    XCTAssertEqualObjects(self.userA.persistedFeatureFlags, [NSSet setWithObject:@"SENTINEL"],
+                          @"Registering an already registered feature must not persist the account again");
+    XCTAssertTrue([[SFSDKAppFeatureMarkers appFeaturesForUser:self.userA] containsObject:@"PS"]);
+}
+
+- (void)test_givenFeatureNotRegisteredForUser_whenUnregistered_thenUserNotPersisted {
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    self.userA.persistedFeatureFlags = [NSSet setWithObject:@"SENTINEL"];
+    [SFSDKAppFeatureMarkers unregisterAppFeature:@"RM" forUser:self.userA];
+    XCTAssertEqualObjects(self.userA.persistedFeatureFlags, [NSSet setWithObject:@"SENTINEL"],
+                          @"Unregistering a feature that is not registered must not persist the account");
+}
+
 - (void)test_givenNilUser_whenAppFeaturesForUser_thenReturnsGlobalSet {
     [SFSDKAppFeatureMarkers registerAppFeature:@"GL"];
     [SFSDKAppFeatureMarkers registerAppFeature:@"PU" forUser:self.userA];

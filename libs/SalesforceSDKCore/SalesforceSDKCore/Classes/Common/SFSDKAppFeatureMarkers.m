@@ -113,15 +113,21 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     }
     NSString *key = SFKeyForUserAndScope(user, SFUserAccountScopeUser);
     __block NSSet *snapshot = nil;
+    __block BOOL added = NO;
     dispatch_sync(SFSDKAppFeatureDispatchQueue, ^{
         NSMutableSet *set = SFSDKPerUserFeatureMarkersMap[key];
         if (!set) {
             set = [NSMutableSet set];
             SFSDKPerUserFeatureMarkersMap[key] = set;
         }
-        [set addObject:appFeature];
-        snapshot = [set copy];
+        if (![set containsObject:appFeature]) {
+            [set addObject:appFeature];
+            added = YES;
+            snapshot = [set copy];
+        }
     });
+    // Already registered: nothing changed, do not persist the account again
+    if (!added) return;
     user.persistedFeatureFlags = snapshot;
     [[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil];
 }
@@ -133,10 +139,17 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     }
     NSString *key = SFKeyForUserAndScope(user, SFUserAccountScopeUser);
     __block NSSet *snapshot = nil;
+    __block BOOL removed = NO;
     dispatch_sync(SFSDKAppFeatureDispatchQueue, ^{
-        [SFSDKPerUserFeatureMarkersMap[key] removeObject:appFeature];
-        snapshot = [SFSDKPerUserFeatureMarkersMap[key] copy];
+        NSMutableSet *set = SFSDKPerUserFeatureMarkersMap[key];
+        if ([set containsObject:appFeature]) {
+            [set removeObject:appFeature];
+            removed = YES;
+            snapshot = [set copy];
+        }
     });
+    // Not registered: nothing changed, do not persist the account again
+    if (!removed) return;
     user.persistedFeatureFlags = snapshot;
     [[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil];
 }
