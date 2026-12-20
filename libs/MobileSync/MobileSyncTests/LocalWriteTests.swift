@@ -39,11 +39,11 @@ class LocalWriteTests: XCTestCase {
     private var syncManager: SyncManager!
 
     override func setUpWithError() throws {
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         store = try XCTUnwrap(SmartStore.sharedGlobal(withName: LocalWriteTests.storeName))
         try registerRecordSoup(LocalWriteTests.accounts)
         try registerRecordSoup(LocalWriteTests.contacts)
         syncManager = try XCTUnwrap(SyncManager.sharedInstance(store: store))
-        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
     }
 
     override func tearDown() {
@@ -147,6 +147,57 @@ class LocalWriteTests: XCTestCase {
         SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: id)
         XCTAssertTrue(registered())
+    }
+
+    private func fakeUser(_ name: String) throws -> UserAccount {
+        let credentials = try XCTUnwrap(OAuthCredentials(identifier: "local-write-tests-\(name)", clientId: "fakeClientId", encrypted: true))
+        credentials.setValue("localWriteTests\(name)User", forKey: "userId")
+        credentials.setValue("localWriteTests\(name)Org", forKey: "organizationId")
+        let user = UserAccount(credentials: credentials)
+        user.setValue(UserAccount.LoginState.loggedIn.rawValue, forKey: "loginState")
+        return user
+    }
+
+    func test_givenTwoUsersWithOwnStores_whenCreateLocalForUserA_thenOnlyUserAMarked() throws {
+        let userA = try fakeUser("A")
+        let userB = try fakeUser("B")
+        let userStoreName = "LocalWriteTestsUserStore"
+        defer {
+            SmartStore.removeShared(withName: userStoreName, forUserAccount: userA)
+            SmartStore.removeShared(withName: userStoreName, forUserAccount: userB)
+            SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: userA)
+            SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: userB)
+        }
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: userA)
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: userB)
+        let storeA = try XCTUnwrap(SmartStore.shared(withName: userStoreName, forUserAccount: userA))
+        _ = try XCTUnwrap(SmartStore.shared(withName: userStoreName, forUserAccount: userB))
+        let paths = ["Id", "Name", kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted]
+        try storeA.registerSoup(withName: LocalWriteTests.accounts, withIndices: paths.compactMap { SoupIndex(path: $0, indexType: kSoupIndexTypeString, columnName: nil) })
+        let managerA = try XCTUnwrap(SyncManager.sharedInstance(store: storeA))
+        defer { SyncManager.removeSharedInstance(store: storeA) }
+
+        try managerA.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
+
+        XCTAssertTrue(SFSDKAppFeatureMarkers.appFeatures(forUser: userA).contains(kSFAppFeatureSyncQueue))
+        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: userB).contains(kSFAppFeatureSyncQueue))
+        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
+    }
+
+    func test_givenGlobalStoreAndCurrentUser_whenCreateLocal_thenCurrentUserMarked() throws {
+        let user = try fakeUser("Current")
+        let original = UserAccountManager.shared.currentUserAccount
+        UserAccountManager.shared.currentUserAccount = user
+        defer {
+            UserAccountManager.shared.currentUserAccount = original
+            SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: user)
+        }
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: user)
+
+        try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
+
+        XCTAssertTrue(SFSDKAppFeatureMarkers.appFeatures(forUser: user).contains(kSFAppFeatureSyncQueue))
+        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
     }
 
     func test_givenRecord_whenCreateLocal_thenRecordAndCreateEntryAreSaved() throws {

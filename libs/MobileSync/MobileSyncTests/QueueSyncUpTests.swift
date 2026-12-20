@@ -151,6 +151,7 @@ class QueueSyncUpTests: XCTestCase {
     private var syncManager: SyncManager!
 
     override func setUpWithError() throws {
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         RecordingQueueTarget.reset()
         // a previous run that crashed leaves its store behind
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
@@ -158,7 +159,6 @@ class QueueSyncUpTests: XCTestCase {
         try registerRecordSoup(QueueSyncUpTests.accounts)
         try registerRecordSoup(QueueSyncUpTests.contacts)
         syncManager = try XCTUnwrap(SyncManager.sharedInstance(store: store))
-        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
     }
 
     override func tearDown() {

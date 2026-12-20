@@ -141,7 +141,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         queueTarget = target
         SyncQueue.setupQueueSoupIfNeeded(store)
-        SFSDKAppFeatureMarkers.registerAppFeature(kSFAppFeatureSyncQueue, forUser: store.userAccount)
+        SyncQueue.registerFeatureMarker(for: store)
         do {
             entryIds = try pendingEntryIds()
             parkedSeeds = try parkedEntries()
