@@ -106,6 +106,16 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     return markersSet;
 }
 
+// Saves the flags on the account. If the save fails, the previous flags are put back so that the
+// next register/unregister does not take the "already saved" shortcut and tries again.
++ (void)persistFeatures:(NSSet *)features forUser:(SFUserAccount *)user {
+    NSSet *previous = user.persistedFeatureFlags;
+    user.persistedFeatureFlags = features;
+    if (![[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil]) {
+        user.persistedFeatureFlags = previous;
+    }
+}
+
 + (void)registerAppFeature:(NSString *)appFeature forUser:(SFUserAccount *)user {
     if (!user) {
         [self registerAppFeature:appFeature];
@@ -126,8 +136,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     });
     // Already registered in memory and saved on the account: do not persist it again
     if (!added && [user.persistedFeatureFlags containsObject:appFeature]) return;
-    user.persistedFeatureFlags = snapshot;
-    [[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil];
+    [self persistFeatures:snapshot forUser:user];
 }
 
 + (void)unregisterAppFeature:(NSString *)appFeature forUser:(SFUserAccount *)user {
@@ -146,8 +155,7 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     });
     // Not registered in memory and not saved on the account: do not persist it again
     if (!removed && ![user.persistedFeatureFlags containsObject:appFeature]) return;
-    user.persistedFeatureFlags = snapshot;
-    [[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil];
+    [self persistFeatures:snapshot forUser:user];
 }
 
 + (NSSet<NSString *> *)appFeaturesForUser:(SFUserAccount *)user {
