@@ -581,7 +581,7 @@ SFParentChildrenSyncUpTarget *target =
 
 ## Sync-Up Queue and Local Write API
 
-The sync manager can record local changes in an ordered queue, one entry per change, for any number of record soups. `QueueSyncUpTarget` replays the queue in the order the changes were made, sending only the fields that changed (`updateLocal` rejects `Id`; it accepts the modification date field, which is queued and never sent). The flag-based sync-up targets do not read the queue. Besides `QueueSyncUpTarget`, a sync down also reads and removes the queued entries of the records it saves, in either merge mode (see [sync down](#sync-down-consistency)), when the queue soup exists. Apps that never call the write API are unaffected.
+The sync manager can record local changes in an ordered queue, one entry per change, for any number of record soups. `QueueSyncUpTarget` replays the queue in the order the changes were made, sending only the fields that changed (`updateLocal` rejects `Id` and `LastModifiedDate`, which are read-only: the modification date belongs to sync down; the SDK cannot know a custom `modificationDateFieldName`, so the app must not write that field either, see [local write](#local-write-api)). The flag-based sync-up targets do not read the queue. Besides `QueueSyncUpTarget`, a sync down also reads and removes the queued entries of the records it saves, in either merge mode (see [sync down](#sync-down-consistency)), when the queue soup exists. Apps that never call the write API are unaffected.
 
 
 

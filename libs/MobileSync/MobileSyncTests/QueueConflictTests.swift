@@ -661,6 +661,16 @@ class QueueConflictTests: QueueStoreTestCase {
     }
 
     func test_givenTarget_whenRetrieveRequestBuilt_thenGetOfTheRecordWithTheModificationDateFieldOnly() throws {
+        // the REST client only exists for a logged in user; nothing is sent
+        let originalUser = UserAccountManager.shared.currentUserAccount
+        defer { UserAccountManager.shared.currentUserAccount = originalUser }
+        let credentials = try XCTUnwrap(OAuthCredentials(identifier: "queue-conflict-tests", clientId: "fakeClientId", encrypted: true))
+        credentials.setValue("queueConflictTestsUser", forKey: "userId")
+        credentials.setValue("queueConflictTestsOrg", forKey: "organizationId")
+        let user = UserAccount(credentials: credentials)
+        user.setValue(UserAccount.LoginState.loggedIn.rawValue, forKey: "loginState")
+        UserAccountManager.shared.currentUserAccount = user
+
         let target = QueueSyncUpTarget()
         let request = target.modificationDateRequest("Account", objectId: "acc1")
         XCTAssertEqual(request.method, .GET)
