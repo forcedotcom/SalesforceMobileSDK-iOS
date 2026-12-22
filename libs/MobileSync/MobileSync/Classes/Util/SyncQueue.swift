@@ -65,6 +65,9 @@ public final class SyncQueue: NSObject {
     /// Set on a create whose upsert the server accepted (204) without the record being identified: a delete of the record
     /// must not discard it as "never sent".
     static let acceptedUnresolvedField = "acceptedUnresolved"
+    /// Set (`true`) by `retryParkedEntries` on the entries it was given: the replay sends them without the conflict check.
+    /// Absent means `false`; the marker goes with the entry when it succeeds.
+    static let skipConflictCheckField = "skipConflictCheck"
 
     /// Kind of change recorded by an entry.
     enum Kind: String {
@@ -123,17 +126,22 @@ public final class SyncQueue: NSObject {
 
     // MARK: Sequence and entries
 
-    /// Allocates the next sequence number: the maximum existing one plus one, or 1 when the queue is empty.
-    /// Must be called inside the transaction that inserts the entry (it sees the transaction's own writes).
-    static func nextSequence(in transaction: SmartStore.Transaction) throws -> Int {
-        let smartSql = "SELECT MAX({\(soupName):\(sequenceField)}) FROM {\(soupName)}"
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1) else {
-            throw LocalWriteError.storeFailure.error("Could not build the sequence query")
+    /// Inserts a new entry and gives it its `sequence`: the soup entry id of the row, which only grows and is never reused (the soup
+    /// table is `AUTOINCREMENT`), so a sequence listed earlier cannot designate a newer entry after the queue drains. Entries written
+    /// before this rule keep their sequence (never above their entry id), so new entries sort after them. Both writes happen in the
+    /// caller's transaction: a rolled-back write does not use a number. Returns the sequence.
+    @discardableResult
+    static func append(_ entry: [String: Any], in transaction: SmartStore.Transaction) throws -> Int {
+        guard let inserted = try transaction.upsert(entries: [entry], forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId).first as? [String: Any],
+              let entryId = inserted[SmartStore.soupEntryId] as? NSNumber else {
+            throw LocalWriteError.storeFailure.error("The entry was not saved in \(soupName)")
         }
-        let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: nil)
-        // MAX of no rows still returns one row holding NULL
-        let max = ((rows.first as? [Any])?.first as? NSNumber)?.intValue ?? 0
-        return max + 1
+        var numbered = inserted
+        numbered[sequenceField] = entryId.intValue
+        guard try transaction.upsert(entries: [numbered], forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId).count == 1 else {
+            throw LocalWriteError.storeFailure.error("The entry was not saved in \(soupName)")
+        }
+        return entryId.intValue
     }
 
     // MARK: Parking and dropping
@@ -298,6 +306,178 @@ public final class SyncQueue: NSObject {
             for case let raw as [String: Any] in rows.compactMap({ $0.first }) { if let soup = raw[soupNameField] as? String { soups.insert(soup) } }
         }
         return soups
+    }
+
+    // MARK: Inspection (list, retry, discard)
+
+    /// Page size of the queue reads, and a hook called after each page (tests).
+
+    static var entriesPageSize: UInt = 1000
+    static var afterEntriesPage: (() -> Void)?
+    /// Test hook: runs inside the transaction of `retry`, after the entries were written (a throwing hook rolls the retry back).
+    static var afterRetryWrite: (() throws -> Void)?
+
+    /// The entries of the queue with the given status (any status if nil), in `sequence` order, read from the store in one
+    /// transaction: a snapshot that an entry written meanwhile (by another thread) cannot enter.
+    static func entries(in store: SmartStore, status: Status? = nil) throws -> [QueueEntry] {
+        var entries: [QueueEntry] = []
+        var failure: Error?
+        try store.performTransaction { transaction in
+            do {
+                entries = try self.entries(in: transaction, status: status)
+            } catch {
+                failure = error
+                transaction.fail(with: error as NSError)
+            }
+        }
+        if let failure = failure { throw failure }
+        return entries
+    }
+
+    /// Same as `entries(in:status:)`, inside a transaction. Pages by key (`sequence` greater than the last one read): sequences
+    /// are unique and never reused.
+    private static func entries(in transaction: SmartStore.Transaction, status: Status? = nil) throws -> [QueueEntry] {
+        let queue = soupName
+        let filter = status.map { " AND {\(queue):\(statusField)} = '\($0.rawValue)'" } ?? ""
+        var entries: [QueueEntry] = []
+        var last = Int.min
+        while true {
+            let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(sequenceField)} > \(last)\(filter) ORDER BY {\(queue):\(sequenceField)} ASC"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: entriesPageSize) else {
+                throw LocalWriteError.storeFailure.error("Could not build the queue query")
+            }
+            let rows = try transaction.query(using: querySpec, startingFromPageIndex: 0, whereArgs: nil)
+            let page = rows.compactMap { (($0 as? [Any])?.first as? [String: Any]).flatMap { QueueEntry($0) } }
+            entries.append(contentsOf: page)
+            if rows.count < Int(entriesPageSize) { return entries }
+            guard let lastSequence = page.last?.sequence, lastSequence > last else { return entries }
+            last = lastSequence
+            afterEntriesPage?()
+        }
+    }
+
+    /// The entries of `all` (in `sequence` order) that depend on the `roots`: the later entries that the blocked sets of the replay
+    /// defer once the roots are blocked (same record, same server id, references to a blocked record), transitively, whatever their
+    /// status. Upsert-key dependants need the target of the replay: they are not found here.
+    static func dependants(of roots: [QueueEntry], in all: [QueueEntry]) -> [QueueEntry] {
+        let blocks = QueueBlocks()
+        blocks.hasAcceptedUnresolvedCreate = { entry in
+            all.contains { $0.soupName == entry.soupName && $0.recordId == entry.recordId && $0.kind == .create && $0.raw[acceptedUnresolvedField] as? Bool == true }
+        }
+        let rootIds = Set(roots.map { $0.entryId })
+        var result: [QueueEntry] = []
+        for entry in all {
+            if rootIds.contains(entry.entryId) {
+                blocks.block(entry)
+            } else if blocks.isDeferred(entry) {
+                blocks.block(entry)
+                result.append(entry)
+            }
+        }
+        return result
+    }
+
+    /// The sequence as an exact integer: booleans and fractions are rejected, not truncated.
+    private static func exactSequence(_ number: NSNumber) throws -> Int {
+        let isBool = CFGetTypeID(number) == CFBooleanGetTypeID()
+        let value = number.int64Value
+        guard !isBool, NSNumber(value: value) == number else {
+            throw LocalWriteError.entryNotParked.error("Invalid sequence \(number): it must be an integer")
+        }
+        return Int(value)
+    }
+
+    /// Runs `work` in one transaction that reads all the entries and checks that every sequence is a parked entry.
+    /// Nothing is written if it throws.
+    private static func mutateParked(store: SmartStore, sequences: [NSNumber], work: ([QueueEntry], [QueueEntry], SmartStore.Transaction, Set<String>) throws -> Void) throws {
+        // Validated before anything else: a boolean or a fraction is never truncated to a sequence
+        let exact = try sequences.map { try exactSequence($0) }
+        guard !sequences.isEmpty else { return }
+        guard store.soupExists(forName: soupName) else {
+            throw LocalWriteError.entryNotParked.error("The queue has no parked entry with sequence \(sequences[0])")
+        }
+        // The record soups that exist: the store cannot be queried from inside the transaction
+        let soups = Set(store.allSoupNames())
+        var failure: Error?
+        try store.performTransaction { transaction in
+            do {
+                let all = try entries(in: transaction)
+                var roots: [QueueEntry] = []
+                var seen = Set<Int>()
+                for (index, value) in exact.enumerated() where seen.insert(value).inserted {
+                    let sequence = sequences[index]
+                    guard let root = all.first(where: { $0.sequence == value }), root.status == Status.parked.rawValue else {
+                        throw LocalWriteError.entryNotParked.error("The queue has no parked entry with sequence \(sequence)")
+                    }
+                    roots.append(root)
+                }
+                try work(roots, all, transaction, soups)
+            } catch {
+                failure = error
+                transaction.fail(with: error as NSError)
+            }
+        }
+        if let failure = failure { throw failure }
+    }
+
+    /// Unparks the given parked entries and the parked entries that depend on them: `PENDING`, `attempts` 0, `lastError` kept.
+    /// The given entries also get the `skipConflictCheck` marker. All or nothing.
+    static func retry(store: SmartStore, sequences: [NSNumber]) throws {
+        try mutateParked(store: store, sequences: sequences) { roots, all, transaction, _ in
+            let rootIds = Set(roots.map { $0.entryId })
+            var updated: [[String: Any]] = []
+            for entry in roots + dependants(of: roots, in: all) where entry.status == Status.parked.rawValue {
+                var raw = entry.raw
+                raw[statusField] = Status.pending.rawValue
+                raw[attemptsField] = 0
+                if rootIds.contains(entry.entryId) { raw[skipConflictCheckField] = true }
+                updated.append(raw)
+            }
+            let saved = try transaction.upsert(entries: updated, forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId)
+            if saved.count != updated.count {
+                throw LocalWriteError.storeFailure.error("The queue entries were not saved")
+            }
+            try afterRetryWrite?()
+        }
+    }
+
+    /// Removes the given parked entries and all the entries that depend on them (any status), and reverts their records: a created
+    /// record is deleted locally; the others get their flags and `__last_error__` cleared if no entry remains for them.
+    static func discard(store: SmartStore, sequences: [NSNumber]) throws {
+        try mutateParked(store: store, sequences: sequences) { roots, all, transaction, soups in
+            var removed = roots + dependants(of: roots, in: all)
+            // A created record that never reached the server goes with all its entries
+            var removedIds = Set(removed.map { $0.entryId })
+            let created = Set(removed.filter { $0.kind == .create && SyncTarget.isLocalId($0.recordId) }.map { "\($0.soupName)\u{0}\($0.recordId)" })
+            for entry in all where !removedIds.contains(entry.entryId) && created.contains("\(entry.soupName)\u{0}\(entry.recordId)") {
+                removed.append(entry)
+                removedIds.insert(entry.entryId)
+            }
+            try transaction.remove(entryIds: removed.map { $0.entryId }, forSoupNamed: soupName)
+
+            // Records: the ones with no entry left are reverted
+            var handled = Set<String>()
+            for entry in removed {
+                let key = "\(entry.soupName)\u{0}\(entry.recordId)"
+                guard handled.insert(key).inserted, soups.contains(entry.soupName) else { continue }
+                if all.contains(where: { !removedIds.contains($0.entryId) && $0.soupName == entry.soupName && $0.recordId == entry.recordId }) { continue }
+                // A lookup error rolls the discard back; only a successful lookup without a match skips the cleanup
+                guard let rowId = try transaction.lookupSoupEntryId(soupNamed: entry.soupName, fieldPath: "Id", fieldValue: entry.recordId) else { continue }
+                if created.contains(key) {
+                    try transaction.remove(entryIds: [rowId], forSoupNamed: entry.soupName)
+                } else if var record = try transaction.retrieve(usingSoupEntryIds: [rowId], fromSoupNamed: entry.soupName).first as? [String: Any] {
+                    record[kSyncTargetLocal] = false
+                    record[kSyncTargetLocallyCreated] = false
+                    record[kSyncTargetLocallyUpdated] = false
+                    record[kSyncTargetLocallyDeleted] = false
+                    record[kSyncTargetLastError] = nil
+                    let saved = try transaction.upsert(entries: [record], forSoupNamed: entry.soupName, withExternalIdPath: SmartStore.soupEntryId)
+                    if saved.isEmpty {
+                        throw LocalWriteError.storeFailure.error("The record was not saved in \(entry.soupName)")
+                    }
+                }
+            }
+        }
     }
 
     /// Builds a pending queue entry.

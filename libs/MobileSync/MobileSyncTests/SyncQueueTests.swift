@@ -53,9 +53,8 @@ class SyncQueueTests: XCTestCase {
         var sequence = 0
         try store.performTransaction { transaction in
             do {
-                sequence = try SyncQueue.nextSequence(in: transaction)
-                let entry = SyncQueue.buildEntry(sequence: sequence, soupName: soupName, recordId: recordId, sobjectType: "Account", kind: .create, changes: ["Name": "n"])
-                _ = try transaction.upsert(entries: [entry], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
+                let entry = SyncQueue.buildEntry(sequence: 0, soupName: soupName, recordId: recordId, sobjectType: "Account", kind: .create, changes: ["Name": "n"])
+                sequence = try SyncQueue.append(entry, in: transaction)
             } catch {
                 transaction.fail(with: error as NSError)
             }
@@ -185,9 +184,8 @@ class SyncQueueTests: XCTestCase {
         // A requested rollback (no error) is reported by Swift as a generic error
         XCTAssertThrowsError(try store.performTransaction { transaction in
             do {
-                rolledBackSequence = try SyncQueue.nextSequence(in: transaction)
-                let entry = SyncQueue.buildEntry(sequence: rolledBackSequence, soupName: "accounts", recordId: "local_x", sobjectType: nil, kind: .delete, changes: nil)
-                _ = try transaction.upsert(entries: [entry], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
+                let entry = SyncQueue.buildEntry(sequence: 0, soupName: "accounts", recordId: "local_x", sobjectType: nil, kind: .delete, changes: nil)
+                rolledBackSequence = try SyncQueue.append(entry, in: transaction)
             } catch {
                 transaction.fail(with: error as NSError)
             }

@@ -40,6 +40,7 @@ NSString * const kSFSyncUpTargetExternalIdFieldName = @"externalIdFieldName";
 
 // target types
 static NSString *const kSFSyncUpTargetTypeRestStandard = @"rest";
+static NSString *const kSFSyncUpTargetTypeQueue = @"queue";
 static NSString *const kSFSyncUpTargetTypeCustom = @"custom";
 
 @implementation SFRecordModDate
@@ -105,6 +106,15 @@ typedef void (^SFSyncUpRecordModDateBlock)(SFRecordModDate *remoteModDate);
     else {
         // No target type - assume kSFSyncUpTargetTypeRestStandard (hybrid apps don't specify it a sync up target type by default)
         NSString *targetTypeString = (dict == nil || dict[kSFSyncTargetTypeKey] == nil ? kSFSyncUpTargetTypeRestStandard : dict[kSFSyncTargetTypeKey]);
+        // "queue" is a JSON-only target type (the public SFSyncUpTargetType enum does not change): it builds the queue target
+        if ([targetTypeString isEqualToString:kSFSyncUpTargetTypeQueue]) {
+            Class queueClass = NSClassFromString(@"SFQueueSyncUpTarget");
+            if (![queueClass isSubclassOfClass:[SFSyncUpTarget class]]) {
+                [SFSDKMobileSyncLogger e:[self class] format:@"%@ Queue sync up target class not found.", NSStringFromSelector(_cmd)];
+                return nil;
+            }
+            return [[queueClass alloc] initWithDict:dict];
+        }
         switch ([self targetTypeFromString:targetTypeString]) {
             case SFSyncUpTargetTypeRestStandard:
                 // Default sync up target (it's SFCollectionSyncUpTarget starting in Mobile SDK 10.1)
