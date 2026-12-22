@@ -160,6 +160,7 @@ public class QueueSyncUpTask: SFSyncTask {
         retriedBlocks.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
         blocks.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
         SyncQueue.setupQueueSoupIfNeeded(store)
+        SFSDKAppFeatureMarkers.registerAppFeature(kSFAppFeatureSyncQueue, forUser: store.userAccount)
         do {
             // One read for both lists: a retry that unparks an entry between two reads would leave it in neither
             let snapshot = try SyncQueue.entries(in: store)

@@ -25,8 +25,27 @@
 #import <XCTest/XCTest.h>
 #import "SFSDKAppFeatureMarkers.h"
 #import "SFUserAccount.h"
+#import "SFUserAccountPersisterEphemeral.h"
 #import "SFOAuthCredentials.h"
 #import "SFOAuthCredentials+Internal.h"
+
+/// Persister that fails the next save(s) on demand
+@interface SFSDKFailingOnceAccountPersister : SFUserAccountPersisterEphemeral
+@property (nonatomic, assign) NSInteger failuresLeft;
+@property (nonatomic, assign) NSInteger saveCount;
+@end
+
+@implementation SFSDKFailingOnceAccountPersister
+- (BOOL)saveAccountForUser:(SFUserAccount *)userAccount error:(NSError **)error {
+    self.saveCount++;
+    if (self.failuresLeft > 0) {
+        self.failuresLeft--;
+        if (error) *error = [NSError errorWithDomain:@"SFSDKFailingOnceAccountPersister" code:1 userInfo:nil];
+        return NO;
+    }
+    return [super saveAccountForUser:userAccount error:error];
+}
+@end
 
 @interface SFSDKAppFeatureMarkersTests : XCTestCase
 
@@ -169,6 +188,91 @@
 
     XCTAssertTrue([self.userA.persistedFeatureFlags containsObject:@"PS"],
                   @"registerAppFeature:forUser: should save PS to user.persistedFeatureFlags");
+}
+
+- (void)test_givenFeatureAlreadyRegisteredForUser_whenRegisteredAgain_thenUserNotPersistedAgain {
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    XCTAssertTrue([self.userA.persistedFeatureFlags containsObject:@"PS"]);
+    // a persist would rewrite the flags from the in-memory set
+    NSSet *marked = [NSSet setWithObjects:@"PS", @"SENTINEL", nil];
+    self.userA.persistedFeatureFlags = marked;
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    XCTAssertEqualObjects(self.userA.persistedFeatureFlags, marked,
+                          @"Registering an already registered feature must not persist the account again");
+    XCTAssertTrue([[SFSDKAppFeatureMarkers appFeaturesForUser:self.userA] containsObject:@"PS"]);
+}
+
+- (void)test_givenFeatureInMemoryButNotOnAccount_whenRegisteredAgain_thenUserPersisted {
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    // e.g. the first save failed, or a replacement account object after a restart
+    self.userA.persistedFeatureFlags = [NSSet setWithObject:@"SENTINEL"];
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    XCTAssertTrue([self.userA.persistedFeatureFlags containsObject:@"PS"],
+                  @"The account must be saved again when it does not hold the feature");
+}
+
+- (void)test_givenFeatureOnAccountButNotInMemory_whenUnregistered_thenUserPersisted {
+    self.userA.persistedFeatureFlags = [NSSet setWithObject:@"RM"];
+    [SFSDKAppFeatureMarkers unregisterAppFeature:@"RM" forUser:self.userA];
+    XCTAssertFalse([self.userA.persistedFeatureFlags containsObject:@"RM"],
+                   @"The account must be saved again when it still holds the feature");
+}
+
+- (void)test_givenFailingSave_whenRegisteredAgain_thenSaveRetriedAndFlagPersisted {
+    id<SFUserAccountPersister> original = [SFUserAccountManager sharedInstance].accountPersister;
+    SFSDKFailingOnceAccountPersister *persister = [SFSDKFailingOnceAccountPersister new];
+    [SFUserAccountManager sharedInstance].accountPersister = persister;
+    @try {
+        persister.failuresLeft = 1;
+        [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+        XCTAssertFalse([self.userA.persistedFeatureFlags containsObject:@"PS"], @"A failed save must not leave the flag on the account");
+        XCTAssertTrue([[SFSDKAppFeatureMarkers appFeaturesForUser:self.userA] containsObject:@"PS"]);
+        XCTAssertEqual(persister.saveCount, 1);
+
+        [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+        XCTAssertEqual(persister.saveCount, 2, @"The next registration must retry the save");
+        XCTAssertTrue([self.userA.persistedFeatureFlags containsObject:@"PS"]);
+
+        [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+        XCTAssertEqual(persister.saveCount, 2, @"Once saved, no further save");
+    } @finally {
+        [SFUserAccountManager sharedInstance].accountPersister = original;
+    }
+}
+
+- (void)test_givenFailingSave_whenUnregisteredAgain_thenSaveRetriedAndFlagRemoved {
+    id<SFUserAccountPersister> original = [SFUserAccountManager sharedInstance].accountPersister;
+    SFSDKFailingOnceAccountPersister *persister = [SFSDKFailingOnceAccountPersister new];
+    [SFUserAccountManager sharedInstance].accountPersister = persister;
+    @try {
+        [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+        XCTAssertTrue([self.userA.persistedFeatureFlags containsObject:@"PS"]);
+        NSInteger saves = persister.saveCount;
+
+        persister.failuresLeft = 1;
+        [SFSDKAppFeatureMarkers unregisterAppFeature:@"PS" forUser:self.userA];
+        XCTAssertTrue([self.userA.persistedFeatureFlags containsObject:@"PS"], @"A failed save must leave the account as it was saved");
+        XCTAssertFalse([[SFSDKAppFeatureMarkers appFeaturesForUser:self.userA] containsObject:@"PS"]);
+        XCTAssertEqual(persister.saveCount, saves + 1);
+
+        [SFSDKAppFeatureMarkers unregisterAppFeature:@"PS" forUser:self.userA];
+        XCTAssertEqual(persister.saveCount, saves + 2, @"The next unregistration must retry the save");
+        XCTAssertFalse([self.userA.persistedFeatureFlags containsObject:@"PS"]);
+
+        [SFSDKAppFeatureMarkers unregisterAppFeature:@"PS" forUser:self.userA];
+        XCTAssertEqual(persister.saveCount, saves + 2, @"Once saved, no further save");
+    } @finally {
+        [SFUserAccountManager sharedInstance].accountPersister = original;
+    }
+}
+
+- (void)test_givenFeatureNotRegisteredForUser_whenUnregistered_thenUserNotPersisted {
+    [SFSDKAppFeatureMarkers registerAppFeature:@"PS" forUser:self.userA];
+    NSSet *marked = [NSSet setWithObjects:@"PS", @"SENTINEL", nil];
+    self.userA.persistedFeatureFlags = marked;
+    [SFSDKAppFeatureMarkers unregisterAppFeature:@"RM" forUser:self.userA];
+    XCTAssertEqualObjects(self.userA.persistedFeatureFlags, marked,
+                          @"Unregistering a feature that is not registered must not persist the account");
 }
 
 - (void)test_givenNilUser_whenAppFeaturesForUser_thenReturnsGlobalSet {

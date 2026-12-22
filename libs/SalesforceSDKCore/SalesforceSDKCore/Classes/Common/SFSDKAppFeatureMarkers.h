@@ -71,6 +71,7 @@ extern NSString * const kSFAppFeatureTokenFormatJwt;                // JT
 extern NSString * const kSFAppFeatureTokenFormatOpaque;             // OT
 extern NSString * const kSFAppFeatureBeacon;                        // BN
 extern NSString * const kSFAppFeatureSkills;                        // SK - app created or modified by a Mobile SDK consumer skill (app-registered)
+extern NSString * const kSFAppFeatureSyncQueue;                    // SQ - MobileSync sync-up change queue in use (registered per-user by MobileSync)
 
 /**
  Class to register and unregister feature markers associated with SDK facilities being used in

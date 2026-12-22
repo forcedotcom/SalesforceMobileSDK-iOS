@@ -167,6 +167,7 @@ class QueueSyncUpTests: XCTestCase {
     private var syncManager: SyncManager!
 
     override func setUpWithError() throws {
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         RecordingQueueTarget.reset()
         // a previous run that crashed leaves its store behind
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
@@ -177,6 +178,7 @@ class QueueSyncUpTests: XCTestCase {
     }
 
     override func tearDown() {
+        SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
         QueueSyncUpTask.queuePageSize = 1000
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
@@ -1176,6 +1178,30 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertNotNil(started)
         XCTAssertEqual(try queueEntries().count, 1)
         XCTAssertTrue(RecordingQueueTarget.calls.isEmpty)
+    }
+
+    // MARK: SQ feature flag
+
+    func test_givenQueueSyncUpTarget_whenSyncRuns_thenSyncQueueFeatureRegistered() throws {
+        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
+        try runQueueSync()
+        XCTAssertEqual(kSFAppFeatureSyncQueue, "SQ")
+        XCTAssertTrue(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
+    }
+
+    func test_givenFlagBasedSyncUp_whenSyncRuns_thenSyncQueueFeatureNotRegistered() throws {
+        let expectation = self.expectation(description: "flag-based sync finished")
+        let options = SyncOptions.newSyncOptions(forSyncUp: ["Name"], mergeMode: .overwrite)
+        var finished = false
+        let started = syncManager.syncUp(target: CollectionSyncUpTarget(), options: options, soupName: QueueSyncUpTests.contacts) { sync in
+            if sync.isDone() && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+        XCTAssertNotNil(started)
+        XCTAssertFalse(SFSDKAppFeatureMarkers.appFeatures(forUser: nil).contains(kSFAppFeatureSyncQueue))
     }
 
     // MARK: names and reSync

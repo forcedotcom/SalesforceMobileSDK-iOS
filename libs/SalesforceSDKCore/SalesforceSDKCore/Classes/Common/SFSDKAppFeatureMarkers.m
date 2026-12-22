@@ -64,6 +64,7 @@ NSString * const kSFAppFeatureTokenFormatOpaque            = @"OT";
 NSString * const kSFAppFeatureBeacon                       = @"BN";
 // App-registered: the SDK never registers this itself. The app calls +registerAppFeature: at startup.
 NSString * const kSFAppFeatureSkills                       = @"SK";
+NSString * const kSFAppFeatureSyncQueue                    = @"SQ";
 
 static NSMutableSet<NSString *> *SFSDKAppFeatureMarkersSet = nil;
 static dispatch_queue_t SFSDKAppFeatureDispatchQueue = nil;
@@ -105,6 +106,16 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     return markersSet;
 }
 
+// Saves the flags on the account. If the save fails, the previous flags are put back so that the
+// next register/unregister does not take the "already saved" shortcut and tries again.
++ (void)persistFeatures:(NSSet *)features forUser:(SFUserAccount *)user {
+    NSSet *previous = user.persistedFeatureFlags;
+    user.persistedFeatureFlags = features;
+    if (![[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil]) {
+        user.persistedFeatureFlags = previous;
+    }
+}
+
 + (void)registerAppFeature:(NSString *)appFeature forUser:(SFUserAccount *)user {
     if (!user) {
         [self registerAppFeature:appFeature];
@@ -112,17 +123,20 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     }
     NSString *key = SFKeyForUserAndScope(user, SFUserAccountScopeUser);
     __block NSSet *snapshot = nil;
+    __block BOOL added = NO;
     dispatch_sync(SFSDKAppFeatureDispatchQueue, ^{
         NSMutableSet *set = SFSDKPerUserFeatureMarkersMap[key];
         if (!set) {
             set = [NSMutableSet set];
             SFSDKPerUserFeatureMarkersMap[key] = set;
         }
-        [set addObject:appFeature];
+        added = ![set containsObject:appFeature];
+        if (added) [set addObject:appFeature];
         snapshot = [set copy];
     });
-    user.persistedFeatureFlags = snapshot;
-    [[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil];
+    // Already registered in memory and saved on the account: do not persist it again
+    if (!added && [user.persistedFeatureFlags containsObject:appFeature]) return;
+    [self persistFeatures:snapshot forUser:user];
 }
 
 + (void)unregisterAppFeature:(NSString *)appFeature forUser:(SFUserAccount *)user {
@@ -132,12 +146,16 @@ static NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *SFSDKPerUser
     }
     NSString *key = SFKeyForUserAndScope(user, SFUserAccountScopeUser);
     __block NSSet *snapshot = nil;
+    __block BOOL removed = NO;
     dispatch_sync(SFSDKAppFeatureDispatchQueue, ^{
-        [SFSDKPerUserFeatureMarkersMap[key] removeObject:appFeature];
-        snapshot = [SFSDKPerUserFeatureMarkersMap[key] copy];
+        NSMutableSet *set = SFSDKPerUserFeatureMarkersMap[key];
+        removed = [set containsObject:appFeature];
+        if (removed) [set removeObject:appFeature];
+        snapshot = [set copy];
     });
-    user.persistedFeatureFlags = snapshot;
-    [[SFUserAccountManager sharedInstance] saveAccountForUser:user error:nil];
+    // Not registered in memory and not saved on the account: do not persist it again
+    if (!removed && ![user.persistedFeatureFlags containsObject:appFeature]) return;
+    [self persistFeatures:snapshot forUser:user];
 }
 
 + (NSSet<NSString *> *)appFeaturesForUser:(SFUserAccount *)user {
