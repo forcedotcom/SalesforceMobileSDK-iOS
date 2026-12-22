@@ -2535,8 +2535,11 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 2)
     }
 
-    func test_givenFiveThousandEntriesAndSynchronousTarget_whenReplayed_thenAllSentInOrder() throws {
-        let count = 5000
+    func test_givenHundredsOfEntriesAndSynchronousTarget_whenReplayed_thenAllSentInOrderWithoutGrowingTheStack() throws {
+        // A synchronous target calls back inside the request: without the trampoline in replay(from:) each entry nests
+        // in the previous one. With the trampoline disabled this overflows the stack between 25 and 50 entries
+        // here, so 500 leaves a wide margin and takes about a second.
+        let count = 500
         var records: [[String: Any]] = []
         var entries: [[String: Any]] = []
         for i in 0..<count {
