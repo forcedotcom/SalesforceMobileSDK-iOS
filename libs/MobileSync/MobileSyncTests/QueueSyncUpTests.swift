@@ -970,6 +970,26 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 1)
     }
 
+    func test_givenStopRequestedWhileAccountCreateInFlight_whenAccountAnswered_thenStoppedBeforeContactAndContactRowHoldsServerId() throws {
+        let localAccount = try createAccount("acme")
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("smith", extra: ["AccountId": localAccount]))
+        try stampContactRow("smith")
+        // the stop is requested while the Account POST is in flight (before its answer); the answer then completes normally
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.objectType == "Account" { syncManager.stop() }
+        }
+
+        let sync = try runQueueSync(name: "q")
+
+        XCTAssertEqual(sync.status, .stopped)
+        XCTAssertEqual(labels(), ["POST Account"], "the Contact was not sent")
+        let row = try XCTUnwrap(try persistedContactRow("smith"))
+        XCTAssertEqual(row["AccountId"] as? String, "srv_1")
+        XCTAssertEqual(row["LastModifiedDate"] as? String, QueueSyncUpTests.rowDate)
+        XCTAssertEqual(flag(row, kSyncTargetLocallyCreated), true)
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, [try XCTUnwrap(row["Id"] as? String)], "only the Contact entry remains")
+    }
+
     func test_givenLaterLocalEditOfTheLookup_whenAccountCreateAccepted_thenLaterValueKept() throws {
         let localAccount = try createAccount("acme")
         _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("smith", extra: ["AccountId": localAccount]))

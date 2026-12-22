@@ -1651,6 +1651,26 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(stamp(second), 310)
     }
 
+    func test_givenDirtyParentWithChildOlderThanParent_whenParentChildrenSyncDown_thenCheckpointUsesTheChildDateAndNextRunSavesTheTree() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "p1", "localP1")
+        var treeValue = tree("p1", ["c1", "c2"])
+        treeValue["LastModifiedDate"] = iso(500)
+        treeValue["Contacts"] = [["Id": "c1", "Name": "serverChild", "LastModifiedDate": iso(300), "attributes": ["type": "Contact"]] as [String: Any],
+                                 ["Id": "c2", "Name": "serverChild", "LastModifiedDate": iso(600), "attributes": ["type": "Contact"]] as [String: Any]]
+
+        let sync = try runSyncDown(try parentChildrenTarget(trees: [treeValue]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(stamp(sync), 299, "the oldest child, not the parent (499), holds the checkpoint")
+        try makeClean(QueueSyncDownTests.accounts, "p1")
+
+        let second = try reSyncDown(sync)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "serverParent", "the tree is fetched again (all its members are newer than 299) and saved")
+        XCTAssertNotNil(try record(QueueSyncDownTests.contacts, "c1"))
+        XCTAssertEqual(stamp(second), 600)
+    }
+
     func test_givenDirtyBriefcaseRecord_whenSyncDown_thenTimeStampHeldUsingTheTargetModificationDateField() throws {
         try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
         let info = BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])
