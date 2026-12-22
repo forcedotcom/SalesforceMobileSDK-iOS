@@ -22,6 +22,7 @@
  WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#import "SFSyncDownTarget+Internal.h"
 #import <MobileSync/MobileSync-Swift.h>
 #import <SmartStore/SFSmartStore.h>
 #import <SmartStore/SFSoupIndex.h>
@@ -116,6 +117,10 @@ ABSTRACT_METHOD
 
 - (long long)getLatestModificationTimeStamp:(NSArray*)records {
     return [self getLatestModificationTimeStamp:records modificationDateFieldName:self.modificationDateFieldName];
+}
+
+- (long long)getEarliestModificationTimeStampOfSkipped:(NSDictionary *)unit {
+    return [self getLatestModificationTimeStamp:@[unit]];
 }
 
 -(BOOL) isSyncDownSortedByLatestModification {

@@ -63,6 +63,15 @@ typedef NSSet * _Nullable (^SFSyncSkipIdsBlock)(SFSmartStoreTransaction *transac
 /// A failure is kept in saveError.
 - (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager batches:(NSArray<SFSyncSaveBatch *> *)batches syncId:(nullable NSNumber *)syncId cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(nullable SFSyncSkipIdsBlock)skipIds;
 
+/// Same, and reports the skipped records. With `skippedRecords`, the records that the save skipped (the objects of the batches, in order) are added to it after the
+/// transaction committed (nothing is added if it rolled back) and nothing is published; without it, they are published to the target (`publishSkippedUnits:`).
+- (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager batches:(NSArray<SFSyncSaveBatch *> *)batches syncId:(nullable NSNumber *)syncId cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(nullable SFSyncSkipIdsBlock)skipIds skippedRecords:(nullable NSMutableArray *)skippedRecords;
+
+/// Skipped units (a record, or a record tree) of the sync down page being saved: leave-if-changed saves that did not save a record. Published after the save committed
+/// (accumulates over the saves of a page), taken and cleared by the sync down task before and after each page (to keep the time stamp of a sync down behind them).
+- (void)publishSkippedUnits:(NSArray *)units;
+- (NSArray *)takeSkippedUnits;
+
 /// Same as getIdsWithQuery:syncManager: but reads through the transaction (the store cannot be called from inside a transaction).
 - (nullable NSOrderedSet *)getIdsWithQuery:(NSString *)idsSql transaction:(SFSmartStoreTransaction *)transaction error:(NSError * _Nullable * _Nullable)error;
 

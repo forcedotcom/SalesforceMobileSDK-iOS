@@ -143,7 +143,23 @@ NSString * const kSFParentChildrenRelationshipLookup = @"LOOKUP";
     }) : nil;
     SFSyncSaveBatch *parents = [SFSyncSaveBatch batchWithSoupName:parentInfo.soupName records:parentRecords idFieldName:parentInfo.idFieldName skipFieldName:skipIds ? parentInfo.idFieldName : nil];
     SFSyncSaveBatch *children = [SFSyncSaveBatch batchWithSoupName:childrenInfo.soupName records:childrenRecords idFieldName:childrenInfo.idFieldName skipFieldName:skipIds ? childrenInfo.parentIdFieldName : nil];
-    [target saveInLocalStore:syncManager batches:@[parents, children] syncId:syncId cleanFirst:YES dropQueueEntries:YES skipIds:skipIds];
+    // The skipped parents are the skipped trees (the children follow their parent): reported to the sync down as trees
+    NSMutableArray *skippedRecords = [NSMutableArray new];
+    [target saveInLocalStore:syncManager batches:@[parents, children] syncId:syncId cleanFirst:YES dropQueueEntries:YES skipIds:skipIds skippedRecords:skippedRecords];
+    if (skippedRecords.count > 0) {
+        NSSet *parentSet = [NSSet setWithArray:parentRecords];
+        NSMutableSet *skippedParentIds = [NSMutableSet new];
+        for (NSDictionary *record in skippedRecords) {
+            id parentId = record[parentInfo.idFieldName];
+            if ([parentSet containsObject:record] && parentId) [skippedParentIds addObject:parentId];
+        }
+        NSMutableArray *skippedTrees = [NSMutableArray new];
+        for (NSDictionary *tree in recordTrees) {
+            id parentId = tree[parentInfo.idFieldName];
+            if (parentId && [skippedParentIds containsObject:parentId]) [skippedTrees addObject:tree];
+        }
+        [target publishSkippedUnits:skippedTrees];
+    }
 }
 
 + (NSArray<NSMutableDictionary*> *)getMutableChildrenFromLocalStore:(SFSmartStore *)store parentInfo:(SFParentInfo *)parentInfo childrenInfo:(SFChildrenInfo *)childrenInfo parent:(NSDictionary *)parent {

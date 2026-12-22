@@ -28,6 +28,10 @@
 
 - (NSString*) buildSyncIdPredicateIfIndexed:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName syncId:(NSNumber *)syncId;
 
+/// The time stamp that the next re-sync must stay behind to fetch a skipped unit (a record, or a record tree) again: its earliest modification date, in ms
+/// (-1 if it has no usable date)
+- (long long)getEarliestModificationTimeStampOfSkipped:(NSDictionary *)unit;
+
 - (NSString *)getNonDirtyRecordIdsSql:(NSString *)soupName idField:(NSString *)idField additionalPredicate:(NSString *)additionalPredicate;
 
 - (NSOrderedSet *)getNonDirtyRecordIds:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName idField:(NSString *)idField additionalPredicate:(NSString *)additionalPredicate;

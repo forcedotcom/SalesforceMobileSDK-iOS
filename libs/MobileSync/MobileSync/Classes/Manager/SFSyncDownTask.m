@@ -24,6 +24,8 @@
 
 #import "SFSyncDownTask.h"
 #import "SFSyncTarget+Internal.h"
+#import "SFSyncDownTarget+Internal.h"
+#import "SFRefreshSyncDownTarget.h"
 
 @implementation SFSyncDownTask
 
@@ -41,9 +43,26 @@
     __block NSUInteger countFetched = 0;
     __block long long newMaxTimeStamp = sync.maxTimeStamp;
     __block NSOrderedSet* idsToSkip = nil;
+    // Time stamp hold-back (leave-if-changed): the run starts at `runStart`; `holdBack` is the highest time stamp that keeps the records skipped by this run
+    // (dirty ones) in the result of the next re-sync. Run-local: nothing is kept on the sync state. Not for a refresh target, which computes its own cutoff.
+    long long runStart = sync.maxTimeStamp;
+    __block long long holdBack = LLONG_MAX;
+    BOOL holdsBack = ![target isKindOfClass:[SFRefreshSyncDownTarget class]];
+    long long (^cappedTimeStamp)(long long) = ^long long(long long timeStamp) {
+        return holdBack == LLONG_MAX ? timeStamp : MIN(timeStamp, MAX(holdBack, runStart));
+    };
+    void (^holdBackForSkipped)(NSArray *) = ^(NSArray *skippedUnits) {
+        if (!holdsBack) return;
+        for (NSDictionary *unit in skippedUnits) {
+            long long timeStamp = [target getEarliestModificationTimeStampOfSkipped:unit];
+            // A unit without a usable date cannot be placed: the time stamp stays where the run started
+            holdBack = MIN(holdBack, timeStamp >= 0 ? timeStamp - 1 : runStart);
+        }
+    };
     __block SFSyncDownTargetFetchCompleteBlock continueFetchBlockRecurse = ^(NSArray *records) {};
     
     target.legacyIdsToSkipOfSync = nil;
+    [target takeSkippedUnits];
     if (mergeMode == SFSyncStateMergeModeLeaveIfChanged && [target overridesIdsToSkip]) {
         // A target that overrides the hook gets what dev141 did: the hook is read once, its answer filters the pages (by the target key) and nothing else is checked.
         // Without an override, nothing is filtered before the save: the dirty rows are read in the transaction of the save, when a record cleaned since the fetch must not be skipped
@@ -85,7 +104,9 @@
             sync.totalSize = target.totalSize;
             
             // Figure out records to save
-            NSArray* recordsToSave = idsToSkip && idsToSkip.count > 0 ? [strongSelf  removeWithIds:records idsToSkip:idsToSkip idField:target.idFieldName] : records;
+            NSMutableArray* removed = [NSMutableArray new];
+            NSArray* recordsToSave = idsToSkip && idsToSkip.count > 0 ? [strongSelf  removeWithIds:records idsToSkip:idsToSkip idField:target.idFieldName removed:removed] : records;
+            [target takeSkippedUnits];
             
             // Save to smartstore.
             // The merge mode reaches the target's (possibly overridden) cleanAndSaveRecordsToLocalStore:...syncId: through the entry point below.
@@ -97,13 +118,15 @@
                 continueFetchBlockRecurse = nil;
                 return;
             }
+            // The records that the save or the filter above left out stay behind the time stamp
+            holdBackForSkipped([removed arrayByAddingObjectsFromArray:[target takeSkippedUnits]]);
             long long maxTimeStampRecords = [target getLatestModificationTimeStamp:records];
             if (maxTimeStampRecords >= 0) newMaxTimeStamp = maxTimeStampRecords > newMaxTimeStamp ? maxTimeStampRecords : newMaxTimeStamp;
             countFetched += records.count;
             
             // Updating maxTimeStamp if records are ordered by latest modification or if we have seen them all
             if ([target isSyncDownSortedByLatestModification] || countFetched == sync.totalSize) {
-                sync.maxTimeStamp = newMaxTimeStamp;
+                sync.maxTimeStamp = cappedTimeStamp(newMaxTimeStamp);
             }
             
             // Update sync status
@@ -118,7 +141,8 @@
         else {
             // In some cases (e.g. resync for refresh sync down), the totalSize is just an (over)estimation
             // As a result countFetched might never match totalSize
-            sync.maxTimeStamp = newMaxTimeStamp;
+            sync.maxTimeStamp = cappedTimeStamp(newMaxTimeStamp);
+            [target takeSkippedUnits];
             [strongSelf updateSync:sync countSynched:sync.totalSize];
             continueFetchBlockRecurse = nil;
         }
@@ -131,13 +155,15 @@
     [target startFetch:self.syncManager maxTimeStamp:sync.maxTimeStamp errorBlock:failBlock completeBlock:startFetchBlock];
 }
 
-- (NSArray*) removeWithIds:(NSArray*)records idsToSkip:(NSOrderedSet*)idsToSkip idField:(NSString*)idField {
+- (NSArray*) removeWithIds:(NSArray*)records idsToSkip:(NSOrderedSet*)idsToSkip idField:(NSString*)idField removed:(NSMutableArray*)removed {
     NSMutableArray * arr = [NSMutableArray new];
     for (NSDictionary* record in records) {
         // Keep ?
         NSString* id = record[idField];
         if (!id || ![idsToSkip containsObject:id]) {
             [arr addObject:record];
+        } else {
+            [removed addObject:record];
         }
     }
     return arr;

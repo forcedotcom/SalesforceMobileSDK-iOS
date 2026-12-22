@@ -62,6 +62,8 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 @interface SFSyncTarget () {
     /// Merge mode of the sync down save in progress (guarded by @synchronized(self))
     NSNumber *_saveMergeMode;
+    /// Units skipped by the saves of the page in progress (guarded by @synchronized(self))
+    NSMutableArray *_skippedUnits;
 }
 @end
 
@@ -120,6 +122,22 @@ NSString * const kSyncTargetLastError = @"__last_error__";
         @synchronized (self) {
             _saveMergeMode = previous;
         }
+    }
+}
+
+- (void)publishSkippedUnits:(NSArray *)units {
+    if (units.count == 0) return;
+    @synchronized (self) {
+        if (!_skippedUnits) _skippedUnits = [NSMutableArray new];
+        [_skippedUnits addObjectsFromArray:units];
+    }
+}
+
+- (NSArray *)takeSkippedUnits {
+    @synchronized (self) {
+        NSArray *units = _skippedUnits ? [_skippedUnits copy] : @[];
+        _skippedUnits = nil;
+        return units;
     }
 }
 
@@ -346,14 +364,18 @@ NSString * const kSyncTargetLastError = @"__last_error__";
 
 - (BOOL)saveInSmartStore:(SFSmartStore *)smartStore soupName:(NSString *)soupName records:(NSArray *)records idFieldName:(NSString *)idFieldName syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries error:(NSError **)error {
     SFSyncSaveBatch *batch = [SFSyncSaveBatch batchWithSoupName:soupName records:records idFieldName:idFieldName skipFieldName:nil];
-    return [self saveBatches:@[batch] inStore:smartStore syncId:syncId lastError:lastError cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries skipIds:nil error:error];
+    return [self saveBatches:@[batch] inStore:smartStore syncId:syncId lastError:lastError cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries skipIds:nil skippedRecords:nil error:error];
 }
 
 // Same as above for several soups, in one transaction (a record tree is saved with all its children or not at all).
 // A failure is kept in saveError (first one wins), which fails the sync down.
 - (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager batches:(NSArray<SFSyncSaveBatch *> *)batches syncId:(NSNumber *)syncId cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(SFSyncSkipIdsBlock)skipIds {
+    [self saveInLocalStore:syncManager batches:batches syncId:syncId cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries skipIds:skipIds skippedRecords:nil];
+}
+
+- (void)saveInLocalStore:(SFMobileSyncSyncManager *)syncManager batches:(NSArray<SFSyncSaveBatch *> *)batches syncId:(NSNumber *)syncId cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(SFSyncSkipIdsBlock)skipIds skippedRecords:(NSMutableArray *)skippedRecords {
     NSError *error = nil;
-    if (![self saveBatches:batches inStore:syncManager.store syncId:syncId lastError:nil cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries skipIds:skipIds error:&error]) {
+    if (![self saveBatches:batches inStore:syncManager.store syncId:syncId lastError:nil cleanFirst:cleanFirst dropQueueEntries:dropQueueEntries skipIds:skipIds skippedRecords:skippedRecords error:&error]) {
         [SFSDKMobileSyncLogger e:[self class] format:@"Could not save the records: %@", error];
         if (!self.saveError) {
             self.saveError = error;
@@ -361,7 +383,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     }
 }
 
-- (BOOL)saveBatches:(NSArray<SFSyncSaveBatch *> *)batches inStore:(SFSmartStore *)smartStore syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(SFSyncSkipIdsBlock)skipIds error:(NSError **)error {
+- (BOOL)saveBatches:(NSArray<SFSyncSaveBatch *> *)batches inStore:(SFSmartStore *)smartStore syncId:(NSNumber *)syncId lastError:(NSString *)lastError cleanFirst:(BOOL)cleanFirst dropQueueEntries:(BOOL)dropQueueEntries skipIds:(SFSyncSkipIdsBlock)skipIds skippedRecords:(NSMutableArray *)skippedRecords error:(NSError **)error {
 
     // Cleaned copies of the records of each batch
     NSMutableArray<NSArray *> *preparedBatches = [NSMutableArray arrayWithCapacity:batches.count];
@@ -402,6 +424,8 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             for (SFSoupIndex *index in [smartStore indicesForSoup:name]) if ([index.path isEqualToString:@"Id"]) { [idSoups addObject:name]; break; }
         }
     }
+    // The records not saved because they are dirty: reported once the transaction committed
+    NSMutableArray *skipped = [NSMutableArray new];
     BOOL committed = [smartStore performTransaction:^(SFSmartStoreTransaction *transaction) {
         // Leave-if-changed: dirty records are evaluated here, in the transaction that saves, so that nothing can edit a record between the check and the save
         NSSet *allIdsToSkip = nil;
@@ -426,9 +450,11 @@ NSString * const kSyncTargetLastError = @"__last_error__";
             NSMutableArray *recordsFromServer = [NSMutableArray new];
             NSMutableArray *idsToDrop = drop ? [NSMutableArray new] : nil;
             NSMutableDictionary<NSString *, NSString *> *remaps = drop ? [NSMutableDictionary new] : nil;
-            for (NSDictionary *record in preparedBatches[i]) {
+            for (NSUInteger j = 0; j < preparedBatches[i].count; j++) {
+                NSDictionary *record = preparedBatches[i][j];
                 id skipValue = batch.skipFieldName ? [SFJsonUtils projectIntoJson:record path:batch.skipFieldName] : nil;
                 if (skipValue && [idsToSkip containsObject:skipValue]) {
+                    [skipped addObject:batch.records[j]];
                     continue; // dirty: record and queue entries stay as they are
                 }
                 // A record addressed by its soup entry id replaces that row, whatever its incoming id: the row is the one to check
@@ -437,6 +463,7 @@ NSString * const kSyncTargetLastError = @"__last_error__";
                     NSDictionary *existing = [transaction retrieveEntries:@[record[SOUP_ENTRY_ID]] fromSoup:batch.soupName error:&blockError].firstObject;
                     id existingSkipValue = existing ? [SFJsonUtils projectIntoJson:existing path:batch.skipFieldName] : nil;
                     if (existingSkipValue && [idsToSkip containsObject:existingSkipValue]) {
+                        [skipped addObject:batch.records[j]];
                         continue;
                     }
                 }
@@ -485,6 +512,13 @@ NSString * const kSyncTargetLastError = @"__last_error__";
     } error:&transactionError];
     if (!committed && error) {
         *error = transactionError ?: blockError;
+    }
+    if (committed && skipped.count > 0) {
+        if (skippedRecords) {
+            [skippedRecords addObjectsFromArray:skipped];
+        } else {
+            [self publishSkippedUnits:skipped];
+        }
     }
     return committed;
 }
