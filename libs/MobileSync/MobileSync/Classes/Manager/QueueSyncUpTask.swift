@@ -1176,6 +1176,7 @@ public class QueueSyncUpTask: SFSyncTask {
         let args: [Any] = [localId, localId, "%\(QueueSyncUpTask.jsonString(localId))%"]
         var rewritten: [[String: Any]] = []
         var referencing: [RecordKey] = []
+        var seen = Set<RecordKey>()
         let externalField = queueTarget?.externalIdFieldName()
         var page: UInt = 0
         while true {
@@ -1186,7 +1187,7 @@ public class QueueSyncUpTask: SFSyncTask {
                    !(soup == replayed.soupName && recordId == localId),
                    (raw[SyncQueue.changesField] as? [String: Any])?.values.contains(where: { $0 as? String == localId }) == true {
                     let key = RecordKey(soupName: soup, id: recordId)
-                    if !referencing.contains(key) { referencing.append(key) }
+                    if seen.insert(key).inserted { referencing.append(key) }
                 }
                 // The record id of an entry is only replaced in the soup of the replayed create
                 let own = (raw[SyncQueue.soupNameField] as? String) == replayed.soupName ? [localId: serverId] : [:]

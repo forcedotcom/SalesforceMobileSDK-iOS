@@ -909,9 +909,27 @@ class QueueSyncUpTests: XCTestCase {
         return try allRecords(QueueSyncUpTests.contacts).first { $0["LastName"] as? String == name }
     }
 
+    private static let rowDate = "2020-01-01T00:00:00.000+0000"
+
+    /// Gives a contact row a modification date (the remap must leave it alone)
+    private func stampContactRow(_ name: String) throws {
+        var row = try XCTUnwrap(try contactRow(name))
+        row["LastModifiedDate"] = QueueSyncUpTests.rowDate
+        _ = try store.upsert(entries: [row], forSoupNamed: QueueSyncUpTests.contacts)
+    }
+
+    /// The row as the database holds it: a smart query reads the stored JSON, not an object kept by the store handle.
+    /// (A real reopen of the store is not feasible here: the shared store of the sync manager stays open for the test.)
+    private func persistedContactRow(_ name: String) throws -> [String: Any]? {
+        let querySpec = try XCTUnwrap(QuerySpec.buildSmartQuerySpec(smartSql: "SELECT {\(QueueSyncUpTests.contacts):_soup} FROM {\(QueueSyncUpTests.contacts)}", pageSize: 100))
+        let rows = try XCTUnwrap(store.query(using: querySpec, startingFromPageIndex: 0) as? [[Any]])
+        return rows.compactMap { $0.first as? [String: Any] }.first { $0["LastName"] as? String == name }
+    }
+
     func test_givenContactReferencingLocalAccount_whenAccountCreateAccepted_thenContactRowHasServerIdBeforeContactReplayedAndFlagsUntouched() throws {
         let localAccount = try createAccount("acme")
         _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("smith", extra: ["AccountId": localAccount]))
+        try stampContactRow("smith")
         let before = try XCTUnwrap(try contactRow("smith"))
         var rowAtContactCreate: [String: Any]?
         RecordingQueueTarget.onCall = { [self] call in
@@ -926,7 +944,9 @@ class QueueSyncUpTests: XCTestCase {
         for name in [kSyncTargetLocal, kSyncTargetLocallyCreated] { XCTAssertEqual(flag(row, name), true, name) }
         XCTAssertEqual(row["Id"] as? String, before["Id"] as? String, "the id of the other row is not touched")
         XCTAssertEqual(row[kSyncTargetLocallyUpdated] as? Bool, before[kSyncTargetLocallyUpdated] as? Bool)
-        XCTAssertNil(row["LastModifiedDate"])
+        XCTAssertEqual(row["LastModifiedDate"] as? String, QueueSyncUpTests.rowDate, "the modification date is not touched")
+        XCTAssertEqual(flag(row, kSyncTargetLocallyDeleted), flag(before, kSyncTargetLocallyDeleted))
+        XCTAssertEqual(row["_soupEntryId"] as? NSNumber, before["_soupEntryId"] as? NSNumber, "updated in place")
         let after = try XCTUnwrap(try contactRow("smith"))
         XCTAssertEqual(after["AccountId"] as? String, "srv_1")
         assertClean(after)
@@ -935,14 +955,18 @@ class QueueSyncUpTests: XCTestCase {
     func test_givenContactReferencingLocalAccount_whenRunStoppedBetweenTheTwoCreates_thenPersistedContactRowHoldsServerId() throws {
         let localAccount = try createAccount("acme")
         _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("smith", extra: ["AccountId": localAccount]))
+        try stampContactRow("smith")
         RecordingQueueTarget.responder = { call in call.objectType == "Contact" ? .failure(self.restError(503)) : .success(nil) }
 
         let sync = try runQueueSync(name: "q")
 
         XCTAssertEqual(sync.status, .failed)
-        let row = try XCTUnwrap(try contactRow("smith"))
+        let row = try XCTUnwrap(try persistedContactRow("smith"))
         XCTAssertEqual(row["AccountId"] as? String, "srv_1")
+        XCTAssertEqual(row["LastModifiedDate"] as? String, QueueSyncUpTests.rowDate)
         XCTAssertEqual(flag(row, kSyncTargetLocallyCreated), true)
+        XCTAssertEqual(flag(row, kSyncTargetLocal), true)
+        XCTAssertEqual(flag(row, kSyncTargetLocallyDeleted), false)
         XCTAssertEqual(try queueEntries().count, 1)
     }
 
@@ -1040,33 +1064,50 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(kept?["AccountId"] as? String, "srv_1")
     }
 
-    func test_givenFailureWritingTheRow_whenAccountCreateAccepted_thenTransactionRolledBackAndNextRunSucceeds() throws {
+    func test_givenTwoDependentRows_whenSecondRowWriteFails_thenFirstRowWriteRolledBackWithTheQueue() throws {
         let localAccount = try createAccount("acme")
         _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("smith", extra: ["AccountId": localAccount]))
+        _ = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact("jones", extra: ["AccountId": localAccount]))
+        try stampContactRow("smith")
+        try stampContactRow("jones")
         let entriesBefore = try queueEntries()
         let accountsBefore = try allRecords(QueueSyncUpTests.accounts)
-        QueueSyncUpTask.beforeRowRemap = { _, _ in throw LocalWriteError.storeFailure.error("injected") }
+        let contactsBefore = try allRecords(QueueSyncUpTests.contacts)
+        var remapCalls = 0
+        QueueSyncUpTask.beforeRowRemap = { _, _ in
+            remapCalls += 1
+            // the first row is written (its write follows the hook), the second one fails
+            if remapCalls == 2 { throw LocalWriteError.storeFailure.error("injected") }
+        }
         defer { QueueSyncUpTask.beforeRowRemap = nil }
 
         let first = try runQueueSync(name: "q")
 
         XCTAssertEqual(first.status, .failed)
+        XCTAssertEqual(remapCalls, 2, "the first row was written before the second failed")
         XCTAssertEqual(labels(), ["POST Account"])
         let entries = try queueEntries()
         XCTAssertEqual(entries.count, entriesBefore.count, "the accepted create stays queued")
-        XCTAssertEqual(entries.map { $0["status"] as? String }, ["PENDING", "PENDING"])
+        XCTAssertEqual(entries.map { $0["status"] as? String }, entriesBefore.map { $0["status"] as? String })
         XCTAssertEqual(entries.map { $0["recordId"] as? String }, entriesBefore.map { $0["recordId"] as? String })
-        XCTAssertEqual(entries[1]["changes"] as? [String: String], entriesBefore[1]["changes"] as? [String: String])
-        XCTAssertEqual(try contactRow("smith")?["AccountId"] as? String, localAccount)
+        for (entry, original) in zip(entries, entriesBefore) {
+            XCTAssertEqual(entry["changes"] as? [String: String], original["changes"] as? [String: String])
+        }
         XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).map { $0["Id"] as? String }, accountsBefore.map { $0["Id"] as? String })
+        let contacts = try allRecords(QueueSyncUpTests.contacts)
+        XCTAssertEqual(contacts.map { $0["AccountId"] as? String }, contactsBefore.map { $0["AccountId"] as? String }, "both rows keep the local id")
+        XCTAssertEqual(contacts.map { $0["LastModifiedDate"] as? String }, contactsBefore.map { $0["LastModifiedDate"] as? String })
+        XCTAssertEqual(try persistedContactRow("smith")?["AccountId"] as? String, localAccount)
+        XCTAssertEqual(try persistedContactRow("jones")?["AccountId"] as? String, localAccount)
 
         QueueSyncUpTask.beforeRowRemap = nil
         let second = try reSync(name: "q")
 
         XCTAssertEqual(second.status, .done)
         // the server accepted the first POST: the retry sends a second one (documented limitation of creates without an external id)
-        XCTAssertEqual(labels(), ["POST Account", "POST Account", "POST Contact"])
+        XCTAssertEqual(labels().prefix(2), ["POST Account", "POST Account"])
         XCTAssertEqual(try contactRow("smith")?["AccountId"] as? String, "srv_2")
+        XCTAssertEqual(try contactRow("jones")?["AccountId"] as? String, "srv_2")
         XCTAssertEqual(try queueEntries().count, 0)
     }
 

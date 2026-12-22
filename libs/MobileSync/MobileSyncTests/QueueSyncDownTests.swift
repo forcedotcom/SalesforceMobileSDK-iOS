@@ -36,6 +36,8 @@ class StubSyncDownTarget: SyncDownTarget {
     static var beforePage: ((Int) -> Void)?
     /// The time stamp that the last fetch started from
     static var lastStartTimeStamp: Int64?
+    /// A server that sends records at or before the time stamp too (e.g. a window or a boundary that includes them)
+    var ignoresCutoff = false
 
     override init() {
         super.init()
@@ -47,11 +49,13 @@ class StubSyncDownTarget: SyncDownTarget {
         super.init(dict: dict)
         queryType = .custom
         pages = (dict["pages"] as? [[[String: Any]]]) ?? []
+        ignoresCutoff = (dict["ignoresCutoff"] as? Bool) ?? false
     }
 
     override func asDict() -> NSMutableDictionary {
         let dict: NSMutableDictionary = super.asDict()
         dict["pages"] = pages
+        dict["ignoresCutoff"] = ignoresCutoff
         return dict
     }
 
@@ -68,7 +72,7 @@ class StubSyncDownTarget: SyncDownTarget {
         position = 0
         StubSyncDownTarget.lastStartTimeStamp = maxTimeStamp
         servedPages = pages.map { page in page.filter { record in
-            guard maxTimeStamp > 0, let date = record["LastModifiedDate"] as? String else { return true }
+            guard !ignoresCutoff, maxTimeStamp > 0, let date = record["LastModifiedDate"] as? String else { return true }
             return ObjectUtils.getMillisFromIsoString(date) > maxTimeStamp
         } }.filter { !$0.isEmpty }
         totalSize = UInt(servedPages.reduce(0) { $0 + $1.count })
@@ -413,7 +417,7 @@ class QueueSyncDownTests: XCTestCase {
     }
 
     @discardableResult
-    private func runSyncDown(_ target: SyncDownTarget, soupName: String = QueueSyncDownTests.accounts, mergeMode: SyncMergeMode, file: StaticString = #filePath, line: UInt = #line) throws -> SyncState {
+    private func runSyncDown(_ target: SyncDownTarget, soupName: String = QueueSyncDownTests.accounts, mergeMode: SyncMergeMode, expectedStatus: SyncStatus = .done, file: StaticString = #filePath, line: UInt = #line) throws -> SyncState {
         let expectation = self.expectation(description: "sync down finished")
         var finished = false
         let options = SyncOptions.newSyncOptions(forSyncDown: mergeMode)
@@ -425,7 +429,7 @@ class QueueSyncDownTests: XCTestCase {
         }
         wait(for: [expectation], timeout: 30)
         let sync = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started, file: file, line: line).syncId)), file: file, line: line)
-        XCTAssertEqual(sync.status, .done, file: file, line: line)
+        XCTAssertEqual(sync.status, expectedStatus, file: file, line: line)
         return sync
     }
 
@@ -1559,22 +1563,43 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(second.maxTimeStamp, -1)
     }
 
-    func test_givenHeldRunStartingFromHeldTimeStamp_whenDirtyRecordStampedBeforeRunStart_thenNeverBelowRunStart() throws {
+    func test_givenHeldRunFollowedByRunSkippingRecordAtOrBeforeRunStart_thenTimeStampNeverGoesBelowRunStart() throws {
         try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
         let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000), dated("a3", 3000)]])
+        target.ignoresCutoff = true
         let first = try runSyncDown(target, mergeMode: .leaveIfChanged)
         XCTAssertEqual(stamp(first), 1999)
-        // a1 and a3 are dirty too: the re-sync only sends a2 and a3 (newer than 1999); a3 is skipped, a2 as well
-        try edit(QueueSyncDownTests.accounts, "a3", "local3")
+        // the re-sync also receives a1 (stamped before the run start), which is now dirty: it is skipped
+        try edit(QueueSyncDownTests.accounts, "a1", "local1")
 
         let second = try reSyncDown(first)
 
         XCTAssertEqual(StubSyncDownTarget.lastStartTimeStamp, QueueSyncDownTests.base + 1999)
-        XCTAssertEqual(stamp(second), 1999, "still held by a2, and no state carried between runs")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "local1")
+        XCTAssertEqual(stamp(second), 1999, "a1 would hold the time stamp at 999: the run start is the floor, and nothing is carried between runs")
 
+        try makeClean(QueueSyncDownTests.accounts, "a1")
         try makeClean(QueueSyncDownTests.accounts, "a2")
-        try makeClean(QueueSyncDownTests.accounts, "a3")
         XCTAssertEqual(stamp(try reSyncDown(second)), 3000)
+    }
+
+    func test_givenSortedRunStoppedAfterHeldPage_whenReSync_thenItStartsFromTheHeldTimeStampMinusOneMs() throws {
+        try seedAccounts(["a1", "a2", "a3", "a4"], dirty: ["a2"])
+        StubSyncDownTarget.beforePage = { [unowned self] page in if page == 1 { self.syncManager.stop() } }
+        let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000)], [dated("a3", 3000), dated("a4", 4000)]])
+
+        let stopped = try runSyncDown(target, mergeMode: .leaveIfChanged, expectedStatus: .stopped)
+
+        XCTAssertEqual(stamp(stopped), 1999, "page 1 was saved and held")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a3")), "old", "page 2 was not saved")
+        StubSyncDownTarget.beforePage = nil
+        try syncManager.restart(restartStoppedSyncs: false) { _ in }
+
+        let second = try reSyncDown(stopped)
+
+        XCTAssertEqual(StubSyncDownTarget.lastStartTimeStamp, QueueSyncDownTests.base + 1998)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a4")), "server")
+        XCTAssertEqual(stamp(second), 1999, "a2 is still dirty")
     }
 
     func test_givenParentWithRecentChildrenDirty_whenParentChildrenSyncDown_thenTimeStampHeldByTheEarliestOfTheTree() throws {
@@ -1598,6 +1623,32 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "serverParent", "the whole tree is fetched once the parent is clean")
         XCTAssertNotNil(try record(QueueSyncDownTests.contacts, "c2"))
         XCTAssertEqual(stamp(second), 200)
+    }
+
+    func test_givenDirtyChildOfCleanParentAndSecondCleanTree_whenParentChildrenSyncDown_thenFirstTreeHoldsTimeStampAndSecondIsSaved() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try seedServerRecord(QueueSyncDownTests.contacts, id: "c1", type: "Contact", fields: ["Name": "old", "AccountId": "p1"])
+        try edit(QueueSyncDownTests.contacts, "c1", "localC1")
+        func datedTree(_ id: String, _ parentOffset: Int64, _ children: [(String, Int64)]) -> [String: Any] {
+            var value = tree(id, children.map { $0.0 })
+            value["LastModifiedDate"] = iso(parentOffset)
+            value["Contacts"] = children.map { ["Id": $0.0, "Name": "serverChild", "LastModifiedDate": iso($0.1), "attributes": ["type": "Contact"]] as [String: Any] }
+            return value
+        }
+        let trees = [datedTree("p1", 100, [("c1", 150)]), datedTree("p2", 300, [("c2", 310)])]
+
+        let sync = try runSyncDown(try parentChildrenTarget(trees: trees), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "localC1", "the dirty child is kept")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p2")), "serverParent", "the second tree is saved normally")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c2")), "serverChild")
+        XCTAssertEqual(stamp(sync), 99, "held by the earliest member of the skipped tree")
+
+        try makeClean(QueueSyncDownTests.contacts, "c1")
+        let second = try reSyncDown(sync)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.contacts, "c1")), "serverChild")
+        XCTAssertEqual(stamp(second), 310)
     }
 
     func test_givenDirtyBriefcaseRecord_whenSyncDown_thenTimeStampHeldUsingTheTargetModificationDateField() throws {
