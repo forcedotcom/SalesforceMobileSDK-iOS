@@ -969,6 +969,9 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Soups known to exist (`SmartStore.soupExists` must not be called from a transaction block).
     private var existingSoups = Set<String>()
 
+    /// Test hook: called before the row of a lookup remap is written; a throw rolls the replay transaction back.
+    static var beforeRowRemap: ((_ soupName: String, _ recordId: String) throws -> Void)?
+
     private func refreshSoupExists(_ soupName: String) {
         if store.soupExists(forName: soupName) {
             existingSoups.insert(soupName)
@@ -1062,12 +1065,13 @@ public class QueueSyncUpTask: SFSyncTask {
             }
         }
         var createDropped = false
+        let soups = entry.kind == .create && SyncTarget.isLocalId(entry.recordId) ? rowSoups() : []
         do {
             try transact { transaction in
                 switch entry.kind {
                 case .create:
                     guard let serverId = serverId else { return }
-                    createDropped = try !completeCreate(transaction, entry, serverId: serverId)
+                    createDropped = try !completeCreate(transaction, entry, serverId: serverId, rowSoups: soups)
                 case .update:
                     try completeUpdate(transaction, entry)
                 case .delete:
@@ -1093,12 +1097,18 @@ public class QueueSyncUpTask: SFSyncTask {
     /// (in place, by soup entry id) and is cleaned, and the pending entries that refer to the local id are rewritten.
     /// Returns false, and changes nothing, if the entry is no longer queued (a sync down saved the record and dropped it while the request was in flight).
     @discardableResult
-    private func completeCreate(_ transaction: SmartStore.Transaction, _ entry: QueueEntry, serverId: String) throws -> Bool {
+    private func completeCreate(_ transaction: SmartStore.Transaction, _ entry: QueueEntry, serverId: String, rowSoups: Set<String>? = nil) throws -> Bool {
         guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return false }
         let localId = entry.recordId
         try transaction.remove(entryIds: [entry.entryId], forSoupNamed: SyncQueue.soupName)
-        try rewritePendingEntries(transaction, from: localId, to: serverId, replayed: entry)
+        let referencing = try rewritePendingEntries(transaction, from: localId, to: serverId, replayed: entry)
+        // The rows are remapped only for a local id: after a re-create the replaced id is an old server id, a legitimate value of other records
+        let remapsRows = SyncTarget.isLocalId(localId)
+        if remapsRows, let soups = rowSoups {
+            try remapRows(transaction, referencing, from: localId, to: serverId, soups: soups)
+        }
         if var record = try record(transaction, entry.soupName, localId) {
+            if remapsRows { _ = remapLookups(&record, from: localId, to: serverId) }
             var duplicate = false
             var existingId = serverId
             var cachedDate: Any?
@@ -1151,7 +1161,10 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Replaces `localId` by `serverId` in the `recordId` of the entries of the soup of the replayed create, and in the
     /// `parentRef` and `changes` values of the entries of any soup (local ids are unique store-wide)
     /// and in their `changes` values that are exactly `localId` (top-level strings only).
-    private func rewritePendingEntries(_ transaction: SmartStore.Transaction, from localId: String, to serverId: String, replayed: QueueEntry) throws {
+    /// Returns the rows that the entries designate and whose `changes` hold `localId` as a top-level value (decoded, exact), other than
+    /// the rows of the created record itself: the candidates of `remapRows`. They are collected from the entries as read, before they are rewritten.
+    @discardableResult
+    private func rewritePendingEntries(_ transaction: SmartStore.Transaction, from localId: String, to serverId: String, replayed: QueueEntry) throws -> [RecordKey] {
         let queue = SyncQueue.soupName
         // The LIKE only preselects; the exact match is checked in `remapped`
         let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? OR {\(queue):\(SyncQueue.parentRefField)} = ? OR {\(queue):\(SyncQueue.changesField)} LIKE ?"
@@ -1162,12 +1175,19 @@ public class QueueSyncUpTask: SFSyncTask {
         // The changes are stored as JSON: the id is searched as it is serialized (quotes, backslashes and slashes escaped)
         let args: [Any] = [localId, localId, "%\(QueueSyncUpTask.jsonString(localId))%"]
         var rewritten: [[String: Any]] = []
+        var referencing: [RecordKey] = []
         let externalField = queueTarget?.externalIdFieldName()
         var page: UInt = 0
         while true {
             let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: args) as? [[Any]] ?? []
             for case let raw as [String: Any] in rows.compactMap({ $0.first }) {
                 if let id = raw[SmartStore.soupEntryId] as? NSNumber, id == replayed.entryId { continue }
+                if let soup = raw[SyncQueue.soupNameField] as? String, let recordId = raw[SyncQueue.recordIdField] as? String,
+                   !(soup == replayed.soupName && recordId == localId),
+                   (raw[SyncQueue.changesField] as? [String: Any])?.values.contains(where: { $0 as? String == localId }) == true {
+                    let key = RecordKey(soupName: soup, id: recordId)
+                    if !referencing.contains(key) { referencing.append(key) }
+                }
                 // The record id of an entry is only replaced in the soup of the replayed create
                 let own = (raw[SyncQueue.soupNameField] as? String) == replayed.soupName ? [localId: serverId] : [:]
                 // After a re-create the replaced id is an old server id: the external id of a pending create keeps that value
@@ -1188,6 +1208,46 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         if !rewritten.isEmpty {
             try upsert(transaction, rewritten, into: queue)
+        }
+        return referencing
+    }
+
+    /// Soups whose rows the replay may rewrite (they exist and index the id field). `SmartStore.soupExists` / `indices` cannot be
+    /// called inside a transaction: this is computed before it.
+    private func rowSoups() -> Set<String> {
+        return Set(store.allSoupNames().filter { name in
+            name != SyncQueue.soupName && store.indices(forSoupNamed: name).contains(where: { $0.path == idField })
+        })
+    }
+
+    /// Replaces the top-level string fields equal to `localId` by `serverId`. The id field and the internal fields are not touched.
+    /// Returns whether a field changed.
+    private func remapLookups(_ record: inout [String: Any], from localId: String, to serverId: String) -> Bool {
+        let dateField = queueTarget?.modificationDateFieldName
+        var changed = false
+        for (name, value) in record where value as? String == localId {
+            if name == idField || name == dateField || name == kSyncTargetLastError || name.hasPrefix("__") || name.hasPrefix("_soup") { continue }
+            record[name] = serverId
+            changed = true
+        }
+        return changed
+    }
+
+    /// The lookup fields of the rows that the pending entries designate hold `localId` too (the write API wrote the same values to
+    /// the row and to the entry): they get the server id, in place and in the transaction of the entries. Rows that are gone, and
+    /// soups that are gone or lack the id index, are skipped.
+    private func remapRows(_ transaction: SmartStore.Transaction, _ rows: [RecordKey], from localId: String, to serverId: String, soups: Set<String>) throws {
+        for key in rows where soups.contains(key.soupName) {
+            var entryId: NSNumber?
+            for candidate in QueueSyncUpTask.equivalentIds(key.id) {
+                entryId = try recordEntryId(transaction, key.soupName, candidate)
+                if entryId != nil { break }
+            }
+            guard let rowId = entryId,
+                  var row = try transaction.retrieve(usingSoupEntryIds: [rowId], fromSoupNamed: key.soupName).first as? [String: Any],
+                  remapLookups(&row, from: localId, to: serverId) else { continue }
+            try QueueSyncUpTask.beforeRowRemap?(key.soupName, key.id)
+            try upsert(transaction, row, into: key.soupName)
         }
     }
 

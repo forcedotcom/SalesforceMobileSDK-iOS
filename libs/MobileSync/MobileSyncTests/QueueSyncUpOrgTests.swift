@@ -266,9 +266,8 @@ class QueueSyncUpOrgTests: SyncManagerTestCase {
         XCTAssertEqual(serverRecord(CONTACT_TYPE, contactId, fields: "AccountId").1?[ACCOUNT_ID] as? String, accountId)
         XCTAssertNil(try record(CONTACTS_SOUP, contactLocalId))
         let localContact = try XCTUnwrap(try record(CONTACTS_SOUP, contactId))
-        // Finding (reported, not asserted): the replay rewrites the queue entries and the record's Id, but not the
-        // lookup field of the local record, which keeps the temp id
-        print("LIVE-ORG: local contact AccountId after the replay: \(String(describing: localContact[ACCOUNT_ID])) (server account id \(accountId))")
+        // The replay also remaps the lookup field of the local record (the account was created first)
+        XCTAssertEqual(localContact[ACCOUNT_ID] as? String, accountId)
         assertClean(localContact)
         assertClean(try record(ACCOUNTS_SOUP, accountId))
         XCTAssertEqual(try queueEntries().count, 0)
