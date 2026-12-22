@@ -55,6 +55,9 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
     static var upsertCreates = true
     /// Answer of the id lookup that follows a 204 upsert (the external id value is in `externalId`).
     static var lookupResponder: (Call) -> Response = { _ in .success(["id": "existing_1"]) }
+    /// Answer of the modification date retrieve of the conflict check (`RETRIEVE` calls): a record with the date fields.
+    /// The default is a record much older than any local date.
+    static var retrieveResponder: (Call) -> Response = { _ in .success(["LastModifiedDate": "2000-01-01T00:00:00.000+0000"]) }
 
     static var calls: [Call] {
         lock.lock(); defer { lock.unlock() }
@@ -70,6 +73,7 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
         holdAnswer = { _ in nil }
         upsertCreates = true
         lookupResponder = { _ in .success(["id": "existing_1"]) }
+        retrieveResponder = { _ in .success(["LastModifiedDate": "2000-01-01T00:00:00.000+0000"]) }
     }
 
     private func handle(_ call: Call, _ complete: @escaping ([AnyHashable: Any]?) -> Void, _ fail: @escaping (NSError?) -> Void) {
@@ -110,6 +114,18 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
         Self.lock.lock()
         Self.recorded.append(call)
         let responder = Self.lookupResponder
+        Self.lock.unlock()
+        switch responder(call) {
+        case .failure(let error): onFail(error)
+        case .success(let response): onComplete(response)
+        }
+    }
+
+    override func retrieveModificationDate(_ objectType: String, objectId: String, onComplete: @escaping ([AnyHashable: Any]?) -> Void, onFail: @escaping (NSError) -> Void) {
+        let call = Call(method: "RETRIEVE", objectType: objectType, objectId: objectId, externalId: nil, fields: [:])
+        Self.lock.lock()
+        Self.recorded.append(call)
+        let responder = Self.retrieveResponder
         Self.lock.unlock()
         switch responder(call) {
         case .failure(let error): onFail(error)
@@ -163,6 +179,7 @@ class QueueSyncUpTests: XCTestCase {
 
     override func tearDown() {
         SFSDKAppFeatureMarkers.unregisterAppFeature(kSFAppFeatureSyncQueue, forUser: nil)
+        QueueSyncUpTask.queuePageSize = 1000
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
         RecordingQueueTarget.reset()
@@ -518,6 +535,73 @@ class QueueSyncUpTests: XCTestCase {
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(try queueEntries().count, 2, "the DELETE is kept")
+        XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
+    }
+
+    func test_givenAcceptedUnresolvedCreateRetriedDuringUnrelatedRequest_whenLocalDeleteReached_thenDeleteLeftPendingNotParked() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc2", type: "Account", fields: ["Name": "n"])
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .success([:]) }
+        XCTAssertEqual(try runQueueSync(target: upsertTarget()).status, .failed)
+        RecordingQueueTarget.upsertCreates = true
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400, ["error": "bad"])) }
+        XCTAssertEqual(try runQueueSync(target: upsertTarget()).status, .done)
+        let createSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        XCTAssertEqual(try queueEntries().first?[SyncQueue.acceptedUnresolvedField] as? Bool, true)
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc2", changes: ["Name": "u"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = true
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.objectId == "acc2" {
+                do { try self.syncManager.retryParkedEntries([NSNumber(value: createSequence)]) } catch { XCTFail("retry failed: \(error)") }
+            }
+            return .success(nil)
+        }
+
+        _ = try runQueueSync(target: upsertTarget())
+
+        let statuses = try queueEntries().map { $0[SyncQueue.statusField] as? String }
+        XCTAssertEqual(statuses, ["PENDING", "PENDING"], "the delete waits for the retried create")
+        XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
+    }
+
+    func test_givenAcceptedUnresolvedUpsertLeftPendingBehindRetriedEntry_whenLocalDeleteOfItReached_thenDeleteWaitsWithoutNestedTransaction() throws {
+        let target = upsertTarget()
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "n"])
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "acc3", type: "Account", fields: ["Name": "n"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a"])
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        XCTAssertEqual(try runQueueSync(target: target).status, .done)
+        let aSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc3", changes: ["Name": "u"])
+        let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1", "ParentId": "acc1"])
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        var create = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == localId && $0["kind"] as? String == "CREATE" })
+        create[SyncQueue.acceptedUnresolvedField] = true
+        _ = try store.upsert(entries: [create], forSoupNamed: SyncQueue.soupName)
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.upsertCreates = false
+        RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
+        RecordingQueueTarget.responder = { call in
+            if call.objectId == "acc3" {
+                do { try self.syncManager.retryParkedEntries([NSNumber(value: aSequence)]) } catch { XCTFail("retry failed: \(error)") }
+            }
+            return .success(nil)
+        }
+
+        var nestedRejections = 0
+        QueueSyncUpTask.onUnresolvedCreateLookupFailed = { _ in nestedRejections += 1 }
+        defer { QueueSyncUpTask.onUnresolvedCreateLookupFailed = nil }
+
+        _ = try runQueueSync(target: target)
+
+        XCTAssertEqual(nestedRejections, 0, "the blocker probes must use the transaction of the caller (SmartStore rejects a nested one)")
+        let statuses = try queueEntries().map { $0[SyncQueue.statusField] as? String }
+        XCTAssertEqual(statuses, ["PENDING", "PENDING", "PENDING"], "A, the upsert and the delete all wait for the next run")
         XCTAssertFalse(labels().contains { $0.hasPrefix("DELETE") })
     }
 
@@ -1490,10 +1574,11 @@ class QueueSyncUpTests: XCTestCase {
 
     // MARK: more than one page of entries
 
-    func test_givenMoreThanAThousandParkedEdits_whenLocalIdRecordDeleted_thenNoEntryLeftBehind() throws {
+    func test_givenMoreThanOnePageOfParkedEdits_whenLocalIdRecordDeleted_thenNoEntryLeftBehind() throws {
+        QueueSyncUpTask.queuePageSize = 3
         let localAccount = try createAccount("acme")
         try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localAccount)
-        let extra = (0..<1100).map { i -> [String: Any] in
+        let extra = (0..<10).map { i -> [String: Any] in
             var entry = SyncQueue.buildEntry(sequence: 1000 + i, soupName: QueueSyncUpTests.accounts, recordId: localAccount, sobjectType: "Account", kind: .update, changes: ["Name": "n\(i)"])
             entry[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue
             return entry
@@ -1509,10 +1594,11 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).count, 0)
     }
 
-    func test_givenMoreThanAThousandRemainingEntries_whenOneReplayed_thenFlagsCoverEveryRemainingKind() throws {
+    func test_givenMoreThanOnePageOfRemainingEntries_whenOneReplayed_thenFlagsCoverEveryRemainingKind() throws {
+        QueueSyncUpTask.queuePageSize = 3
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
-        var extra = (0..<1100).map { i -> [String: Any] in
+        var extra = (0..<10).map { i -> [String: Any] in
             var entry = SyncQueue.buildEntry(sequence: 1000 + i, soupName: QueueSyncUpTests.accounts, recordId: "acc1", sobjectType: "Account", kind: .delete, changes: nil)
             entry[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue
             return entry
@@ -2478,8 +2564,11 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().count, 2)
     }
 
-    func test_givenFiveThousandEntriesAndSynchronousTarget_whenReplayed_thenAllSentInOrder() throws {
-        let count = 5000
+    func test_givenHundredsOfEntriesAndSynchronousTarget_whenReplayed_thenAllSentInOrderWithoutGrowingTheStack() throws {
+        // A synchronous target calls back inside the request: without the trampoline in replay(from:) each entry nests
+        // in the previous one. With the trampoline disabled this overflows the stack between 25 and 50 entries
+        // here, so 100 keeps a margin of two to four times and takes a fraction of a second.
+        let count = 100
         var records: [[String: Any]] = []
         var entries: [[String: Any]] = []
         for i in 0..<count {
@@ -2499,8 +2588,9 @@ class QueueSyncUpTests: XCTestCase {
     }
 
     func test_givenMoreThanOnePageOfEntriesReferencingOneLocalId_whenCreateReplayed_thenAllReferencesRemapped() throws {
+        QueueSyncUpTask.queuePageSize = 3
         let localId = try createAccount("parent")
-        let count = 2300
+        let count = 10 // more than three pages of three
         var records: [[String: Any]] = []
         var entries: [[String: Any]] = []
         for i in 0..<count {
@@ -2518,6 +2608,30 @@ class QueueSyncUpTests: XCTestCase {
         let contactCalls = RecordingQueueTarget.calls.filter { $0.objectType == "Contact" }
         XCTAssertEqual(contactCalls.count, count)
         XCTAssertEqual(Set(contactCalls.compactMap { $0.fields["AccountId"] as? String }), ["srv_1"], "every reference was remapped")
+    }
+
+    func test_givenMoreThanOnePageOfEntriesReferencingOneLocalId_whenCreateReplayed_thenStoredEntriesRewrittenOnEveryPage() throws {
+        QueueSyncUpTask.queuePageSize = 3
+        let localId = try createAccount("parent")
+        let count = 10
+        var records: [[String: Any]] = []
+        var entries: [[String: Any]] = []
+        for i in 0..<count {
+            let id = "local_c\(i)"
+            records.append(["Id": id, "attributes": ["type": "Contact"], "LastName": "c", "AccountId": localId,
+                            kSyncTargetLocal: true, kSyncTargetLocallyCreated: true, kSyncTargetLocallyUpdated: false, kSyncTargetLocallyDeleted: false])
+            entries.append(SyncQueue.buildEntry(sequence: 100 + i, soupName: QueueSyncUpTests.contacts, recordId: id, sobjectType: "Contact", kind: .create, changes: ["LastName": "c", "AccountId": localId]))
+        }
+        _ = store.upsert(entries: records, forSoupNamed: QueueSyncUpTests.contacts)
+        _ = store.upsert(entries: entries, forSoupNamed: SyncQueue.soupName)
+        // the contacts are rejected, so their entries stay in the queue with the changes the rewrite stored
+        RecordingQueueTarget.responder = { call in call.objectType == "Contact" ? .failure(self.restError(400)) : .success(nil) }
+
+        _ = try runQueueSync()
+
+        let contactEntries = try queueEntries().filter { $0["soupName"] as? String == QueueSyncUpTests.contacts }
+        XCTAssertEqual(contactEntries.count, count)
+        XCTAssertEqual(Set(contactEntries.compactMap { ($0["changes"] as? [String: Any])?["AccountId"] as? String }), ["srv_1"], "every stored entry was rewritten")
     }
 
     func test_givenRejectedUpsertWithNumberKey_whenLaterUpsertsUseSameAndOtherSpellings_thenOnlyTheSameKeyDeferred() throws {

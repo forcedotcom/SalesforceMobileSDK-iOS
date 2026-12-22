@@ -34,6 +34,7 @@ static NSString *const kSyncsConfigSyncType = @"syncType";
 static NSString *const kSyncsConfigOptions = @"options";
 static NSString *const kSyncsConfigSoupName = @"soupName";
 static NSString *const kSyncsConfigTarget = @"target";
+static NSString *const kSyncsConfigQueueSoupName = @"mobilesync_queue";
 
 @interface SFSDKSyncsConfig ()
 
@@ -72,6 +73,12 @@ static NSString *const kSyncsConfigTarget = @"target";
         SFSyncStateSyncType syncType = [SFSyncState syncTypeFromString:syncConfig[kSyncsConfigSyncType]];
         SFSyncOptions * syncOptions = [SFSyncOptions newFromDict:syncConfig[kSyncsConfigOptions]];
         NSString* soupName = syncConfig[kSyncsConfigSoupName];
+        // The target is resolved before the soup is chosen: a queue sync up (type "queue" or an iOSImpl queue target) replays the queue soup,
+        // so no soupName is needed in the config
+        SFSyncUpTarget *upTarget = syncType == SFSyncStateSyncTypeUp ? [SFSyncUpTarget newFromDict:syncConfig[kSyncsConfigTarget]] : nil;
+        if (soupName == nil && [upTarget isKindOfClass:NSClassFromString(@"SFQueueSyncUpTarget")]) {
+            soupName = kSyncsConfigQueueSoupName;
+        }
         [SFSDKMobileSyncLogger d:[self class] format:@"Creating sync: %@", syncName];
 
         switch (syncType) {
@@ -79,7 +86,7 @@ static NSString *const kSyncsConfigTarget = @"target";
                 [syncManager createSyncDown:[SFSyncDownTarget newFromDict:syncConfig[kSyncsConfigTarget]] options:syncOptions soupName:soupName syncName:syncName];
                 break;
             case SFSyncStateSyncTypeUp:
-                [syncManager createSyncUp:[SFSyncUpTarget newFromDict:syncConfig[kSyncsConfigTarget]] options:syncOptions soupName:soupName syncName:syncName];
+                [syncManager createSyncUp:upTarget options:syncOptions soupName:soupName syncName:syncName];
                 break;
         }
     }

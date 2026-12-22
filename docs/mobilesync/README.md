@@ -341,7 +341,7 @@ public class BriefcaseSyncDownTarget: SyncDownTarget {
 
 `BriefcaseObjectInfo` fields: `sobjectType`, `fieldlist`, `idFieldName`, `modificationDateFieldName`, `soupName`.
 
-Uses `/connect/briefcase/priming-records` with relay-token pagination. `totalSize` is an estimate: the number of ids discovered so far, plus one while the server has more pages, so the sync only completes once the target has returned its last page (`SFSyncDownTask` re-reads `target.totalSize` after each fetch). Fetches full records via Collection Retrieve. Routes records to different soups based on `attributes.type`. Ghost cleanup paginates the priming API without a timestamp filter.
+Uses `/connect/briefcase/priming-records` with relay-token pagination. `totalSize` is an estimate: the number of ids discovered so far, plus one while the server has more pages, so the sync only completes once the target has returned its last page (`SFSyncDownTask` re-reads `target.totalSize` after each fetch). Fetches full records via Collection Retrieve. Routes records to different soups based on `attributes.type`. A page is saved in one transaction, one group per soup and record key (each object type uses its own `idFieldName`): a failure rolls back every soup of the page and its queue entry drops. Ghost cleanup paginates the priming API without a timestamp filter.
 
 ---
 
@@ -581,7 +581,7 @@ SFParentChildrenSyncUpTarget *target =
 
 ## Sync-Up Queue and Local Write API
 
-The sync manager can record local changes in an ordered queue, one entry per change, for any number of record soups. `QueueSyncUpTarget` replays the queue in the order the changes were made, sending only the fields that changed (`updateLocal` rejects `Id`; it accepts the modification date field, which is queued and never sent). The flag-based sync-up targets do not read the queue. Besides `QueueSyncUpTarget`, a sync down in `OVERWRITE` mode also reads and removes the queued entries of the records it saves (see [sync down](#sync-down-consistency)), when the queue soup exists. Apps that never call the write API are unaffected.
+The sync manager can record local changes in an ordered queue, one entry per change, for any number of record soups. `QueueSyncUpTarget` replays the queue in the order the changes were made, sending only the fields that changed (`updateLocal` rejects `Id` and `LastModifiedDate`, which are read-only: the modification date belongs to sync down; the SDK cannot know a custom `modificationDateFieldName`, so the app must not write that field either, see [local write](#local-write-api)). The flag-based sync-up targets do not read the queue. Besides `QueueSyncUpTarget`, a sync down also reads and removes the queued entries of the records it saves, in either merge mode (see [sync down](#sync-down-consistency)), when the queue soup exists. Apps that never call the write API are unaffected.
 
 
 
@@ -591,7 +591,7 @@ The sync manager can record local changes in an ordered queue, one entry per cha
 
 - **The name is not reserved.** If a soup with that name already exists with different index paths or types, it is assumed to be an older queue and is altered with re-indexing. **If an app owns a soup with that name, its indexes are replaced and its data is re-indexed, so do not use that name.**
 - **No visible effect without the write API:** the soup stays empty.
-- **`sequence`** is allocated inside the write transaction as `MAX(sequence) + 1` (1 for an empty queue). It is unique and monotonic across record soups, and a rolled-back write does not use a number.
+- **`sequence`** is the `_soupEntryId` of the entry row: the entry is inserted and then numbered in the same write transaction. The soup table is `AUTOINCREMENT`, so it is unique and monotonic across record soups, is never reused after the queue drains (a sequence listed earlier cannot designate a newer entry), and a rolled-back write does not use a number. Entries written by earlier versions keep their sequence, which never exceeds their entry id, so new entries sort after them.
 
 | Path | Index type | Content |
 |---|---|---|
@@ -607,6 +607,8 @@ The sync manager can record local changes in an ordered queue, one entry per cha
 | `attempts` | integer | Failed replay attempts (starts at 0) |
 | `plainCreate` | boolean | Set on a `CREATE` whose external id field held a local id that the replay replaced: the entry stays a plain `POST`. Never set for the old server id of a re-created record, which stays a valid upsert key |
 | `acceptedUnresolved` | boolean | Set on a `CREATE` that the server accepted but whose record could not be identified. A later local-id `DELETE` of the record is deferred instead of dropped |
+| `localIdFields` | not indexed | Names of the `changes` fields of a `CREATE` whose local id was replaced by the server id of a record that a sync down saved in place of the local one |
+| `skipConflictCheck` | not indexed | Set by `retryParkedEntries` on the entries it was given: the replay sends them without the conflict check. Removed with the entry when it succeeds |
 | `parentRef` | string | Not written by the write API. If present, names a record the entry depends on |
 | `impreciseFields` | not indexed | Names of `changes` fields whose `NSDecimalNumber` value the soup cannot keep exactly. The replay consults it for the external id field only |
 
@@ -637,7 +639,7 @@ Rules:
 - The soup must exist and have an index on `Id`. The dirty-record query of a sync down reads the `__local__` index (the flag-based sync up reads the four flags: `__local__`, `__locally_created__`, `__locally_updated__`, `__locally_deleted__`), so index them as **string** indexes in the record soup, as in all MobileSync soups (the queue-based sync up does not read them). The write API stores the flags as booleans and does not check their indexes. Index them as strings or leave them unindexed; an integer index is not supported.
 - `createLocal` needs the object type in `attributes.type`. It rejects a record with an `Id` that is not a local id, with an `Id` that already exists, with a `_soup*` key, or with values that cannot be serialized to JSON. The dictionary passed in is not modified.
 - `updateLocal` and `deleteLocal` accept a locally created record or a record that came from sync down (server id). They fail (error 907, nothing written) if the stored record has no non-empty `attributes.type`, since the queue entry needs the object type; and they fail if the record does not exist or is already flagged deleted.
-- Internal fields are never part of `changes` and are rejected in the `changes` of `updateLocal`: `Id`, `attributes`, `_soup*` keys, the four dirty flags, `__last_error__`, `__sync_id__`, `__display__`. `changes` must not be empty. To clear a field, pass `NSNull()` (`[NSNull null]`).
+- Internal fields are never part of `changes` and are rejected in the `changes` of `updateLocal`: `Id`, `attributes`, `_soup*` keys, the four dirty flags, `__last_error__`, `__sync_id__`, `__display__`. `LastModifiedDate` is rejected too (error 913, nothing written): the modification date belongs to sync down, and the conflict check of the replay reads it from the record soup as the last-synced time, so an offline edit must not move it. `updateLocal` is the only call that merges into an existing record (`createLocal` accepts the field, but a created record has no sync-down value: when its create is replayed, after the queued edits are applied, the stored date is dropped, or replaced by the cached one if an upsert updated a record that was already in the soup. A record without a baseline has its first later update sent without a conflict check; an upsert onto a cached row keeps that row's baseline, and a later run can detect a conflict against it). Calls rejected as invalid fail before anything is touched (the queue soup is not registered). The SDK cannot know a custom `modificationDateFieldName` of a target: the app must not write that field either. `changes` must not be empty. To clear a field, pass `NSNull()` (`[NSNull null]`).
 - A record soup must use either the queue or flag-based sync up, never both. The write API sets the same dirty flags that flag-based sync-up targets read, and `QueueSyncUpTarget` (below) replays the queue and ignores the flags, so mixing them on one soup gives inconsistent results (unsupported).
 - `__display__` is neither written nor refreshed.
 - The calls do not check whether the sync manager is stopped (they are local writes, not syncs). They block while holding the store, so do not use them from the main thread for large volumes.
@@ -654,8 +656,9 @@ Errors are `NSError`s in `kSFMobileSyncErrorDomain`, with a localized descriptio
 | 910 | Record not found |
 | 911 | More than one record with this `Id` |
 | 912 | Record is already flagged deleted |
-| 913 | Invalid `changes`: empty, internal field, or not serializable to JSON |
+| 913 | Invalid `changes`: empty, internal field, `LastModifiedDate`, or not serializable to JSON |
 | 914 | Store failure (the write did not produce a record) |
+| 915 | `retryParkedEntries` / `discardParkedEntries`: a sequence does not exist or is not `PARKED` |
 
 Other failures (for example a SmartStore error that makes the transaction fail) are returned as the underlying `NSError`.
 
@@ -673,7 +676,7 @@ Summary of the replay:
 - Pending entries are replayed one at a time in `sequence` order, across soups. `PARKED` entries are skipped.
 - Requests come from the entry (`kind`, `sobjectType`, `changes`), not from the dirty flags: `POST` for `CREATE` (or an upsert on `externalIdFieldName`), `PATCH` with the changed fields only for `UPDATE`, `DELETE` for `DELETE`.
 - `createFieldlist` and `updateFieldlist` are ignored: a `QueueSyncUpTarget` never keeps them, even when restored from a dict that has them, and does not persist them.
-- `mergeMode` and `fieldlist` of the sync options are read only by the 404-on-update rule.
+- `mergeMode` of the sync options decides the [conflict check](#conflict-check) (`LEAVE_IF_CHANGED` only) and the [404 on update](#404-on-update) rule; `fieldlist` is read only by the 404 recovery (re-creating the record).
 - `sync.totalSize` is the number of pending entries at the start.
 - One replay runs at a time per store: a queue sync started while another one runs on the same store waits until the first is `DONE`, `FAILED` or `STOPPED`.
 
@@ -695,6 +698,7 @@ Summary of the replay:
 - An error is **record-level** only if it is a MobileSync error (`kSFMobileSyncErrorDomain`) or a REST error with an HTTP status below 500 other than 401, 408, 429 and `REQUEST_LIMIT_EXCEEDED`.
 - Everything else (no network, cancelled, OAuth errors, 401, 5xx, 408, 429) is a **transport** error.
 - A failing destination lookup after an upsert is a transport error whatever its status (300, 4xx or 5xx), and so is a 2xx answer without a usable id. Internally these use `QueueSyncUpTarget.unresolvedUpsertDomain`, and the entry gets `acceptedUnresolved`.
+- A destination lookup is skipped, and every outcome of it (also a cached or inconclusive answer) is ignored, for an entry that was discarded meanwhile (a parked upsert discarded while the replay looks up its destination), and what that entry had blocked (its external id, temp id and destination) is taken back from both blocker sets (a retried upsert included), and so is every other blocker that the same discard removed (the queue is read again for all of them): the replay goes on without it.
 
 ### Temp-id remapping
 
@@ -726,20 +730,37 @@ Summary of the behavior:
 |---|---|
 | Transient (transport) | Sync ends `FAILED`; `attempts` + 1 and `lastError`; entry stays `PENDING` at the head. With `maxAttempts` reached the entry is parked with its dependants, and the sync still ends `FAILED` |
 | Permanent (record-level), `PARK` | The entry and its dependants are parked; the sync goes on and ends `DONE` |
-| Permanent (record-level), `STOP` | Sync ends `FAILED` at the entry, which stays `PENDING` at the head |
+| Permanent (record-level), `STOP` | Sync ends `FAILED` at the entry, which stays `PENDING` at the head. With `maxAttempts` reached the entry is parked with its dependants, and the sync still ends `FAILED` |
 | 404 on `DELETE` | Success |
 | 404 on `UPDATE` | See [404 on update](#404-on-update) |
+| Conflict (`LEAVE_IF_CHANGED`) | See [conflict check](#conflict-check): the entry is parked whatever the policy |
 
-**Inspecting parked entries.** There is no public inspection, retry or discard API yet, and `SyncQueue.unpark` is internal. Until an API ships, query the queue soup with SmartStore:
+**Dependants.** A parked entry blocks the later entries that depend on it: the same record (or the same server id in another soup), a record that refers to it (`parentRef` or a top-level `changes` value), and an `UPDATE` that assigns the external id of a blocked upsert. A dependant is parked with its root, without a request or an attempt. An upsert `CREATE` of another external id may land on a blocked record, so with `PARK` its destination is looked up when the replay reaches it. When the sync ends at the failure (`STOP`, or a transport error at `maxAttempts`) there is no later replay: every dependant of the root is parked with it, upserts included. An upsert `CREATE` of the same external id as its root is always parked with it (its destination is the root's), also under `PARK`. The dependants are read from the queue at the moment of the failure, so an entry appended while the request was in flight is parked too.
+
+### Inspecting, retrying and discarding parked entries
+
+Three synchronous calls on `SyncManager` (`SFMobileSyncSyncManager`), keyed by the entry `sequence`. Each runs in one SmartStore transaction and is all-or-nothing. They are not blocked by a running replay.
 
 ```swift
-let sql = "SELECT {mobilesync_queue:_soup} FROM {mobilesync_queue} WHERE {mobilesync_queue:status} = 'PARKED' ORDER BY {mobilesync_queue:sequence}"
-let spec = QuerySpec.buildSmartQuerySpec(smartSql: sql, pageSize: 100)
+let parked = try syncManager.listParkedEntries()        // [[String: Any]], ordered by sequence
+// Retry: send it again at the next replay
+try syncManager.retryParkedEntries([NSNumber(value: 12)])
 ```
 
-- Each entry has `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts` and `sequence`. `lastError` (a server error or a local one, such as a record missing from its soup) is present only when the replay wrote an error: a parked root cause has one (its record carries `__last_error__`), a dependant that was parked before any send has none.
-- Entries with a `lastError` are the root causes. Dependants have none.
-- The record's local edits are still in its soup.
+or, as an alternative (after a retry the entry is `PENDING`, so a discard of the same sequence would throw 915):
+
+```swift
+// Discard: drop it and revert its record
+try syncManager.discardParkedEntries([NSNumber(value: 12)])
+```
+
+- `listParkedEntries` returns the `PARKED` entries: `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `attempts`, `sequence` and, when the replay wrote an error, `lastError` (a server error or a local one, such as a record missing from its soup). Entries with a `lastError` are the root causes; a dependant parked before any send has none. The record's local edits are still in its soup (a root cause's record carries `__last_error__`).
+- `retryParkedEntries` unparks the given roots and their parked dependants, resets `attempts` to 0 and marks the roots `skipConflictCheck`, so the next replay sends them without the conflict check (the user chose to overwrite the server); the later entries of the same record are not checked either in that run. `lastError` is kept until the next failure.
+- `discardParkedEntries` removes the given roots and their dependants. A record left with no entries is reverted: a locally created record is deleted; any other record gets its dirty flags and `__last_error__` cleared and keeps its values. Discarding a root `CREATE` of a local id removes all entries of that record.
+- If a retry happens while a replay runs, the entries that depend on the retried entry are left `PENDING` by that replay (not parked): the status of a blocker is read again before an entry is parked behind it, the same live check covers the destination that a parked upsert resolved to and the bulk parking of the dependants of a rejected entry, an entry left pending by a retry is itself a blocker for the entries behind it (a chain of dependants stays pending as a whole), an upsert left pending behind a retried entry has its destination resolved and blocked too (the later updates of that destination stay pending, also when the retry comes after the replay loaded the entry), and the destination of a retried upsert stays blocked (also after a later write moves its external id) so that a newer update of that record waits too. The next run sends them in order.
+- The startup read of the queue is one SmartStore transaction: an entry written meanwhile is not part of the run.
+- `retryParkedEntries` and `discardParkedEntries` fail with `LocalWriteError.entryNotParked` (915) if a sequence does not exist or is not `PARKED`; nothing is changed. `listParkedEntries` takes no sequence and does not raise it.
+- Dependants are computed with the same blocking rules as the replay, except that upsert-key dependants cannot be resolved without a target (see limitations).
 
 ### 404 on update
 
@@ -758,6 +779,23 @@ An `UPDATE` answered with HTTP 404 and error code `NOT_FOUND` or `ENTITY_IS_DELE
 - The body holds the `fieldlist` fields present in the row, except `Id`, the id field of the target, the modification date field (read-only), `attributes`, `__*` and `_soup*`. A field's value is the replayed entry's own change when it has the field (read when the answer comes: a sync down may have remapped it), else the row's value; string values go through the id map of the run (references to records created earlier in the run get their server id). Explicit nulls are sent.
 - The decision is made from fresh reads in one transaction: if a sync down dropped the entry meanwhile nothing is written; if the row or its soup is gone the entry gets a normal record-level permanent error.
 
+### Conflict check
+
+With `mergeMode` `LEAVE_IF_CHANGED`, an `UPDATE` or server-id `DELETE` entry triggers a classified fetch of the record's modification date before it is sent: at most one GET per record per run, and none when the local copy has no modification date. If the server record is newer than the local copy (same comparison as the flag-based sync up), or was deleted (only a 404 with error code `NOT_FOUND` or `ENTITY_IS_DELETED` means deleted), the entry is parked with its dependants (`lastError`: "Server record changed since the last sync down" or "Server record was deleted"). A transport error on the fetch ends the sync `FAILED` as for any transient error; other errors are record-level permanent errors. A `DELETE` of a record already deleted on the server completes locally without a DELETE request (the record is removed from its soup and the entry is dropped). The entry is read again when the answer arrives: if a sync down dropped it meanwhile, nothing is sent or written.
+
+- A conflict parks the entry whatever `onPermanentError` is (it is a decision, not a failure); the sync goes on and ends `DONE`.
+- `OVERWRITE` never checks. `CREATE` and local-id `DELETE` are never checked, and records created or re-created in the same run are exempt.
+- The fetch is skipped when the local copy has no modification date. That includes a record created by the queue (the replay of a create drops any date the caller supplied, so its first later update is sent without a check); an upsert onto a record already in the soup keeps the cached sync-down date as the baseline and is checked like any other record in a later run. The local date is always the last sync-down value, never an app-written one.
+- Resolve a parked conflict with `retryParkedEntries` (overwrite the server) or `discardParkedEntries` (take the server's version at the next sync down).
+
+### JSON sync config
+
+`type: "queue"` in a sync-up config maps to `QueueSyncUpTarget`. `soupName` defaults to `mobilesync_queue`; `onPermanentError`, `maxAttempts` and `externalIdFieldName` are read from the target dict. The same default applies to an `iOSImpl` target that is a queue target.
+
+```json
+{ "syncName": "queueSyncUp", "syncType": "syncUp", "target": {"type": "queue"}, "options": {"mergeMode": "LEAVE_IF_CHANGED"} }
+```
+
 ### Sync Down Consistency
 
 The sync-down save paths drop the queue entries (any status) of every record they save, in the same SmartStore transaction as the save (`performTransaction`). Merge mode decides what happens to a record with entries: `OVERWRITE` drops them; `LEAVE_IF_CHANGED` leaves alone the records that the check finds dirty (by default, rows whose dirty flag is set, with the entries they have). A queue entry does not protect a record by itself: a row with a queued `UPDATE` and a cleared `__local__` flag can be overwritten, and its entry is dropped with the save.
@@ -773,23 +811,24 @@ iOS save paths:
 
 iOS details:
 - **Matching:** ids are matched on `(soupName, recordId)`, in chunks of 500. Queue entries are keyed by the record's `Id`: with a target whose `idFieldName` is another field, the entries dropped are those of the `Id` of the row that the save replaces (read in the transaction before the save; none for a new row), not those of the id field's value, which can be the `Id` of an unrelated row. A dotted id field (`Parent.Id`) is followed the way SmartStore follows it when it upserts. If the store has no queue soup, nothing happens and nothing is created.
-- **`LEAVE_IF_CHANGED` re-check:** dirtiness is read again inside the save transaction, so with the default check an edit made while the sync down runs is never overwritten. A parent-children sync skips the whole tree when the parent or any child is dirty, a child being dirty by its own row too (a child moved locally to another parent protects the incoming tree of its former parent). With the default briefcase target a record is skipped when it is dirty in the soup being saved: the dirty rows of its other soups never cause a skip. A subclass that overrides `getIdsToSkip:soupName:` (even to return `super`'s result plus its own key) gets the aggregated dirty ids of all the soups, as before; its answer replaces the default and is used as it is (it is not additive, and the never-overwritten guarantee of the previous bullet does not apply: its answer is read once per sync and an edit made after that is overwritten), including in a parent-children sync down, where no child-dirty check is added on top. It is compared on the incoming key only. The default dirty check recognizes the flag as `'true'` or `1`, so it is found whether the soup indexes `__local__` as a string or leaves it unindexed; an integer index is not supported.
+- **`LEAVE_IF_CHANGED` re-check:** dirtiness is read again inside the save transaction, and the pages are not filtered beforehand (the snapshot of the start of the sync is not used), so with the default check an edit made while the sync down runs is never overwritten, and a record cleaned since the fetch is saved. A parent-children sync skips the whole tree when the parent or any child is dirty, a child being dirty by its own row too (a child moved locally to another parent protects the incoming tree of its former parent). With the default briefcase target a record is skipped when it is dirty in the soup being saved: the dirty rows of its other soups never cause a skip. A subclass that overrides `getIdsToSkip:soupName:` (even to return `super`'s result plus its own key) gets the aggregated dirty ids of all the soups, as before; its answer replaces the default and is used as it is (it is not additive, and the never-overwritten guarantee of the previous bullet does not apply: its answer is read once per sync and an edit made after that is overwritten), including in a parent-children sync down, where no child-dirty check is added on top. It is compared on the incoming key only. The default dirty check recognizes the flag as `'true'` or `1`, so it is found whether the soup indexes `__local__` as a string or leaves it unindexed; an integer index is not supported.
 - **Failure:** if the transaction fails, the sync down fails (status `failed`) and the page is not reported as saved.
 - **Internal API:** the entries are removed through `SyncQueue.dropEntries` (not public).
 - **Not dropping:** `SFSyncTarget cleanAndSaveInLocalStore` and the replay's own record rewrites.
 - **Overriding the save without calling `super`** bypasses the drop and the in-transaction dirty check. The pages are still filtered before such a save (a target of the app that overrides the 4-argument save) with the dirty ids that the default `getIdsToSkip:soupName:` reads when the sync starts, as before the queue, so a record that was already dirty then never reaches it; one edited after that is not protected. Calling `super` keeps both checks: the sync down always calls the merge-mode entry point, which calls the overridable 4-argument save with the mode set (there is no separate filter that survives an override).
-- **Legacy `getIdsToSkip` override:** a target that overrides `getIdsToSkip:soupName:` but not `getIdsToSkipInTransaction:soupName:error:` keeps its own policy (so does a subclass of a target that overrides both, such as the briefcase target, that overrides `getIdsToSkip:soupName:`). Its ids are evaluated once, outside the transaction (the hook may read the store, which SmartStore transactions do not allow), and are used as they are: no dirty check is added on top (an edit made after the hook was read is not protected and the save overwrites it, whatever the page: the hook is read once per sync).
+- **Legacy `getIdsToSkip` override:** a target that overrides `getIdsToSkip:soupName:` but not `getIdsToSkipInTransaction:soupName:error:` keeps its own policy (so does a subclass of a target that overrides both, such as the briefcase target, that overrides `getIdsToSkip:soupName:`). Its ids are evaluated once, outside the transaction (the hook may read the store, which SmartStore transactions do not allow), and are used as they are: no dirty check is added on top (an edit made after the hook was read is not protected and the save overwrites it, whatever the page: the hook is read once per sync, when the sync starts). The sync down task applies the answer once, to the incoming key of each page: the app's own save override receives the pages already filtered and the base save does not apply the answer again (an override that changes the key before calling `super` is not filtered a second time).
 
 ### Known Limitations (iOS)
 
 - **Sync down edge cases (they exist without the queue):** a custom id key held by another row, a soup entry id that clashes with the row holding the incoming `Id`, a dotted key, ids held in the other form (15 or 18 characters), and flags indexed as integers are not reconciled by the save: the save does what it did before the queue (a sync down that moved a unique key between two rows can leave both rows with it). A record the save did not touch keeps its place in the max time stamp like any other.
-- `mergeMode` is used only by the 404-on-update rule, and `fieldlist` only for the re-create there. There is no conflict check yet.
+- `mergeMode` drives the conflict check and the 404-on-update rule; `fieldlist` is used only for the re-create there.
+- The inspection API cannot resolve dependants that are blocked only through an upsert key (it has no target); such entries stay parked and must be listed and retried or discarded explicitly.
 - Lookup fields in the **record soup copies** of later, still-unsent records keep the local id until the next sync down. The queue entries are remapped, so what the server receives is correct.
 - `mobilesync_queue` and `syncs_soup` are not reserved names: setup alters the indexes of an existing soup with one of these names if its schema differs. An app that owns a soup with one of these names must rename it.
 - Field names containing `.` are treated as JSON paths by the request builder.
 - A plain `CREATE` or a 404 re-create is a `POST`: if the server commits it but the answer or the local commit is lost, a retry creates a second record. Set `externalIdFieldName` to a **Unique** External Id field with a stable value to make the CREATE an upsert.
 - Ghost cleanup removes only clean records, so it can leave an entry for a record it deleted. That entry is parked later as "record missing".
-- Not covered yet: parent/children trees (`parentRef`), per-field conflicts, batching, coalescing, the inspection, retry and discard API, `type: "queue"` in the JSON sync config, and Cordova / React Native bridges.
+- Not covered yet: parent/children trees (`parentRef`), per-field conflict resolution (the conflict check compares the record's modification date), batching, coalescing, and Cordova / React Native bridges.
 
 - **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
 - **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run, unless a sync down with a custom `idFieldName` replaced the local row by that key: the replaced row's entries are then dropped, and the entries that referred to the local id are rewritten to the server id. A queued `CREATE` whose external id field held the replaced local id stays a plain create (the fields that held the local id are recorded in the entry, so a create that only referenced the local id in a lookup field is still sent as an upsert if it has an external id).
@@ -929,7 +968,7 @@ Call these from the SDK post-launch action.
 }
 ```
 
-Target `type` values: `soql`, `sosl`, `mru`, `refresh`, `briefcase`, `parent_children`, `layout`, `metadata`, `custom`.
+Target `type` values: `soql`, `sosl`, `mru`, `refresh`, `briefcase`, `parent_children`, `layout`, `metadata`, `custom`, for sync down; for sync up, `rest` (the default) and `queue` (a `QueueSyncUpTarget`; `soupName` defaults to `mobilesync_queue`).
 
 For custom targets, add `"iOSImpl": "MyTargetClassName"` — the class must extend `SFSyncDownTarget` or `SFSyncUpTarget`.
 
@@ -944,7 +983,7 @@ xcodebuild test -workspace SalesforceMobileSDK-iOS.xcworkspace \
     -scheme MobileSyncTests -destination 'platform=iOS Simulator,...'
 ```
 
-Key test files: `SyncManagerTestCase.m`, `SyncDownTests.m`, `SyncUpTests.m`, `ParentChildrenSyncTests.m`, `BriefcaseSyncDownTests.swift`, `SyncQueueTests.swift`, `LocalWriteTests.swift`.
+Key test files: `SyncManagerTestCase.m`, `SyncDownTests.m`, `SyncUpTests.m`, `ParentChildrenSyncTests.m`, `BriefcaseSyncDownTests.swift`, `SyncQueueTests.swift`, `LocalWriteTests.swift`, `QueueConflictTests.swift`, `QueueInspectionTests.swift`.
 
 `SyncQueueTests`, `LocalWriteTests` and `QueueSyncUpTests` need no network or org login: plain `XCTestCase`s on a global store. `QueueSyncUpTests` intercepts the REST helper methods with a `QueueSyncUpTarget` subclass (`RecordingQueueTarget`).
 

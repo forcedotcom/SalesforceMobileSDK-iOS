@@ -41,6 +41,7 @@ enum LocalWriteError: Int {
     case recordAlreadyDeleted = 912
     case invalidChanges = 913
     case storeFailure = 914
+    case entryNotParked = 915
 
     func error(_ message: String) -> NSError {
         return NSError(domain: kSFMobileSyncErrorDomain, code: rawValue, userInfo: [NSLocalizedDescriptionKey: message])
@@ -64,6 +65,11 @@ private let internalFields: Set<String> = [
     kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted,
     kSyncTargetLastError, kSyncTargetSyncId
 ]
+
+/// The default modification date field is owned by sync down: the conflict check of the replay reads it from the record soup as the
+/// last-synced timestamp, so an offline edit must not move it. Only `updateLocal` merges changes into an existing record.
+/// A custom `modificationDateFieldName` of a target cannot be known here: the app must not write it.
+private let modificationDateField = kLastModifiedDate
 
 private func isInternalField(_ field: String) -> Bool {
     return internalFields.contains(field) || field.hasPrefix(soupFieldPrefix)
@@ -172,7 +178,8 @@ extension SyncManager {
     /// sync-up queue (`mobilesync_queue`). Both writes happen in one SmartStore transaction.
     ///
     /// To clear a field, pass `NSNull()` as its value. `changes` must not be empty and must not contain internal
-    /// fields (`Id`, `attributes`, `_soup*` keys, dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
+    /// fields (`Id`, `attributes`, `_soup*` keys, dirty flags, `__last_error__`, `__sync_id__`, `__display__`) nor `LastModifiedDate`
+    /// (owned by sync down: the conflict check reads it as the last-synced time; a custom modification date field must not be written either).
     /// The record can be a locally created record or one that came from sync down (its server id is accepted).
     ///
     /// A record soup must use either this queue or flag-based sync up, never both: these calls set the dirty
@@ -191,16 +198,20 @@ extension SyncManager {
     @objc(updateLocalInSoup:id:changes:error:)
     @discardableResult
     public func updateLocal(soupName: String, id: String, changes: [String: Any]) throws -> [String: Any] {
+        // Validated before anything is touched (the queue soup is registered by the first write call)
+        guard !changes.isEmpty else {
+            throw LocalWriteError.invalidChanges.error("changes must not be empty")
+        }
+        if let field = changes.keys.sorted().first(where: isInternalField) {
+            throw LocalWriteError.invalidChanges.error("changes must not contain the internal field \(field)")
+        }
+        if changes[modificationDateField] != nil {
+            throw LocalWriteError.invalidChanges.error("changes must not contain \(modificationDateField): the modification date is set by sync down")
+        }
+        guard JSONSerialization.isValidJSONObject(changes) else {
+            throw LocalWriteError.invalidChanges.error("changes cannot be serialized to JSON")
+        }
         return try performLocalWrite(soupName: soupName) { transaction in
-            guard !changes.isEmpty else {
-                throw LocalWriteError.invalidChanges.error("changes must not be empty")
-            }
-            if let field = changes.keys.sorted().first(where: isInternalField) {
-                throw LocalWriteError.invalidChanges.error("changes must not contain the internal field \(field)")
-            }
-            guard JSONSerialization.isValidJSONObject(changes) else {
-                throw LocalWriteError.invalidChanges.error("changes cannot be serialized to JSON")
-            }
             var record = try Self.existingRecord(transaction, soupName, id)
             if isFlagSet(record, kSyncTargetLocallyDeleted) {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
@@ -248,6 +259,45 @@ extension SyncManager {
             try Self.appendEntry(transaction, soupName: soupName, recordId: id, sobjectType: sobjectType, kind: .delete, changes: nil)
             return saved
         }
+    }
+
+    // MARK: - Queue inspection
+
+    /// Lists the parked entries of the sync-up queue, in `sequence` order. An entry is parked when the replay could not send it (the server
+    /// rejected it, or the server record changed under `LEAVE_IF_CHANGED`) or it depends on one that was. Each entry is the JSON object as
+    /// stored in the queue: `sequence`, `soupName`, `recordId`, `sobjectType`, `kind`, `changes`, `status`, `lastError`, `attempts`, ...
+    ///
+    /// - Returns: the parked entries; empty if there are none or the store has no queue.
+    /// - Throws: the SmartStore error if the queue cannot be read.
+    @objc(listParkedEntriesWithError:)
+    public func listParkedEntries() throws -> [[String: Any]] {
+        guard store.soupExists(forName: SyncQueue.soupName) else { return [] }
+        return try SyncQueue.entries(in: store, status: .parked).map { $0.raw }
+    }
+
+    /// Puts parked entries back in the queue: each given entry and the parked entries that depend on it become `PENDING` with `attempts` 0
+    /// (`lastError` is kept until the next failure). The given entries are sent by the next sync up without the conflict check.
+    /// Does not run a sync: call `syncUp` or `reSync` afterwards. Not blocked by a running replay (the next run picks the entries up).
+    ///
+    /// - Parameter sequences: the `sequence` of the parked entries to retry. Empty does nothing.
+    /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` if a sequence is not a parked entry (missing or pending), or the SmartStore
+    ///   error. Nothing is changed in that case: it is all or nothing, in one transaction.
+    @objc(retryParkedEntries:error:)
+    public func retryParkedEntries(_ sequences: [NSNumber]) throws {
+        try SyncQueue.retry(store: store, sequences: sequences)
+    }
+
+    /// Removes parked entries and all the entries that depend on them (any status), and reverts their records: a created record is deleted
+    /// from its soup; for an update or a delete the dirty flags and `__last_error__` are cleared when no other entry for the record remains
+    /// (the edited values stay until the next sync down). Records that still have other entries stay dirty.
+    /// Not blocked by a running replay: a replay that already read its list skips the removed entries.
+    ///
+    /// - Parameter sequences: the `sequence` of the parked entries to discard. Empty does nothing.
+    /// - Throws: an `NSError` in `kSFMobileSyncErrorDomain` if a sequence is not a parked entry (missing or pending), or the SmartStore
+    ///   error. Nothing is changed in that case: it is all or nothing, in one transaction.
+    @objc(discardParkedEntries:error:)
+    public func discardParkedEntries(_ sequences: [NSNumber]) throws {
+        try SyncQueue.discard(store: store, sequences: sequences)
     }
 
     // MARK: - Helpers
@@ -351,11 +401,8 @@ extension SyncManager {
     }
 
     private static func appendEntry(_ transaction: SmartStore.Transaction, soupName: String, recordId: String, sobjectType: String?, kind: SyncQueue.Kind, changes: [String: Any]?) throws {
-        let sequence = try SyncQueue.nextSequence(in: transaction)
-        let entry = SyncQueue.buildEntry(sequence: sequence, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: kind, changes: changes)
-        let saved = try transaction.upsert(entries: [entry], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
-        if saved.isEmpty {
-            throw LocalWriteError.storeFailure.error("The entry was not saved in \(SyncQueue.soupName)")
-        }
+        // The sequence is set by `append` (the soup entry id of the new row)
+        let entry = SyncQueue.buildEntry(sequence: 0, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: kind, changes: changes)
+        try SyncQueue.append(entry, in: transaction)
     }
 }

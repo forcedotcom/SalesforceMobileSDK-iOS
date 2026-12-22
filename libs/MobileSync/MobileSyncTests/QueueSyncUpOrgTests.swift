@@ -435,9 +435,9 @@ class QueueSyncUpOrgTests: SyncManagerTestCase {
 
         XCTAssertEqual(sync.status, .done)
         let entries = try queueEntries()
-        XCTAssertEqual(entries.map { $0["kind"] as? String }, ["CREATE", "CREATE", "CREATE", "UPDATE"])
-        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [1, 0, 0, 0])
-        XCTAssertEqual(idsOnServer(type, field: field, value: extValue), [idB], "B owns X")
+        XCTAssertEqual(entries.map { $0["kind"] as? String }, ["CREATE", "CREATE", "UPDATE", "CREATE", "UPDATE"])
+        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [1, 0, 0, 0, 0])
+        XCTAssertEqual(idsOnServer(type, field: field, value: extValue), [], "the update that gives X to B waits behind the deferred upserts of X")
         XCTAssertEqual(serverRecord(type, idB, fields: "Name").1?[NAME] as? String, prefix + "b", "the newer edit of B was not sent")
     }
 }

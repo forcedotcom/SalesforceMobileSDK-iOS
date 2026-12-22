@@ -53,21 +53,25 @@ private let idField = "Id"
 /// One queue replay runs at a time per store: a second one waits until the first is finished.
 @objc(SFQueueSyncUpTask)
 public class QueueSyncUpTask: SFSyncTask {
+    /// Page size of the queue queries that page through their result. Tests lower it to cross a page boundary with few rows.
+    static var queuePageSize: UInt = 1000
+    /// Test hook: called right after the startup snapshot of the queue is taken
+    static var afterStartupSnapshot: (() -> Void)?
+    /// Test hook: called when the lookup of an unresolved create fails and the conservative answer is used (it must not happen inside a transaction)
+    static var onUnresolvedCreateLookupFailed: ((Error) -> Void)?
     private let queueSync: SyncState
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
     /// `(soupName, localId) -> serverId` of the records created during this run.
     private(set) var idMap: [RecordKey: String] = [:]
-    /// Records that have a rejected or deferred entry in this run: their later entries are deferred.
-    private var blockedRecords = Set<RecordKey>()
-    private var blockedIds = Set<String>()
-    /// Server ids of the blocked records, by object type: an upsert create that resolves to one of them waits.
-    private var blockedServerIds: [String: Set<String>] = [:]
-    /// Object types whose rejected upsert create could not be resolved to a destination: until the end of the run, their
-    /// entries for any server id wait.
-    private var conservativeTypes = Set<String>()
-    /// Upserts (object type, external id field, value) of the blocked creates: they have no server id to compare.
-    private var blockedUpserts = Set<UpsertKey>()
+    /// What is blocked in this run: the records with a rejected or deferred entry, and what depends on them.
+    private let blocks = QueueBlocks()
+    /// Records behind parked entries that were retried after the start of the run: their later entries wait for the next run (left
+    /// `PENDING`, not parked), so the retried entry is sent first then.
+    private let retriedBlocks = QueueBlocks()
+    /// Records whose conflict check is settled in this run: checked once (the first `UPDATE` / `DELETE` entry that the replay reaches),
+    /// created or re-created by the run (the server record was just written), or sent after a retry (no check).
+    private var conflictDecided = Set<ConflictKey>()
     /// Creates that the failure being written marks accepted-unresolved (the marker is not stored yet when the dependants are computed)
     private var acceptedAtThisFailure = Set<NSNumber>()
     /// Answers of the destination lookups of this run: a value is looked up once, until a write succeeds.
@@ -80,6 +84,10 @@ public class QueueSyncUpTask: SFSyncTask {
     /// (a write succeeded): they are looked up again before an edit of a record of their type is sent.
     private var deferredUpserts: [QueueEntry] = []
     private var staleUpserts = Set<NSNumber>()
+    /// Entry ids of `deferredUpserts` that were retried since the start of the run (their destination blocks `retriedBlocks`)
+    private var retriedUpserts = Set<NSNumber>()
+    /// The destinations blocked on behalf of an entry (`entryId`): the blocks depend on that entry staying parked
+    private var destinationBlocks: [NSNumber: [(type: String, destination: Destination)]] = [:]
     /// Entry ids of `deferredUpserts` that are parked ones (a failed refresh lookup must not count an attempt on them)
     private var parkedUpserts = Set<NSNumber>()
     /// Entry ids of `deferredUpserts` that were rejected (their attempt is already counted) rather than deferred
@@ -92,6 +100,13 @@ public class QueueSyncUpTask: SFSyncTask {
         /// The key an external id field may match case-insensitively (`Acme` and `ACME` are one key): on a
         /// case-sensitive field this only defers a little more, never reorders writes
         var caseFolded: UpsertKey { UpsertKey(sobjectType: sobjectType, field: field, value: value.lowercased()) }
+    }
+
+    /// Identity of a record for the conflict check: object type + normalized server id (15 and 18 characters are one record, and
+    /// the copies of a record in several soups are one record). Local ids keep their soup, since they are only unique per soup.
+    struct ConflictKey: Hashable {
+        let type: String
+        let id: String
     }
 
     struct RecordKey: Hashable {
@@ -140,11 +155,18 @@ public class QueueSyncUpTask: SFSyncTask {
             return failSync(queueSync, failureMessage: "The target of a queue sync must be a QueueSyncUpTarget", error: QueueSyncUpTarget.recordError("Wrong target"))
         }
         queueTarget = target
+        blocks.target = target
+        retriedBlocks.target = target
+        retriedBlocks.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
+        blocks.hasAcceptedUnresolvedCreate = { [weak self] in self?.hasAcceptedUnresolvedCreate($0) ?? false }
         SyncQueue.setupQueueSoupIfNeeded(store)
         SFSDKAppFeatureMarkers.registerAppFeature(kSFAppFeatureSyncQueue, forUser: store.userAccount)
         do {
-            entryIds = try pendingEntryIds()
-            parkedSeeds = try parkedEntries()
+            // One read for both lists: a retry that unparks an entry between two reads would leave it in neither
+            let snapshot = try SyncQueue.entries(in: store)
+            entryIds = snapshot.filter { $0.status == SyncQueue.Status.pending.rawValue }.map { $0.entryId }
+            parkedSeeds = snapshot.filter { $0.status == SyncQueue.Status.parked.rawValue }
+            QueueSyncUpTask.afterStartupSnapshot?()
         } catch {
             return failSync(queueSync, failureMessage: "Could not read the sync-up queue", error: error as NSError)
         }
@@ -203,7 +225,7 @@ public class QueueSyncUpTask: SFSyncTask {
             }
 
             // An earlier entry of the record (or of a record it refers to) is parked: this one is parked too
-            let upsertSeeds: [QueueEntry]
+            let upsertSeeds: [(entry: QueueEntry, retried: Bool)]
             do {
                 upsertSeeds = try activateParkedSeeds(before: entry.sequence)
             } catch {
@@ -227,11 +249,27 @@ public class QueueSyncUpTask: SFSyncTask {
                 guard let current else { continue }
                 let resume = index
                 return lookupDestination(current, bump: !parkedUpserts.contains(stale.entryId) && !rejectedUpserts.contains(stale.entryId)) { [self] destination in
-                    if let type = current.sobjectType { blockDestination(destination, type: type) }
+                    if let type = current.sobjectType { blockDestination(destination, type: type, into: retriedUpserts.contains(current.entryId) ? retriedBlocks : nil, source: current) }
                     replay(from: resume)
                 }
             }
 
+            // Behind an entry that was retried since the start of the run (and is not sent in this run): wait for the next run
+            if !isDeferred(entry), retriedBlocks.isDeferred(entry) {
+                retryBlock(entry)
+                // An upsert that waits has a destination that a newer update may address: resolve it, as for other deferred upserts
+                if upsertKey(of: entry) != nil, let type = entry.sobjectType, index + 1 < entryIds.count {
+                    deferredUpserts.append(entry)
+                    retriedUpserts.insert(entry.entryId)
+                    let resume = index + 1
+                    return lookupDestination(entry, bump: true) { [self] destination in
+                        blockDestination(destination, type: type, into: retriedBlocks, source: entry)
+                        replay(from: resume)
+                    }
+                }
+                index += 1
+                continue
+            }
             if isDeferred(entry) {
                 if upsertKey(of: entry) != nil { return deferUpsert(entry, next: index + 1) }
                 if !parkDependant(entry) { return }
@@ -256,9 +294,14 @@ public class QueueSyncUpTask: SFSyncTask {
                 continue
             }
 
+            // LEAVE_IF_CHANGED: the server record must not have changed since the last sync down
+            if needsConflictCheck(entry) {
+                return checkConflict(entry, next: index + 1)
+            }
+
             let next = index + 1
             // An upsert may update the record behind a blocked entry: resolve its destination first
-            if !blockedRecords.isEmpty, upsertKey(of: entry) != nil, let type = entry.sobjectType {
+            if !blocks.records.isEmpty, upsertKey(of: entry) != nil, let type = entry.sobjectType {
                 resolveUpsertDestination(entry, type: type, next: next)
             } else {
                 send(entry, next: next)
@@ -279,42 +322,68 @@ public class QueueSyncUpTask: SFSyncTask {
     /// its attempt (not when it already got one from the rejection that led here); `then` is not called.
     private func lookupDestination(_ entry: QueueEntry, bump: Bool, then: @escaping (Destination) -> Void) {
         guard let target = queueTarget, let key = upsertKey(of: entry) else { return then(.notFound) }
-        if let known = destinations[key] { return then(known) }
+        // The entry may have been discarded (a parked upsert) since the replay read it. Every outcome (cached answer, success,
+        // inconclusive, record-level error, transport error) goes through `deliver`, which reads the entry again: for an entry
+        // that is gone nothing is cached, blocked or failed, and the replay goes on.
+        let deliver: (Destination?, NSError?) -> Void = { [self] destination, error in
+            if entryIsGone(entry) { forget(entry); return then(.notFound) }
+            if let destination = destination {
+                destinations[key] = destination
+                return then(destination)
+            }
+            let failure = error ?? QueueSyncUpTarget.recordError("The id lookup of the upsert destination failed")
+            if bump {
+                transportFailure(entry, error: failure, message: "Id lookup failed for queue entry \(entry.sequence)")
+            } else {
+                failSync(queueSync, failureMessage: "Id lookup failed for queue entry \(entry.sequence)", error: failure)
+            }
+        }
+        if let known = destinations[key] {
+            if entryIsGone(entry) { forget(entry); return then(.notFound) }
+            return then(known)
+        }
+        if entryIsGone(entry) { forget(entry); return then(.notFound) }
         // The record never reached the server and a delete of it is queued: that delete drops the upsert, which then needs no destination
         // (read now, not when the upsert was parked: the delete may have been queued since)
         if SyncTarget.isLocalId(entry.recordId), pendingLocalDelete(of: entry) { return then(.notFound) }
-        let fail: (NSError) -> Void = { [self] error in
-            if bump {
-                transportFailure(entry, error: error, message: "Id lookup failed for queue entry \(entry.sequence)")
-            } else {
-                failSync(queueSync, failureMessage: "Id lookup failed for queue entry \(entry.sequence)", error: error)
-            }
-        }
-        target.lookupIdOnServer(key.sobjectType, externalIdField: key.field, externalId: key.value, onComplete: { [self] response in
+        target.lookupIdOnServer(key.sobjectType, externalIdField: key.field, externalId: key.value, onComplete: { response in
             if let id = response?[kCreatedId] as? String, QueueSyncUpTarget.isNonBlank(id) {
-                destinations[key] = .found(id)
-                then(.found(id))
+                deliver(.found(id), nil)
             } else {
-                fail(QueueSyncUpTarget.recordError("The id lookup of the upsert destination returned no usable id"))
+                deliver(nil, QueueSyncUpTarget.recordError("The id lookup of the upsert destination returned no usable id"))
             }
-        }, onFail: { [self] error in
+        }, onFail: { error in
             if QueueSyncUpTarget.isTransportError(error) {
-                fail(error)
-                return
+                deliver(nil, error)
+            } else {
+                deliver(QueueSyncUpTarget.isNotFound(error) ? .notFound : .inconclusive, nil)
             }
-            let destination: Destination = QueueSyncUpTarget.isNotFound(error) ? .notFound : .inconclusive
-            destinations[key] = destination
-            then(destination)
         })
     }
 
+    /// Whether the queue no longer has `entry` (it was discarded or removed): its row is read again.
+    private func entryIsGone(_ entry: QueueEntry) -> Bool {
+        var gone = false
+        do {
+            try transact { transaction in
+                gone = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] == nil
+            }
+        } catch {
+            return false
+        }
+        return gone
+    }
+
     /// The destination of an upsert that is deferred or rejected: later entries addressing it wait.
-    private func blockDestination(_ destination: Destination, type: String) {
+    private func blockDestination(_ destination: Destination, type: String, into target: QueueBlocks? = nil, source: QueueEntry? = nil) {
+        let blocks = target ?? self.blocks
+        // The entry that this block depends on: it is read again before an entry is parked because of it
+        if let source = source { destinationBlocks[source.entryId, default: []].append((type, destination)) }
         switch destination {
         case .found(let id):
-            blockedServerIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
-            blockedIds.insert(QueueSyncUpTask.orderKey(id))
-        case .inconclusive: conservativeTypes.insert(type)
+            blocks.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
+            blocks.ids.insert(QueueSyncUpTask.orderKey(id))
+        case .inconclusive: blocks.conservativeTypes.insert(type)
         case .notFound: break
         }
     }
@@ -352,7 +421,9 @@ public class QueueSyncUpTask: SFSyncTask {
             return
         }
         lookupDestination(entry, bump: true) { [self] destination in
-            blockDestination(destination, type: type)
+            // The entry may be gone (removed with the dependants of a discarded entry): nothing to park or send
+            if entryIsGone(entry) { forget(entry); return replay(from: next) }
+            blockDestination(destination, type: type, source: entry)
             if parkDependant(entry) { replay(from: next) }
         }
     }
@@ -363,13 +434,15 @@ public class QueueSyncUpTask: SFSyncTask {
         lookupDestination(entry, bump: true) { [self] destination in
             // The lookup answered after a stop or a cancellation: no new request
             if shouldStop() { return }
+            // The entry may be gone (removed with the dependants of a discarded entry): it is not sent from this copy
+            if entryIsGone(entry) { forget(entry); return replay(from: next) }
             switch destination {
-            case .found(let id) where blockedServerIds[type]?.contains(QueueSyncUpTask.orderKey(id)) == true:
+            case .found(let id) where blocks.serverIds[type]?.contains(QueueSyncUpTask.orderKey(id)) == true:
                 block(entry)
                 deferredUpserts.append(entry)
                 if parkDependant(entry) { replay(from: next) }
             case .inconclusive:
-                blockDestination(destination, type: type)
+                blockDestination(destination, type: type, source: entry)
                 block(entry)
                 deferredUpserts.append(entry)
                 if parkDependant(entry) { replay(from: next) }
@@ -408,6 +481,98 @@ public class QueueSyncUpTask: SFSyncTask {
     private func serverWritten() {
         destinations.removeAll()
         staleUpserts.formUnion(deferredUpserts.map { $0.entryId })
+    }
+
+    // MARK: Conflict check
+
+    /// Whether `entry` is compared with the server record before it is sent: an `UPDATE` or `DELETE` of a server record under
+    /// `LEAVE_IF_CHANGED`, unless its record was already decided in this run or the entry was retried (`skipConflictCheck`).
+    private func conflictKey(_ entry: QueueEntry, id: String? = nil) -> ConflictKey {
+        return ConflictKey(type: entry.sobjectType ?? "", id: QueueSyncUpTask.orderKey(id ?? entry.recordId))
+    }
+
+    private func needsConflictCheck(_ entry: QueueEntry) -> Bool {
+        guard queueSync.mergeMode == .leaveIfChanged,
+              entry.kind == .update || entry.kind == .delete,
+              !SyncTarget.isLocalId(entry.recordId) else { return false }
+        let key = conflictKey(entry)
+        if entry.skipConflictCheck {
+            // The retried entry goes as it is, and so do the later entries of its record in this run
+            conflictDecided.insert(key)
+            return false
+        }
+        return !conflictDecided.contains(key)
+    }
+
+    /// Fetches the modification date of the server record (classified: a failure is never read as "not newer") and compares it
+    /// with the one of the record soup, with the comparison of the flag-based sync up. A conflict parks the entry and its dependants,
+    /// whatever the policy is (a conflict is a decision, not a failure).
+    private func checkConflict(_ entry: QueueEntry, next: Int) {
+        guard let target = queueTarget, let type = entry.sobjectType else { return }
+        let key = conflictKey(entry)
+        let field = target.modificationDateFieldName
+        // The record soup is read here, outside of the callbacks: the store cannot be queried from inside a transaction
+        var localTimestamp: String?
+        do {
+            try transact { transaction in
+                localTimestamp = try record(transaction, entry.soupName, entry.recordId)?[field] as? String
+            }
+        } catch {
+            return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(entry.sequence)", error: error as NSError)
+        }
+        // No local date (the field was not synced down): nothing to compare, as in the flag-based sync up
+        guard let timestamp = localTimestamp, !timestamp.isEmpty else {
+            conflictDecided.insert(key)
+            return send(entry, next: next)
+        }
+        let local = RecordModDate(timestamp: timestamp, isDeleted: entry.kind == .delete)
+        // The entry may have been removed (an overwriting sync down) or parked while the request was in flight: nothing is sent or
+        // written for it then. Returns the current entry, or nil after going on (or failing).
+        let revalidate: () -> QueueEntry? = { [self] in
+            if shouldStop() { return nil }
+            do {
+                if let current = try load(entryId: entry.entryId)?.entry { return current }
+            } catch {
+                failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+                return nil
+            }
+            replay(from: next)
+            return nil
+        }
+        let decide: (RecordModDate) -> Void = { [self] remote in
+            // The answer came after a stop or a cancellation: no new request
+            guard let entry = revalidate() else { return }
+            if target.isNewerThanServer(local, remoteModDate: remote) {
+                conflictDecided.insert(key)
+                if entry.kind == .delete && remote.isDeleted {
+                    // Already deleted on the server: the delete is done, nothing to send (same outcome as a 404 on the DELETE)
+                    if handle(complete(entry, response: nil), entry: entry) {
+                        replay(from: next)
+                    }
+                } else {
+                    send(entry, next: next)
+                }
+            } else {
+                let message = remote.isDeleted ? "Server record was deleted" : "Server record changed since the last sync down"
+                if permanentFailure(entry, error: QueueSyncUpTarget.recordError(message), forcePark: true) {
+                    replay(from: next)
+                }
+            }
+        }
+        target.retrieveModificationDate(type, objectId: entry.recordId, onComplete: { response in
+            decide(RecordModDate(timestamp: response?[field] as? String, isDeleted: false))
+        }, onFail: { [self] error in
+            if QueueSyncUpTarget.isRecordGone(error) {
+                decide(RecordModDate(timestamp: nil, isDeleted: true))
+                return
+            }
+            guard let entry = revalidate() else { return }
+            if QueueSyncUpTarget.isTransportError(error) {
+                transportFailure(entry, error: error, message: "Conflict check failed for queue entry \(entry.sequence)")
+            } else if permanentFailure(entry, error: error) {
+                replay(from: next)
+            }
+        })
     }
 
     private func send(_ entry: QueueEntry, next: Int) {
@@ -481,11 +646,11 @@ public class QueueSyncUpTask: SFSyncTask {
                     body[name] = (value as? String).flatMap { refs[$0] } ?? value
                 }
                 let queuedIds = try queuedRecordKeys(transaction)
-                let unresolvedDestination = !conservativeTypes.isEmpty || deferredUpserts.contains { staleUpserts.contains($0.entryId) }
+                let unresolvedDestination = !blocks.conservativeTypes.isEmpty || deferredUpserts.contains { staleUpserts.contains($0.entryId) }
                 let unsafe = body.values.contains { value in
                     guard let string = value as? String else { return false }
                     let key = QueueSyncUpTask.orderKey(string)
-                    return SyncTarget.isLocalId(string) || queuedIds.contains(key) || blockedIds.contains(key)
+                    return SyncTarget.isLocalId(string) || queuedIds.contains(key) || blocks.ids.contains(key)
                         || (unresolvedDestination && QueueSyncUpTask.looksLikeServerId(string))
                 }
                 verdict = ownEntries.count == 1 && !hasKey && !unsafe ? .recreate(body) : .park
@@ -524,7 +689,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private func queuedRecordKeys(_ transaction: SmartStore.Transaction) throws -> Set<String> {
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):\(SyncQueue.recordIdField)} FROM {\(queue)}"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
@@ -578,55 +743,19 @@ public class QueueSyncUpTask: SFSyncTask {
         } catch {
             return .storeFailure(error as NSError)
         }
-        if !dropped { idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = newId }
+        if !dropped {
+            idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = newId
+            conflictDecided.insert(conflictKey(entry, id: newId))
+        }
         return .done
     }
 
-    /// The id used to compare records for ordering: the 15- and 18-character forms of a server id are the same record
-    /// (the 18 characters are the 15 plus a case checksum). Local ids and row lookups are not affected.
     private static func orderKey(_ id: String) -> String {
-        return id.count == 18 && !SyncTarget.isLocalId(id) ? String(id.prefix(15)) : id
+        return QueueBlocks.orderKey(id)
     }
 
     private func isDeferred(_ entry: QueueEntry) -> Bool {
-        if blockedRecords.isEmpty { return false }
-        // A delete of a record that never reached the server sends nothing and drops all its entries: never deferred
-        // (unless the server accepted an upsert of it that could not be resolved: the record may exist there)
-        if entry.kind == .delete && SyncTarget.isLocalId(entry.recordId) {
-            return blockedRecords.contains(RecordKey(soupName: entry.soupName, id: entry.recordId)) && hasAcceptedUnresolvedCreate(entry)
-        }
-        if blockedRecords.contains(RecordKey(soupName: entry.soupName, id: entry.recordId)) { return true }
-        // A server record is one record, whichever soup holds the row: a rejected entry on it blocks the later ones
-        if !SyncTarget.isLocalId(entry.recordId), let type = entry.sobjectType {
-            if blockedServerIds[type]?.contains(QueueSyncUpTask.orderKey(entry.recordId)) == true { return true }
-            if conservativeTypes.contains(type) { return true }
-        }
-        if let key = upsertKey(of: entry), blockedUpserts.contains(key.caseFolded) { return true }
-        if let parent = entry.parentRef, blockedIds.contains(QueueSyncUpTask.orderKey(parent)) { return true }
-        if entry.changes.values.contains(where: { ($0 as? String).map { blockedIds.contains(QueueSyncUpTask.orderKey($0)) } ?? false }) { return true }
-        return assignsBlockedUpsertKey(entry)
-    }
-
-    /// An update that gives a blocked upsert's external id to its record cannot be sent, alone or with other fields: the older
-    /// upsert would land on that record at the next run and overwrite the newer values it already received (or receives with
-    /// this update). The update waits behind the upsert, and with it the later entries of that record.
-    private func assignsBlockedUpsertKey(_ entry: QueueEntry) -> Bool {
-        guard entry.kind == .update, let type = entry.sobjectType,
-              let field = queueTarget?.externalIdFieldName(), !field.isEmpty, let raw = entry.changes[field] else { return false }
-        return isBlockedUpsertKey(type: type, field: field, raw: raw)
-    }
-
-    /// Whether `raw` (a value of the external id field) is the key of a blocked upsert.
-    private func isBlockedUpsertKey(type: String, field: String, raw: Any) -> Bool {
-        let value: String
-        if let string = raw as? String, QueueSyncUpTarget.isNonBlank(string), !SyncTarget.isLocalId(string) {
-            value = string
-        } else if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), let canonical = QueueSyncUpTarget.canonicalString(of: number) {
-            value = canonical
-        } else {
-            return false
-        }
-        return blockedUpserts.contains(UpsertKey(sobjectType: type, field: field, value: value).caseFolded)
+        return blocks.isDeferred(entry)
     }
 
     private func pendingLocalDelete(of entry: QueueEntry) -> Bool {
@@ -639,26 +768,96 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private func hasAcceptedUnresolvedCreate(_ entry: QueueEntry) -> Bool {
         var found = false
-        try? transact { transaction in
-            found = try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
-                $0.kind == .create && ($0.raw[SyncQueue.acceptedUnresolvedField] as? Bool == true || acceptedAtThisFailure.contains($0.entryId))
-            }
+        do {
+            try transact { transaction in found = try hasAcceptedUnresolvedCreate(entry, in: transaction) }
+        } catch {
+            // Cannot tell: the safe answer is that the record may exist on the server
+            QueueSyncUpTask.onUnresolvedCreateLookupFailed?(error)
+            return true
         }
         return found
     }
 
-    private func block(_ entry: QueueEntry) {
-        blockedRecords.insert(RecordKey(soupName: entry.soupName, id: entry.recordId))
-        blockedIds.insert(QueueSyncUpTask.orderKey(entry.recordId))
-        if let type = entry.sobjectType {
-            if !SyncTarget.isLocalId(entry.recordId) { blockedServerIds[type, default: []].insert(QueueSyncUpTask.orderKey(entry.recordId)) }
-            if let key = upsertKey(of: entry) { blockedUpserts.insert(key.caseFolded) }
+    private func hasAcceptedUnresolvedCreate(_ entry: QueueEntry, in transaction: SmartStore.Transaction) throws -> Bool {
+        return try pendingEntries(transaction, entry.soupName, entry.recordId).contains {
+            $0.kind == .create && ($0.raw[SyncQueue.acceptedUnresolvedField] as? Bool == true || acceptedAtThisFailure.contains($0.entryId))
         }
     }
 
+    /// The parked entries that block the later ones in this run (parked at the start, or parked during it).
+    private var blockers: [QueueEntry] = []
+    /// Entries left pending by this replay because a blocker was retried: the entries that depend on them wait too.
+    private var waitingSources: [QueueEntry] = []
+
+    private func block(_ entry: QueueEntry) {
+        blocks.block(entry)
+        blockedEntries.append(entry)
+    }
+
+    /// The entries blocked in `blocks` (to take one back: see `forget`).
+    private var blockedEntries: [QueueEntry] = []
+    /// The entries blocked in `retriedBlocks` (left pending because of a retry), for the same purpose.
+    private var retriedEntries: [QueueEntry] = []
+
+    private func retryBlock(_ entry: QueueEntry) {
+        retriedBlocks.block(entry)
+        retriedEntries.append(entry)
+    }
+
+    /// `entry` is gone (discarded while its destination was looked up): what it contributed to the blocks (its record and temp
+    /// id, its external id key, the destination it resolved to) is taken back, so that it keeps no later entry waiting.
+    private func forget(_ entry: QueueEntry) {
+        // A discard removes several entries at once (a root and its dependants): every cached source is read again, in one
+        // query, and each one that is gone is taken back, not only the one whose lookup noticed it
+        var goneIds: Set<NSNumber> = [entry.entryId]
+        var cached: [NSNumber: Bool] = [:]
+        for source in blockedEntries + retriedEntries + blockers + waitingSources + deferredUpserts { cached[source.entryId] = true }
+        let ids = Array(cached.keys)
+        do {
+            try transact { transaction in
+                let rows = try transaction.retrieve(usingSoupEntryIds: ids, fromSoupNamed: SyncQueue.soupName)
+                // (the rows come back without the ones that are gone: compare the ids that exist)
+                var existing = Set<NSNumber>()
+                for case let raw as [String: Any] in rows { if let id = raw[SmartStore.soupEntryId] as? NSNumber { existing.insert(id) } }
+                for id in ids where !existing.contains(id) { goneIds.insert(id) }
+            }
+        } catch {
+            // Only the entry that was noticed is taken back
+        }
+        blockedEntries.removeAll { goneIds.contains($0.entryId) }
+        blockers.removeAll { goneIds.contains($0.entryId) }
+        waitingSources.removeAll { goneIds.contains($0.entryId) }
+        deferredUpserts.removeAll { goneIds.contains($0.entryId) }
+        retriedEntries.removeAll { goneIds.contains($0.entryId) }
+        for id in goneIds {
+            staleUpserts.remove(id)
+            parkedUpserts.remove(id)
+            destinationBlocks[id] = nil
+            retriedUpserts.remove(id)
+        }
+        // Both sets are rebuilt from their remaining sources (the destination of a retried upsert is in `retriedBlocks`)
+        func apply(_ entries: [QueueEntry], to target: QueueBlocks, retried: Bool) {
+            target.reset()
+            for source in entries {
+                target.block(source)
+                if retriedUpserts.contains(source.entryId) != retried { continue }
+                for (type, destination) in destinationBlocks[source.entryId] ?? [] {
+                    switch destination {
+                    case .found(let found):
+                        target.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(found))
+                        target.ids.insert(QueueSyncUpTask.orderKey(found))
+                    case .inconclusive: target.conservativeTypes.insert(type)
+                    case .notFound: break
+                    }
+                }
+            }
+        }
+        apply(blockedEntries, to: blocks, retried: false)
+        apply(retriedEntries, to: retriedBlocks, retried: true)
+    }
+
     private func upsertKey(of entry: QueueEntry) -> UpsertKey? {
-        guard let type = entry.sobjectType, let field = queueTarget?.upsertField(of: entry), let value = queueTarget?.upsertExternalId(of: entry) else { return nil }
-        return UpsertKey(sobjectType: type, field: field, value: value)
+        return blocks.upsertKey(of: entry)
     }
 
     private func problem(with entry: QueueEntry, recordExists: Bool) -> String? {
@@ -682,7 +881,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? OR {\(queue):\(SyncQueue.parentRefField)} = ? OR {\(queue):\(SyncQueue.changesField)} LIKE ?"
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1000) else { return false }
+        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: QueueSyncUpTask.queuePageSize) else { return false }
         var usedIn = Set<String>()
         var referenced = false
         try? transact { transaction in
@@ -697,7 +896,7 @@ public class QueueSyncUpTask: SFSyncTask {
                     if raw[SyncQueue.parentRefField] as? String == id { referenced = true }
                     if let changes = raw[SyncQueue.changesField] as? [String: Any], changes.values.contains(where: { $0 as? String == id }) { referenced = true }
                 }
-                if rows.count < 1000 { break }
+                if rows.count < QueueSyncUpTask.queuePageSize { break }
                 page += 1
             }
         }
@@ -722,42 +921,6 @@ public class QueueSyncUpTask: SFSyncTask {
     }
 
     // MARK: Reads
-
-    /// Ids of the pending entries, in replay order.
-    private func pendingEntryIds() throws -> [NSNumber] {
-        let queue = SyncQueue.soupName
-        let smartSql = "SELECT {\(queue):\(SmartStore.soupEntryId)} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.statusField)} = '\(SyncQueue.Status.pending.rawValue)' ORDER BY {\(queue):\(SyncQueue.sequenceField)} ASC"
-        let pageSize: UInt = 1000
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
-            throw LocalWriteError.storeFailure.error("Could not build the queue query")
-        }
-        var ids: [NSNumber] = []
-        var page: UInt = 0
-        while true {
-            let rows = try store.query(using: querySpec, startingFromPageIndex: page) as? [[Any]] ?? []
-            ids.append(contentsOf: rows.compactMap { $0.first as? NSNumber })
-            if rows.count < pageSize { return ids }
-            page += 1
-        }
-    }
-
-    /// The parked entries, in `sequence` order.
-    private func parkedEntries() throws -> [QueueEntry] {
-        let queue = SyncQueue.soupName
-        let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.statusField)} = '\(SyncQueue.Status.parked.rawValue)' ORDER BY {\(queue):\(SyncQueue.sequenceField)} ASC"
-        let pageSize: UInt = 1000
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
-            throw LocalWriteError.storeFailure.error("Could not build the queue query")
-        }
-        var entries: [QueueEntry] = []
-        var page: UInt = 0
-        while true {
-            let rows = try store.query(using: querySpec, startingFromPageIndex: page) as? [[Any]] ?? []
-            entries.append(contentsOf: rows.compactMap { ($0.first as? [String: Any]).flatMap { QueueEntry($0) } })
-            if rows.count < pageSize { return entries }
-            page += 1
-        }
-    }
 
     /// Reads an entry (it is re-read right before it is replayed, because the remapping rewrites later entries) and
     /// whether its record exists. Returns nil if the entry is gone or no longer pending.
@@ -916,8 +1079,12 @@ public class QueueSyncUpTask: SFSyncTask {
         } catch {
             return .storeFailure(error as NSError)
         }
-        if entry.kind == .create, !createDropped, let serverId = serverId, SyncTarget.isLocalId(entry.recordId) {
-            idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = serverId
+        if entry.kind == .create, !createDropped, let serverId = serverId {
+            if SyncTarget.isLocalId(entry.recordId) {
+                idMap[RecordKey(soupName: entry.soupName, id: entry.recordId)] = serverId
+            }
+            // The server record was just written: its later entries are not compared with it
+            conflictDecided.insert(conflictKey(entry, id: serverId))
         }
         return .done
     }
@@ -934,6 +1101,7 @@ public class QueueSyncUpTask: SFSyncTask {
         if var record = try record(transaction, entry.soupName, localId) {
             var duplicate = false
             var existingId = serverId
+            var cachedDate: Any?
             // A row with the server id can already exist (sync down, or an upsert that updated an existing record):
             // it is replaced by the rewritten local row, which keeps the fields that the upsert did not touch
             if let localEntryId = try recordEntryId(transaction, entry.soupName, localId),
@@ -944,6 +1112,7 @@ public class QueueSyncUpTask: SFSyncTask {
                 for (name, value) in cached ?? [:] where record[name] == nil && !name.hasPrefix("_soup") && name != kSyncTargetLastError {
                     record[name] = value
                 }
+                cachedDate = queueTarget.flatMap { cached?[$0.modificationDateFieldName] }
                 try transaction.remove(entryIds: [existing], forSoupNamed: entry.soupName)
                 duplicate = true
             }
@@ -964,6 +1133,9 @@ public class QueueSyncUpTask: SFSyncTask {
                     if !moved.isEmpty { try upsert(transaction, moved, into: SyncQueue.soupName) }
                 }
             }
+            // The last-synced time is the cached one (none for a new record), never a value that the caller put in the create or in
+            // a queued edit: set after the edits are applied
+            if let field = queueTarget?.modificationDateFieldName { record[field] = cachedDate }
             // The entries of the record now carry the server id: they decide whether the record stays dirty
             let remaining = try pendingKinds(transaction, entry.soupName, serverId)
             settle(&record, pending: remaining)
@@ -983,7 +1155,7 @@ public class QueueSyncUpTask: SFSyncTask {
         let queue = SyncQueue.soupName
         // The LIKE only preselects; the exact match is checked in `remapped`
         let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? OR {\(queue):\(SyncQueue.parentRefField)} = ? OR {\(queue):\(SyncQueue.changesField)} LIKE ?"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
@@ -1061,7 +1233,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private func entryIds(_ transaction: SmartStore.Transaction, _ soupName: String, _ recordId: String) throws -> [NSNumber] {
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):\(SmartStore.soupEntryId)} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.soupNameField)} = ? AND {\(queue):\(SyncQueue.recordIdField)} = ? ORDER BY {\(queue):\(SmartStore.soupEntryId)} ASC"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
@@ -1079,7 +1251,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private func pendingEntries(_ transaction: SmartStore.Transaction, _ soupName: String, _ recordId: String) throws -> [QueueEntry] {
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.soupNameField)} = ? AND {\(queue):\(SyncQueue.recordIdField)} = ? ORDER BY {\(queue):\(SyncQueue.sequenceField)} ASC"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
@@ -1122,24 +1294,31 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Parked entries of earlier sequence block the entry that the replay reaches: same record, same server id, references,
     /// same upsert key.
     /// Returns the activated upserts (entries with an upsert key), whose destination is still to be blocked.
-    private func activateParkedSeeds(before sequence: Int) throws -> [QueueEntry] {
-        var upserts: [QueueEntry] = []
+    private func activateParkedSeeds(before sequence: Int) throws -> [(entry: QueueEntry, retried: Bool)] {
+        var upserts: [(entry: QueueEntry, retried: Bool)] = []
         while seedIndex < parkedSeeds.count && parkedSeeds[seedIndex].sequence < sequence {
             let snapshot = parkedSeeds[seedIndex]
             // The row is read again: a create replayed since the snapshot (or since this entry was parked) rewrote its record id
             // and references, and it is the current ones that block the later entries
-            var current: QueueEntry?
+            var currentRaw: [String: Any]?
             try transact { transaction in
-                if let raw = try transaction.retrieve(usingSoupEntryIds: [snapshot.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] {
-                    current = QueueEntry(raw)
-                }
+                currentRaw = try transaction.retrieve(usingSoupEntryIds: [snapshot.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
             }
-            guard let seed = current else {
+            guard let raw = currentRaw, let seed = QueueEntry(raw) else {
+                seedIndex += 1
+                continue
+            }
+            // The seed may have been retried since the snapshot: it is not sent in this run, so what depends on it waits
+            if raw[SyncQueue.statusField] as? String != SyncQueue.Status.parked.rawValue {
+                retryBlock(seed)
+                // Its destination is blocked too (for this run only): a newer update addressed to that record must not overtake it
+                if upsertKey(of: seed) != nil { upserts.append((seed, true)) }
                 seedIndex += 1
                 continue
             }
             block(seed)
-            if upsertKey(of: seed) != nil { upserts.append(seed) }
+            blockers.append(seed)
+            if upsertKey(of: seed) != nil { upserts.append((seed, false)) }
             seedIndex += 1
         }
         return upserts
@@ -1148,12 +1327,14 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Blocks the destination of each parked upsert (the record that it would update): a later UPDATE or DELETE on that
     /// server id (or on another soup's copy) is parked too. If the lookup is inconclusive the object type is blocked
     /// (conservative); a transport failure fails the sync.
-    private func blockDestinations(of upserts: ArraySlice<QueueEntry>, then: @escaping () -> Void) {
+    private func blockDestinations(of upserts: ArraySlice<(entry: QueueEntry, retried: Bool)>, then: @escaping () -> Void) {
         // Looked up like a deferred upsert: a successful write may move its external id to another record, so the
         // destination is looked up again before a later entry that could address it is sent
-        for upsert in upserts {
+        for (upsert, retried) in upserts {
             deferredUpserts.append(upsert)
             parkedUpserts.insert(upsert.entryId)
+            // A retried upsert is not sent in this run: its destination (also after a refresh) only keeps later entries pending
+            if retried { retriedUpserts.insert(upsert.entryId) }
         }
         // Iterative: an answer that is already known (cached key) calls back synchronously, and a recursion through
         // thousands of parked upserts sharing a key would overflow the stack
@@ -1164,14 +1345,14 @@ public class QueueSyncUpTask: SFSyncTask {
             if driving { return }
             driving = true
             while next < items.count {
-                let upsert = items[next]
+                let (upsert, retried) = items[next]
                 next += 1
                 guard let type = upsert.sobjectType else { continue }
                 var answeredInline = true
                 var answered = false
                 lookupDestination(upsert, bump: false) { [self] destination in
                     if shouldStop() { return }
-                    blockDestination(destination, type: type)
+                    blockDestination(destination, type: type, into: retried ? retriedBlocks : nil, source: upsert)
                     answered = true
                     if !answeredInline { driving = false; drive() }
                 }
@@ -1193,25 +1374,26 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Roots are blocked first, then every later entry that is deferred joins the closure (transitive).
     private func dependants(of root: QueueEntry, sameDestination: Bool = false) throws -> [QueueEntry] {
         block(root)
+        blockers.append(root)
         // The dependants block each other (transitive) while the closure is computed, but the block of a dependant applies only
         // to the entries after it: the sets are restored, and each dependant joins the parked seeds that the replay activates
         // when it passes their sequence (an earlier independent entry of the same record must still be sent)
-        let saved = (blockedRecords, blockedIds, blockedServerIds, blockedUpserts)
+        let saved = (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries)
         var result: [QueueEntry] = []
         defer {
-            (blockedRecords, blockedIds, blockedServerIds, blockedUpserts) = saved
+            (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries) = saved
             for child in result {
                 let at = parkedSeeds[seedIndex...].firstIndex { $0.sequence > child.sequence } ?? parkedSeeds.endIndex
                 parkedSeeds.insert(child, at: at)
             }
         }
         // The queue as it is now: an entry appended while the request was in flight depends on the root too
-        for entryId in try pendingEntryIds() {
+        for entryId in try SyncQueue.entries(in: store).filter({ $0.status == SyncQueue.Status.pending.rawValue }).map({ $0.entryId }) {
             guard let loaded = try load(entryId: entryId), loaded.entry.sequence > root.sequence else { continue }
             // An upsert create of another destination has a destination to look up before it is parked: the replay loop handles it,
             // unless the sync ends here (no replay follows): every dependant of the root, by reference or by destination, is parked
             // with it then. One of the same key needs no lookup: its destination is the root's, which is blocked
-            guard upsertKey(of: loaded.entry).map({ sameDestination || blockedUpserts.contains($0.caseFolded) }) ?? true, isDeferred(loaded.entry) else { continue }
+            guard upsertKey(of: loaded.entry).map({ sameDestination || blocks.upserts.contains($0.caseFolded) }) ?? true, isDeferred(loaded.entry) else { continue }
             block(loaded.entry)
             result.append(loaded.entry)
         }
@@ -1249,6 +1431,8 @@ public class QueueSyncUpTask: SFSyncTask {
             if exists { children = try dependants(of: entry, sameDestination: syncEnds) }
         }
         var written = false
+        // (a child left pending because a blocker was retried blocks the later entries as a retried seed, when the replay passes it)
+        var waiting: [QueueEntry] = []
         try transact { transaction in
             // Re-read in the transaction: the entry may be gone, or rewritten (its references remapped) since it was read for the replay.
             // Only the failure fields are updated, on the current row.
@@ -1260,7 +1444,18 @@ public class QueueSyncUpTask: SFSyncTask {
             if park { raw[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue }
             try upsert(transaction, raw, into: SyncQueue.soupName)
             if park {
-                try SyncQueue.park(entryIds: children.map { $0.entryId }, in: transaction)
+                // The blockers are read again here: a child that waits for an entry retried meanwhile is left pending
+                var parkable: [QueueEntry] = []
+                for child in children {
+                    // In sequence order: a child left pending is a source for the later ones
+                    if try blockerNoLongerParked(for: child, in: transaction) {
+                        waiting.append(child)
+                        waitingSources.append(child)
+                    } else {
+                        parkable.append(child)
+                    }
+                }
+                try SyncQueue.park(entryIds: parkable.map { $0.entryId }, in: transaction)
             }
             if includeRecord,
                var record = try record(transaction, entry.soupName, entry.recordId),
@@ -1281,16 +1476,67 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Parks an entry that the replay reached while a parked root blocks it (status only: `lastError` and `attempts` stay).
     /// Returns false (and fails the sync) if the store cannot be written.
     private func parkDependant(_ entry: QueueEntry) -> Bool {
-        block(entry)
+        // The blockers are read again in the transaction that parks: one that was retried (or removed) since the replay read it
+        // leaves the entry pending, to wait for the next run
+        var waits = false
         do {
             try transact { transaction in
-                try SyncQueue.park(entryIds: [entry.entryId], in: transaction)
+                if try blockerNoLongerParked(for: entry, in: transaction) {
+                    waits = true
+                } else {
+                    try SyncQueue.park(entryIds: [entry.entryId], in: transaction)
+                }
             }
         } catch {
             failSync(queueSync, failureMessage: "Could not park queue entry \(entry.sequence)", error: error as NSError)
             return false
         }
+        if waits {
+            retryBlock(entry)
+            waitingSources.append(entry)
+        } else {
+            block(entry)
+            blockers.append(entry)
+        }
         return true
+    }
+
+    /// Whether a blocker that defers `entry` (a parked entry, or the destination that a parked upsert resolved to) has been
+    /// retried or removed since the replay read it: its status is read again, in the transaction of the caller.
+    private func blockerNoLongerParked(for entry: QueueEntry, in transaction: SmartStore.Transaction) throws -> Bool {
+        /// Whether `source` (with the destination it resolved to) defers `entry`. The caller's transaction is the one in use:
+        /// the unresolved-create lookup cannot open another one.
+        func defers(_ source: QueueEntry) throws -> Bool {
+            let probe = QueueBlocks()
+            probe.target = queueTarget
+            var lookupError: Error?
+            probe.hasAcceptedUnresolvedCreate = { [weak self] candidate in
+                do { return try self?.hasAcceptedUnresolvedCreate(candidate, in: transaction) ?? false } catch { lookupError = error; return true }
+            }
+            probe.block(source)
+            for (type, destination) in destinationBlocks[source.entryId] ?? [] {
+                switch destination {
+                case .found(let id):
+                    probe.serverIds[type, default: []].insert(QueueSyncUpTask.orderKey(id))
+                    probe.ids.insert(QueueSyncUpTask.orderKey(id))
+                case .inconclusive: probe.conservativeTypes.insert(type)
+                case .notFound: break
+                }
+            }
+            let deferred = probe.isDeferred(entry)
+            if let lookupError { throw lookupError }
+            return deferred
+        }
+        // Entries left pending because of a retry: whatever depends on them (or on their destination) waits too
+        for source in waitingSources where source.entryId != entry.entryId && source.sequence < entry.sequence {
+            if try defers(source) { return true }
+        }
+        for blocker in blockers where blocker.entryId != entry.entryId && blocker.sequence < entry.sequence {
+            guard try defers(blocker) else { continue }
+            let raw = try transaction.retrieve(usingSoupEntryIds: [blocker.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any]
+            if (raw?[SyncQueue.statusField] as? String) != SyncQueue.Status.parked.rawValue { return true }
+        }
+        return false
     }
 
     /// Record-level error. `.park`: the entry is parked with its dependants (`lastError`, `attempts` + 1, `__last_error__` of
@@ -1324,6 +1570,95 @@ public class QueueSyncUpTask: SFSyncTask {
             MobileSyncLogger.default.e(QueueSyncUpTask.self, message: "Could not update the attempts of queue entry \(entry.sequence): \(error)")
         }
         failSync(queueSync, failureMessage: message, error: error)
+    }
+}
+
+/// The blocked sets of a replay: what an entry that is rejected, deferred or parked holds back. An entry is deferred when an
+/// earlier blocked entry addresses the same record or server id, or is referred to by it (`parentRef`, a value of `changes`),
+/// or has the same upsert key. Shared by the replay and by the inspection API (retry and discard of the dependants of a root).
+final class QueueBlocks {
+    /// Records that have a rejected or deferred entry: their later entries are deferred.
+    var records = Set<QueueSyncUpTask.RecordKey>()
+    var ids = Set<String>()
+    /// Server ids of the blocked records, by object type: an upsert create that resolves to one of them waits.
+    var serverIds: [String: Set<String>] = [:]
+    /// Object types whose rejected upsert create could not be resolved to a destination: until the end of the run, their
+    /// entries for any server id wait.
+    var conservativeTypes = Set<String>()
+    /// Upserts (object type, external id field, value) of the blocked creates: they have no server id to compare.
+    var upserts = Set<QueueSyncUpTask.UpsertKey>()
+    /// The target of the replay: the upsert keys need its external id field. Nil for the inspection API (no upsert keys).
+    var target: QueueSyncUpTarget?
+    /// Whether a delete of a local id is of a record that the server may have (an accepted upsert that was not resolved).
+    var hasAcceptedUnresolvedCreate: (QueueEntry) -> Bool = { _ in false }
+
+    /// The id used to compare records for ordering: the 15- and 18-character forms of a server id are the same record
+    /// (the 18 characters are the 15 plus a case checksum). Local ids and row lookups are not affected.
+    static func orderKey(_ id: String) -> String {
+        return id.count == 18 && !SyncTarget.isLocalId(id) ? String(id.prefix(15)) : id
+    }
+
+    func isDeferred(_ entry: QueueEntry) -> Bool {
+        if records.isEmpty { return false }
+        // A delete of a record that never reached the server sends nothing and drops all its entries: never deferred
+        // (unless the server accepted an upsert of it that could not be resolved: the record may exist there)
+        if entry.kind == .delete && SyncTarget.isLocalId(entry.recordId) {
+            return records.contains(QueueSyncUpTask.RecordKey(soupName: entry.soupName, id: entry.recordId)) && hasAcceptedUnresolvedCreate(entry)
+        }
+        if records.contains(QueueSyncUpTask.RecordKey(soupName: entry.soupName, id: entry.recordId)) { return true }
+        // A server record is one record, whichever soup holds the row: a rejected entry on it blocks the later ones
+        if !SyncTarget.isLocalId(entry.recordId), let type = entry.sobjectType {
+            if serverIds[type]?.contains(QueueBlocks.orderKey(entry.recordId)) == true { return true }
+            if conservativeTypes.contains(type) { return true }
+        }
+        if let key = upsertKey(of: entry), upserts.contains(key.caseFolded) { return true }
+        if let parent = entry.parentRef, ids.contains(QueueBlocks.orderKey(parent)) { return true }
+        if entry.changes.values.contains(where: { ($0 as? String).map { ids.contains(QueueBlocks.orderKey($0)) } ?? false }) { return true }
+        return assignsBlockedUpsertKey(entry)
+    }
+
+    /// An update that gives a blocked upsert's external id to its record cannot be sent, alone or with other fields: the older
+    /// upsert would land on that record at the next run and overwrite the newer values it already received (or receives with
+    /// this update). The update waits behind the upsert, and with it the later entries of that record.
+    private func assignsBlockedUpsertKey(_ entry: QueueEntry) -> Bool {
+        guard entry.kind == .update, let type = entry.sobjectType,
+              let field = target?.externalIdFieldName(), !field.isEmpty, let raw = entry.changes[field] else { return false }
+        return isBlockedUpsertKey(type: type, field: field, raw: raw)
+    }
+
+    /// Whether `raw` (a value of the external id field) is the key of a blocked upsert.
+    func isBlockedUpsertKey(type: String, field: String, raw: Any) -> Bool {
+        let value: String
+        if let string = raw as? String, QueueSyncUpTarget.isNonBlank(string), !SyncTarget.isLocalId(string) {
+            value = string
+        } else if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), let canonical = QueueSyncUpTarget.canonicalString(of: number) {
+            value = canonical
+        } else {
+            return false
+        }
+        return upserts.contains(QueueSyncUpTask.UpsertKey(sobjectType: type, field: field, value: value).caseFolded)
+    }
+
+    func reset() {
+        records = []
+        ids = []
+        serverIds = [:]
+        conservativeTypes = []
+        upserts = []
+    }
+
+    func block(_ entry: QueueEntry) {
+        records.insert(QueueSyncUpTask.RecordKey(soupName: entry.soupName, id: entry.recordId))
+        ids.insert(QueueBlocks.orderKey(entry.recordId))
+        if let type = entry.sobjectType {
+            if !SyncTarget.isLocalId(entry.recordId) { serverIds[type, default: []].insert(QueueBlocks.orderKey(entry.recordId)) }
+            if let key = upsertKey(of: entry) { upserts.insert(key.caseFolded) }
+        }
+    }
+
+    func upsertKey(of entry: QueueEntry) -> QueueSyncUpTask.UpsertKey? {
+        guard let type = entry.sobjectType, let field = target?.upsertField(of: entry), let value = target?.upsertExternalId(of: entry) else { return nil }
+        return QueueSyncUpTask.UpsertKey(sobjectType: type, field: field, value: value)
     }
 }
 
