@@ -34,6 +34,8 @@ class StubSyncDownTarget: SyncDownTarget {
     private var position = 0
     /// Called with the page index before the page is served (so before it is saved). Static: the sync rebuilds the target.
     static var beforePage: ((Int) -> Void)?
+    /// The time stamp that the last fetch started from
+    static var lastStartTimeStamp: Int64?
 
     override init() {
         super.init()
@@ -59,9 +61,17 @@ class StubSyncDownTarget: SyncDownTarget {
         if let idFieldName = idFieldName { self.idFieldName = idFieldName }
     }
 
+    /// The pages of the current fetch: the server only sends the records newer than the time stamp of a re-sync (records without a date are always sent).
+    private var servedPages: [[[String: Any]]] = []
+
     override func startFetch(syncManager: SyncManager, maxTimeStamp: Int64, onFail: @escaping SyncDownErrorBlock, onComplete: @escaping SyncDownCompletionBlock) {
         position = 0
-        totalSize = UInt(pages.reduce(0) { $0 + $1.count })
+        StubSyncDownTarget.lastStartTimeStamp = maxTimeStamp
+        servedPages = pages.map { page in page.filter { record in
+            guard maxTimeStamp > 0, let date = record["LastModifiedDate"] as? String else { return true }
+            return ObjectUtils.getMillisFromIsoString(date) > maxTimeStamp
+        } }.filter { !$0.isEmpty }
+        totalSize = UInt(servedPages.reduce(0) { $0 + $1.count })
         serveNextPage(onComplete)
     }
 
@@ -70,9 +80,9 @@ class StubSyncDownTarget: SyncDownTarget {
     }
 
     private func serveNextPage(_ onComplete: SyncDownCompletionBlock?) {
-        guard position < pages.count else { onComplete?(nil); return }
+        guard position < servedPages.count else { onComplete?(nil); return }
         StubSyncDownTarget.beforePage?(position)
-        let page = pages[position]
+        let page = servedPages[position]
         position += 1
         onComplete?(page)
     }
@@ -198,10 +208,71 @@ final class CrossThreadSaveSyncDownTarget: StubSyncDownTarget {
     }
 }
 
+/// A refresh target that serves canned records (no network).
+final class StubRefreshSyncDownTarget: RefreshSyncDownTarget {
+    var records: [[String: Any]] = []
+    private var served = false
+
+    override init(dict: [AnyHashable: Any]) {
+        super.init(dict: dict)
+        records = (dict["records"] as? [[String: Any]]) ?? []
+    }
+
+    override func asDict() -> NSMutableDictionary {
+        let dict: NSMutableDictionary = super.asDict()
+        dict["records"] = records
+        return dict
+    }
+
+    override func startFetch(syncManager: SyncManager, maxTimeStamp: Int64, onFail: @escaping SyncDownErrorBlock, onComplete: @escaping SyncDownCompletionBlock) {
+        served = false
+        totalSize = UInt(records.count)
+        served = true
+        onComplete(records)
+    }
+
+    override func continueFetch(syncManager: SyncManager, onFail: @escaping SyncDownErrorBlock, onComplete: SyncDownCompletionBlock? = nil) {
+        onComplete?(nil)
+    }
+}
+
+/// A briefcase target that serves canned records (no network); its modification date field is its own.
+final class StubBriefcaseSyncDownTarget: BriefcaseSyncDownTarget {
+    var records: [[String: Any]] = []
+
+    override init(infos: [BriefcaseObjectInfo], countIdsPerRetrieve: Int?) { super.init(infos: infos, countIdsPerRetrieve: countIdsPerRetrieve) }
+
+    required convenience init(dict: [AnyHashable: Any]) {
+        var infos: [BriefcaseObjectInfo] = []
+        if let encoded = dict["infos"], let json = try? JSONSerialization.data(withJSONObject: encoded) {
+            infos = (try? JSONDecoder().decode([BriefcaseObjectInfo].self, from: json)) ?? []
+        }
+        self.init(infos: infos, countIdsPerRetrieve: nil)
+        records = (dict["records"] as? [[String: Any]]) ?? []
+        modificationDateFieldName = "SystemModstamp"
+    }
+
+    override func asDict() -> NSMutableDictionary {
+        let dict = super.asDict()
+        dict["records"] = records
+        return dict
+    }
+
+    override func startFetch(syncManager: SyncManager, maxTimeStamp: Int64, onFail: @escaping SyncDownErrorBlock, onComplete: @escaping SyncDownCompletionBlock) {
+        totalSize = UInt(records.count)
+        onComplete(records)
+    }
+
+    override func continueFetch(syncManager: SyncManager, onFail: @escaping SyncDownErrorBlock, onComplete: SyncDownCompletionBlock? = nil) {
+        onComplete?(nil)
+    }
+}
+
 /// Parent-children sync down target that serves canned record trees (no network).
 class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
     var trees: [[String: Any]] = []
     private var served = false
+    private var servedTrees: [[String: Any]] = []
     /// Called before the trees are served (so before they are saved). Static: the sync rebuilds the target.
     static var beforeServe: (() -> Void)?
 
@@ -219,7 +290,17 @@ class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
 
     override func startFetch(syncManager: SyncManager, maxTimeStamp: Int64, onFail: @escaping SyncDownErrorBlock, onComplete: @escaping SyncDownCompletionBlock) {
         served = false
-        totalSize = UInt(trees.count)
+        // as the server does: a tree is sent if its parent and its children are newer than the time stamp of a re-sync (undated ones always are)
+        let childrenField = "Contacts"
+        servedTrees = trees.filter { tree in
+            guard maxTimeStamp > 0 else { return true }
+            let children = (tree[childrenField] as? [[String: Any]]) ?? []
+            return ([(tree, "LastModifiedDate")] + children.map { ($0, "LastModifiedDate") }).allSatisfy { record, field in
+                guard let date = record[field] as? String else { return true }
+                return ObjectUtils.getMillisFromIsoString(date) > maxTimeStamp
+            }
+        }
+        totalSize = UInt(servedTrees.count)
         serve(onComplete)
     }
 
@@ -231,7 +312,7 @@ class StubParentChildrenSyncDownTarget: ParentChildrenSyncDownTarget {
         if served { onComplete?(nil); return }
         served = true
         StubParentChildrenSyncDownTarget.beforeServe?()
-        onComplete?(trees)
+        onComplete?(servedTrees)
     }
 }
 
@@ -1328,5 +1409,229 @@ class QueueSyncDownTests: XCTestCase {
         XCTAssertEqual(sync.status, .failed, "a save that failed must not be reported as synced")
         XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local2", "nothing of the page was saved")
         XCTAssertEqual(try entryLabels(), ["accounts/a1/UPDATE/PENDING", "accounts/a2/UPDATE/PENDING"], "no entry dropped without its save")
+    }
+
+    // MARK: sync down time stamp hold-back
+
+    private static let base: Int64 = 1_700_000_000_000
+
+    private func iso(_ offset: Int64) -> String {
+        return ObjectUtils.getIsoString(fromMillis: QueueSyncDownTests.base + offset) ?? ""
+    }
+
+    /// An account as the server sends it, `offset` ms after the base time.
+    private func dated(_ id: String, _ offset: Int64, _ name: String = "server", field: String = "LastModifiedDate") -> [String: Any] {
+        return ["Id": id, "Name": name, field: iso(offset), "attributes": ["type": "Account"]]
+    }
+
+    private func seedAccounts(_ ids: [String], dirty: [String] = []) throws {
+        for id in ids { try seedServerRecord(QueueSyncDownTests.accounts, id: id, type: "Account", fields: ["Name": "old"]) }
+        for id in dirty { try edit(QueueSyncDownTests.accounts, id, "local") }
+    }
+
+    /// What the queue does once an entry is pushed: the row is clean again.
+    private func makeClean(_ soupName: String, _ id: String) throws {
+        var row = try XCTUnwrap(try record(soupName, id))
+        for name in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] { row[name] = false }
+        _ = try store.upsert(entries: [row], forSoupNamed: soupName)
+    }
+
+    /// The offset of the time stamp stored in the sync state
+    private func stamp(_ sync: SyncState) -> Int64 {
+        return sync.maxTimeStamp < 0 ? sync.maxTimeStamp : sync.maxTimeStamp - QueueSyncDownTests.base
+    }
+
+    private func persistedStamp() throws -> Int64? {
+        let row = try allRecords(kSFSyncStateSyncsSoupName).first
+        return (row?[kSFSyncStateMaxTimeStamp] as? NSNumber).map { stampValue($0.int64Value) }
+    }
+
+    private func stampValue(_ raw: Int64) -> Int64 { return raw < 0 ? raw : raw - QueueSyncDownTests.base }
+
+    @discardableResult
+    private func reSyncDown(_ sync: SyncState) throws -> SyncState {
+        let expectation = self.expectation(description: "resync finished")
+        var finished = false
+        let started = try syncManager.reSync(id: NSNumber(value: sync.syncId)) { state in
+            if (state.status == .done || state.status == .failed || state.status == .stopped) && !finished {
+                finished = true
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+        let state = try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: try XCTUnwrap(started).syncId)))
+        XCTAssertEqual(state.status, .done)
+        return state
+    }
+
+    func test_givenOneDirtyRecordOfThePage_whenLeaveIfChangedSyncDown_thenTimeStampHeldBelowItAndNextRunAfterCleaningFetchesIt() throws {
+        try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
+        let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000), dated("a3", 3000)]])
+
+        let sync = try runSyncDown(target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(stamp(sync), 1999)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "server")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a3")), "server")
+
+        try makeClean(QueueSyncDownTests.accounts, "a2")
+        let second = try reSyncDown(sync)
+
+        XCTAssertEqual(StubSyncDownTarget.lastStartTimeStamp, QueueSyncDownTests.base + 1999, "the re-sync starts from the held time stamp")
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server")
+        XCTAssertEqual(stamp(second), 3000)
+    }
+
+    func test_givenNothingSkipped_whenSyncDown_thenTimeStampIsTheMaxOfTheRecords() throws {
+        try seedAccounts(["a1", "a2", "a3"])
+        let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000), dated("a3", 3000)]])
+        XCTAssertEqual(stamp(try runSyncDown(target, mergeMode: .leaveIfChanged)), 3000)
+    }
+
+    func test_givenDirtyRecord_whenOverwriteSyncDown_thenTimeStampIsTheMaxOfTheRecords() throws {
+        try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
+        let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000), dated("a3", 3000)]])
+
+        let sync = try runSyncDown(target, mergeMode: .overwrite)
+
+        XCTAssertEqual(stamp(sync), 3000)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "server")
+    }
+
+    func test_givenSkipOnFirstPageOfSortedSync_whenLaterPagesAreSaved_thenHeldTimeStampPersistsOnEachPage() throws {
+        try seedAccounts(["a1", "a2", "a3", "a4"], dirty: ["a2"])
+        var seen: [Int64?] = []
+        StubSyncDownTarget.beforePage = { [unowned self] page in if page > 0 { seen.append(try? self.persistedStamp()) } }
+        let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000)], [dated("a3", 3000), dated("a4", 4000)]])
+
+        let sync = try runSyncDown(target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(seen, [1999], "held right after the page that skipped")
+        XCTAssertEqual(stamp(sync), 1999)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a4")), "server")
+    }
+
+    func test_givenSortedSyncAdvancedToTBySecondPage_whenSecondPageSkipsRecordStampedT_thenTimeStampLowersToTMinusOne() throws {
+        try seedAccounts(["a1", "a2", "a3", "a4"], dirty: ["a3"])
+        var seen: [Int64?] = []
+        StubSyncDownTarget.beforePage = { [unowned self] page in if page > 0 { seen.append(try? self.persistedStamp()) } }
+        let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000)], [dated("a3", 2000), dated("a4", 3000)]])
+
+        let sync = try runSyncDown(target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(seen, [2000], "page 1 advanced the time stamp to T")
+        XCTAssertEqual(stamp(sync), 1999, "page 2 skipped a record stamped T")
+    }
+
+    func test_givenUnsortedSyncWithSkip_whenRunEnds_thenTimeStampCappedAtTheEnd() throws {
+        try seedAccounts(["a1", "a2", "a3", "a4"], dirty: ["a3"])
+        var seen: [Int64?] = []
+        StubSyncDownTarget.beforePage = { [unowned self] page in if page > 0 { seen.append(try? self.persistedStamp()) } }
+        let target = StubSyncDownTarget(pages: [[dated("a4", 4000), dated("a1", 1000)], [dated("a3", 3000), dated("a2", 2000)]])
+
+        let sync = try runSyncDown(target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(seen, [-1], "an unsorted sync keeps no time stamp before the end")
+        XCTAssertEqual(stamp(sync), 2999)
+    }
+
+    func test_givenRecordRemovedByTheEarlyFilterOfAnOverriddenSkipHook_whenSyncDown_thenItHoldsTheTimeStamp() throws {
+        try seedAccounts(["a1", "a2", "a3"])
+        // PolicySkipSyncDownTarget never overwrites "a1"
+        let target = PolicySkipSyncDownTarget(pages: [[dated("a2", 1000), dated("a1", 2000), dated("a3", 3000)]])
+
+        let sync = try runSyncDown(target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(stamp(sync), 1999)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a1")), "old")
+    }
+
+    func test_givenSkippedRecordWithoutDate_whenSyncDown_thenTimeStampStaysWhereTheRunStarted() throws {
+        try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
+        let undated: [String: Any] = ["Id": "a2", "Name": "server", "attributes": ["type": "Account"]]
+        let target = StubSyncDownTarget(pages: [[dated("a1", 1000), undated, dated("a3", 3000)]])
+
+        let first = try runSyncDown(target, mergeMode: .leaveIfChanged)
+        XCTAssertEqual(first.maxTimeStamp, -1, "first run: stays at its start")
+
+        let second = try reSyncDown(first)
+        XCTAssertEqual(second.maxTimeStamp, -1)
+    }
+
+    func test_givenHeldRunStartingFromHeldTimeStamp_whenDirtyRecordStampedBeforeRunStart_thenNeverBelowRunStart() throws {
+        try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
+        let target = TimedStubSyncDownTarget(pages: [[dated("a1", 1000), dated("a2", 2000), dated("a3", 3000)]])
+        let first = try runSyncDown(target, mergeMode: .leaveIfChanged)
+        XCTAssertEqual(stamp(first), 1999)
+        // a1 and a3 are dirty too: the re-sync only sends a2 and a3 (newer than 1999); a3 is skipped, a2 as well
+        try edit(QueueSyncDownTests.accounts, "a3", "local3")
+
+        let second = try reSyncDown(first)
+
+        XCTAssertEqual(StubSyncDownTarget.lastStartTimeStamp, QueueSyncDownTests.base + 1999)
+        XCTAssertEqual(stamp(second), 1999, "still held by a2, and no state carried between runs")
+
+        try makeClean(QueueSyncDownTests.accounts, "a2")
+        try makeClean(QueueSyncDownTests.accounts, "a3")
+        XCTAssertEqual(stamp(try reSyncDown(second)), 3000)
+    }
+
+    func test_givenParentWithRecentChildrenDirty_whenParentChildrenSyncDown_thenTimeStampHeldByTheEarliestOfTheTree() throws {
+        try seedServerRecord(QueueSyncDownTests.accounts, id: "p1", type: "Account", fields: ["Name": "old"])
+        try edit(QueueSyncDownTests.accounts, "p1", "localP1")
+        var treeValue = tree("p1", ["c1", "c2"])
+        treeValue["LastModifiedDate"] = iso(100)
+        var children = try XCTUnwrap(treeValue["Contacts"] as? [[String: Any]])
+        children[0]["LastModifiedDate"] = iso(120)
+        children[1]["LastModifiedDate"] = iso(200)
+        treeValue["Contacts"] = children
+
+        let sync = try runSyncDown(try parentChildrenTarget(trees: [treeValue]), mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(stamp(sync), 99)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "localP1")
+
+        try makeClean(QueueSyncDownTests.accounts, "p1")
+        let second = try reSyncDown(sync)
+
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "p1")), "serverParent", "the whole tree is fetched once the parent is clean")
+        XCTAssertNotNil(try record(QueueSyncDownTests.contacts, "c2"))
+        XCTAssertEqual(stamp(second), 200)
+    }
+
+    func test_givenDirtyBriefcaseRecord_whenSyncDown_thenTimeStampHeldUsingTheTargetModificationDateField() throws {
+        try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
+        let info = BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])
+        let target = StubBriefcaseSyncDownTarget(infos: [info], countIdsPerRetrieve: nil)
+        target.records = [dated("a1", 1000, field: "SystemModstamp"), dated("a2", 2000, field: "SystemModstamp"), dated("a3", 3000, field: "SystemModstamp")]
+        target.modificationDateFieldName = "SystemModstamp"
+
+        let sync = try runSyncDown(target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(stamp(sync), 1999)
+    }
+
+    func test_givenDirtyBriefcaseRecordWithoutModificationDate_whenSyncDown_thenTimeStampStaysAtRunStart() throws {
+        try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
+        let info = BriefcaseObjectInfo(soupName: QueueSyncDownTests.accounts, sobjectType: "Account", fieldlist: ["Name"])
+        let target = StubBriefcaseSyncDownTarget(infos: [info], countIdsPerRetrieve: nil)
+        target.records = [dated("a1", 1000, field: "SystemModstamp"), ["Id": "a2", "Name": "server", "attributes": ["type": "Account"]], dated("a3", 3000, field: "SystemModstamp")]
+        target.modificationDateFieldName = "SystemModstamp"
+
+        XCTAssertEqual(try runSyncDown(target, mergeMode: .leaveIfChanged).maxTimeStamp, -1)
+    }
+
+    func test_givenRefreshTarget_whenRecordSkipped_thenTimeStampNotHeld() throws {
+        try seedAccounts(["a1", "a2", "a3"], dirty: ["a2"])
+        let real = RefreshSyncDownTarget.newSyncTarget(QueueSyncDownTests.accounts, objectType: "Account", fieldlist: ["Id", "Name"])
+        var dict = try XCTUnwrap(real.asDict() as? [AnyHashable: Any])
+        dict["records"] = [dated("a1", 1000), dated("a2", 2000), dated("a3", 3000)]
+        let target = StubRefreshSyncDownTarget(dict: dict)
+
+        let sync = try runSyncDown(target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(stamp(sync), 3000)
+        XCTAssertEqual(name(try record(QueueSyncDownTests.accounts, "a2")), "local")
     }
 }
