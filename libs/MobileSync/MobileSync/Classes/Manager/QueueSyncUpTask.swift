@@ -53,6 +53,8 @@ private let idField = "Id"
 /// One queue replay runs at a time per store: a second one waits until the first is finished.
 @objc(SFQueueSyncUpTask)
 public class QueueSyncUpTask: SFSyncTask {
+    /// Page size of the queue queries that page through their result. Tests lower it to cross a page boundary with few rows.
+    static var queuePageSize: UInt = 1000
     /// Test hook: called right after the startup snapshot of the queue is taken
     static var afterStartupSnapshot: (() -> Void)?
     /// Test hook: called when the lookup of an unresolved create fails and the conservative answer is used (it must not happen inside a transaction)
@@ -686,7 +688,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private func queuedRecordKeys(_ transaction: SmartStore.Transaction) throws -> Set<String> {
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):\(SyncQueue.recordIdField)} FROM {\(queue)}"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
@@ -878,7 +880,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? OR {\(queue):\(SyncQueue.parentRefField)} = ? OR {\(queue):\(SyncQueue.changesField)} LIKE ?"
-        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: 1000) else { return false }
+        guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: QueueSyncUpTask.queuePageSize) else { return false }
         var usedIn = Set<String>()
         var referenced = false
         try? transact { transaction in
@@ -893,7 +895,7 @@ public class QueueSyncUpTask: SFSyncTask {
                     if raw[SyncQueue.parentRefField] as? String == id { referenced = true }
                     if let changes = raw[SyncQueue.changesField] as? [String: Any], changes.values.contains(where: { $0 as? String == id }) { referenced = true }
                 }
-                if rows.count < 1000 { break }
+                if rows.count < QueueSyncUpTask.queuePageSize { break }
                 page += 1
             }
         }
@@ -1152,7 +1154,7 @@ public class QueueSyncUpTask: SFSyncTask {
         let queue = SyncQueue.soupName
         // The LIKE only preselects; the exact match is checked in `remapped`
         let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.recordIdField)} = ? OR {\(queue):\(SyncQueue.parentRefField)} = ? OR {\(queue):\(SyncQueue.changesField)} LIKE ?"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
@@ -1230,7 +1232,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private func entryIds(_ transaction: SmartStore.Transaction, _ soupName: String, _ recordId: String) throws -> [NSNumber] {
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):\(SmartStore.soupEntryId)} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.soupNameField)} = ? AND {\(queue):\(SyncQueue.recordIdField)} = ? ORDER BY {\(queue):\(SmartStore.soupEntryId)} ASC"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }
@@ -1248,7 +1250,7 @@ public class QueueSyncUpTask: SFSyncTask {
     private func pendingEntries(_ transaction: SmartStore.Transaction, _ soupName: String, _ recordId: String) throws -> [QueueEntry] {
         let queue = SyncQueue.soupName
         let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(SyncQueue.soupNameField)} = ? AND {\(queue):\(SyncQueue.recordIdField)} = ? ORDER BY {\(queue):\(SyncQueue.sequenceField)} ASC"
-        let pageSize: UInt = 1000
+        let pageSize = QueueSyncUpTask.queuePageSize
         guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
             throw LocalWriteError.storeFailure.error("Could not build the queue query")
         }

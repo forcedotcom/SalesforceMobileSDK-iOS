@@ -177,6 +177,7 @@ class QueueSyncUpTests: XCTestCase {
     }
 
     override func tearDown() {
+        QueueSyncUpTask.queuePageSize = 1000
         SyncManager.removeSharedInstance(store: store)
         SmartStore.removeSharedGlobal(withName: QueueSyncUpTests.storeName)
         RecordingQueueTarget.reset()
@@ -1547,10 +1548,11 @@ class QueueSyncUpTests: XCTestCase {
 
     // MARK: more than one page of entries
 
-    func test_givenMoreThanAThousandParkedEdits_whenLocalIdRecordDeleted_thenNoEntryLeftBehind() throws {
+    func test_givenMoreThanOnePageOfParkedEdits_whenLocalIdRecordDeleted_thenNoEntryLeftBehind() throws {
+        QueueSyncUpTask.queuePageSize = 3
         let localAccount = try createAccount("acme")
         try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localAccount)
-        let extra = (0..<1100).map { i -> [String: Any] in
+        let extra = (0..<10).map { i -> [String: Any] in
             var entry = SyncQueue.buildEntry(sequence: 1000 + i, soupName: QueueSyncUpTests.accounts, recordId: localAccount, sobjectType: "Account", kind: .update, changes: ["Name": "n\(i)"])
             entry[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue
             return entry
@@ -1566,10 +1568,11 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).count, 0)
     }
 
-    func test_givenMoreThanAThousandRemainingEntries_whenOneReplayed_thenFlagsCoverEveryRemainingKind() throws {
+    func test_givenMoreThanOnePageOfRemainingEntries_whenOneReplayed_thenFlagsCoverEveryRemainingKind() throws {
+        QueueSyncUpTask.queuePageSize = 3
         try seedServerRecord(QueueSyncUpTests.accounts, id: "acc1", type: "Account", fields: ["Name": "a"])
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc1", changes: ["Name": "a1"])
-        var extra = (0..<1100).map { i -> [String: Any] in
+        var extra = (0..<10).map { i -> [String: Any] in
             var entry = SyncQueue.buildEntry(sequence: 1000 + i, soupName: QueueSyncUpTests.accounts, recordId: "acc1", sobjectType: "Account", kind: .delete, changes: nil)
             entry[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue
             return entry
@@ -2538,8 +2541,8 @@ class QueueSyncUpTests: XCTestCase {
     func test_givenHundredsOfEntriesAndSynchronousTarget_whenReplayed_thenAllSentInOrderWithoutGrowingTheStack() throws {
         // A synchronous target calls back inside the request: without the trampoline in replay(from:) each entry nests
         // in the previous one. With the trampoline disabled this overflows the stack between 25 and 50 entries
-        // here, so 500 leaves a wide margin and takes about a second.
-        let count = 500
+        // here, so 100 keeps a margin of two to four times and takes a fraction of a second.
+        let count = 100
         var records: [[String: Any]] = []
         var entries: [[String: Any]] = []
         for i in 0..<count {
@@ -2559,8 +2562,9 @@ class QueueSyncUpTests: XCTestCase {
     }
 
     func test_givenMoreThanOnePageOfEntriesReferencingOneLocalId_whenCreateReplayed_thenAllReferencesRemapped() throws {
+        QueueSyncUpTask.queuePageSize = 3
         let localId = try createAccount("parent")
-        let count = 2300
+        let count = 10 // more than three pages of three
         var records: [[String: Any]] = []
         var entries: [[String: Any]] = []
         for i in 0..<count {
@@ -2578,6 +2582,30 @@ class QueueSyncUpTests: XCTestCase {
         let contactCalls = RecordingQueueTarget.calls.filter { $0.objectType == "Contact" }
         XCTAssertEqual(contactCalls.count, count)
         XCTAssertEqual(Set(contactCalls.compactMap { $0.fields["AccountId"] as? String }), ["srv_1"], "every reference was remapped")
+    }
+
+    func test_givenMoreThanOnePageOfEntriesReferencingOneLocalId_whenCreateReplayed_thenStoredEntriesRewrittenOnEveryPage() throws {
+        QueueSyncUpTask.queuePageSize = 3
+        let localId = try createAccount("parent")
+        let count = 10
+        var records: [[String: Any]] = []
+        var entries: [[String: Any]] = []
+        for i in 0..<count {
+            let id = "local_c\(i)"
+            records.append(["Id": id, "attributes": ["type": "Contact"], "LastName": "c", "AccountId": localId,
+                            kSyncTargetLocal: true, kSyncTargetLocallyCreated: true, kSyncTargetLocallyUpdated: false, kSyncTargetLocallyDeleted: false])
+            entries.append(SyncQueue.buildEntry(sequence: 100 + i, soupName: QueueSyncUpTests.contacts, recordId: id, sobjectType: "Contact", kind: .create, changes: ["LastName": "c", "AccountId": localId]))
+        }
+        _ = store.upsert(entries: records, forSoupNamed: QueueSyncUpTests.contacts)
+        _ = store.upsert(entries: entries, forSoupNamed: SyncQueue.soupName)
+        // the contacts are rejected, so their entries stay in the queue with the changes the rewrite stored
+        RecordingQueueTarget.responder = { call in call.objectType == "Contact" ? .failure(self.restError(400)) : .success(nil) }
+
+        _ = try runQueueSync()
+
+        let contactEntries = try queueEntries().filter { $0["soupName"] as? String == QueueSyncUpTests.contacts }
+        XCTAssertEqual(contactEntries.count, count)
+        XCTAssertEqual(Set(contactEntries.compactMap { ($0["changes"] as? [String: Any])?["AccountId"] as? String }), ["srv_1"], "every stored entry was rewritten")
     }
 
     func test_givenRejectedUpsertWithNumberKey_whenLaterUpsertsUseSameAndOtherSpellings_thenOnlyTheSameKeyDeferred() throws {
