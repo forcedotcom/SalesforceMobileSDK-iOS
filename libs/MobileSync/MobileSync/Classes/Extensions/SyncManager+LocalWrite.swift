@@ -293,8 +293,8 @@ extension SyncManager {
     /// `DELETE` entry to the sync-up queue (`mobilesync_queue`). Both writes happen in one SmartStore
     /// transaction.
     ///
-    /// Exception: an *unsent* record that has descendants (records written with it as `parent`, directly or through other
-    /// descendants) is removed with them, locally, and nothing is queued: all the queue entries and all the rows of the record
+    /// Exception: an *unsent* record, with or without descendants (records written with it as `parent`, directly or through other
+    /// descendants), is removed with them, locally, and nothing is queued: all the queue entries and all the rows of the record
     /// and of its descendants are deleted, in the same transaction, and no request is ever sent for them. A record is unsent when its
     /// id is a local id, it has a `CREATE` entry (pending or parked), and neither that entry nor the `CREATE` of a descendant was
     /// accepted by the server without the record being identified (`acceptedUnresolved`). Only `parentRef` links count: an entry that
@@ -435,7 +435,7 @@ extension SyncManager {
     }
 
     /// Removes an unsent record and its descendants (see `deleteLocal`): returns false, having written nothing, when the record is not
-    /// unsent or has no descendant, so that the caller flags it and queues its `DELETE`.
+    /// unsent, so that the caller flags it and queues its `DELETE`.
     private static func cascadeDelete(_ transaction: SmartStore.Transaction, soupName: String, id: String, idSoups: [String]) throws -> Bool {
         guard SyncTarget.isLocalId(id) else { return false }
         let create = SyncQueue.Kind.create.rawValue
@@ -460,7 +460,6 @@ extension SyncManager {
             }
             frontier = next
         }
-        if members.count == 1 { return false }
 
         // All the entries of the members; an accepted CREATE may have a record on the server: the cascade does not apply
         var entryIds = Set<NSNumber>()

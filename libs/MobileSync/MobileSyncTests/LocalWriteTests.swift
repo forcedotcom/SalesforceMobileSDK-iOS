@@ -443,8 +443,8 @@ class LocalWriteTests: XCTestCase {
     }
 
     func test_givenDeletedRecord_whenUpdateLocalOrDeleteLocal_thenFailsWithRecordAlreadyDeleted() throws {
-        let created = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
-        let id = try XCTUnwrap(created["Id"] as? String)
+        let id = "001_server"
+        _ = store.upsert(entries: [["Id": id, "Name": "Server", "attributes": ["type": "Account"]]], forSoupNamed: LocalWriteTests.accounts)
         try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: id)
 
         try assertFails(code: .recordAlreadyDeleted) { try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "B"]) }
@@ -478,18 +478,20 @@ class LocalWriteTests: XCTestCase {
 
     // MARK: deleteLocal
 
-    func test_givenLocallyUpdatedRecord_whenDeleteLocal_thenRecordKeptFlaggedDeletedAndEntryHasNoChanges() throws {
-        let created = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
-        let id = try XCTUnwrap(created["Id"] as? String)
+    func test_givenLocallyUpdatedServerRecord_whenDeleteLocal_thenRecordKeptFlaggedDeletedAndEntryHasNoChanges() throws {
+        let id = "001_server"
+        _ = store.upsert(entries: [["Id": id, "Name": "Server", "attributes": ["type": "Account"]]], forSoupNamed: LocalWriteTests.accounts)
         try syncManager.updateLocal(soupName: LocalWriteTests.accounts, id: id, changes: ["Name": "B"])
 
         let saved = try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: id)
 
-        assertFlags(saved, created: true, updated: true, deleted: true)
+        XCTAssertNotEqual(flag(saved, kSyncTargetLocallyCreated), true)
+        XCTAssertEqual(flag(saved, kSyncTargetLocallyUpdated), true)
+        XCTAssertEqual(flag(saved, kSyncTargetLocallyDeleted), true)
         XCTAssertEqual(saved["Name"] as? String, "B")
         XCTAssertEqual(try allRecords(LocalWriteTests.accounts).count, 1)
         let entry = try XCTUnwrap(try queueEntries().last)
-        XCTAssertEqual(entry["sequence"] as? Int, 3)
+        XCTAssertEqual(entry["sequence"] as? Int, 2)
         XCTAssertEqual(entry["kind"] as? String, "DELETE")
         XCTAssertEqual(entry["recordId"] as? String, id)
         XCTAssertEqual(entry["sobjectType"] as? String, "Account")
@@ -581,14 +583,14 @@ class LocalWriteTests: XCTestCase {
     }
 
     func test_givenQueueInsertFailing_whenDeleteLocal_thenRecordIsNotFlaggedDeleted() throws {
-        let created = try syncManager.createLocal(soupName: LocalWriteTests.accounts, record: account("Acme"))
-        let id = try XCTUnwrap(created["Id"] as? String)
+        let id = "001_server"
+        _ = store.upsert(entries: [["Id": id, "Name": "Server", "attributes": ["type": "Account"]]], forSoupNamed: LocalWriteTests.accounts)
         try makeQueueInsertsFail()
 
         XCTAssertThrowsError(try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: id))
 
-        XCTAssertEqual(flag(try XCTUnwrap(allRecords(LocalWriteTests.accounts).first), kSyncTargetLocallyDeleted), false)
-        XCTAssertEqual(try queueEntries().count, 1)
+        XCTAssertNotEqual(flag(try XCTUnwrap(allRecords(LocalWriteTests.accounts).first), kSyncTargetLocallyDeleted), true)
+        XCTAssertEqual(try queueEntries().count, 0)
     }
 
     func test_givenFailedWrite_whenNextWrite_thenSequenceNumberIsNotConsumed() throws {
@@ -964,15 +966,15 @@ class LocalWriteTests: XCTestCase {
         XCTAssertEqual(Set(try queueEntries().compactMap { $0["recordId"] as? String }), [tree.b, tree.d])
     }
 
-    func test_givenUnsentRecordWithoutDescendants_whenDeleteLocal_thenFlaggedAndDeleteQueuedAndSecondDeleteFails() throws {
+    func test_givenUnsentRecordWithoutDescendants_whenDeleteLocal_thenRowAndEntriesGoNoDeleteQueuedAndSecondDeleteFails() throws {
         let accountId = try newAccountId()
 
         let returned = try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: accountId)
 
-        assertFlags(returned, created: true, updated: false, deleted: true)
-        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["CREATE", "DELETE"])
-        XCTAssertNotNil(try row(LocalWriteTests.accounts, accountId))
-        try assertFails(code: .recordAlreadyDeleted) { try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: accountId) }
+        assertFlags(returned, created: true, updated: false, deleted: false)
+        XCTAssertNil(try row(LocalWriteTests.accounts, accountId))
+        XCTAssertEqual(try queueEntries().count, 0)
+        try assertFails(code: .recordNotFound) { try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: accountId) }
     }
 
     func test_givenUnsentMiddleNode_whenDeleteLocal_thenItsSubtreeGoesAndTheRestStays() throws {

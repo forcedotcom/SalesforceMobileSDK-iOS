@@ -230,6 +230,18 @@ class QueueSyncUpTests: XCTestCase {
         return try XCTUnwrap(store.upsert(entries: [record], forSoupNamed: soupName).first as? [String: Any])
     }
 
+    /// Writes what `deleteLocal` wrote before an unsent record was removed at write time: the row flagged deleted
+    /// and a DELETE entry. Such entries still exist after an upgrade and the replay-time local-id DELETE rule
+    /// still has to handle them.
+    private func queueLegacyDelete(_ soupName: String, id: String) throws {
+        var row = try XCTUnwrap(try record(soupName, id))
+        row[kSyncTargetLocallyDeleted] = true
+        _ = store.upsert(entries: [row], forSoupNamed: soupName)
+        let next = (try queueEntries().compactMap { $0["sequence"] as? Int }.max() ?? 0) + 1
+        let type = (row["attributes"] as? [String: Any])?["type"] as? String
+        _ = store.upsert(entries: [SyncQueue.buildEntry(sequence: next, soupName: soupName, recordId: id, sobjectType: type, kind: .delete, changes: nil)], forSoupNamed: SyncQueue.soupName)
+    }
+
     private func newAccount(_ name: String, extra: [String: Any] = [:]) -> [String: Any] {
         var record: [String: Any] = ["attributes": ["type": "Account"], "Name": name]
         record.merge(extra) { _, new in new }
@@ -492,7 +504,7 @@ class QueueSyncUpTests: XCTestCase {
 
     func test_givenUpsertAnswers204AndUnresolvedIdWithQueuedDelete_whenSynced_thenDeleteIntentSurvives() throws {
         let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localId)
         RecordingQueueTarget.upsertCreates = false
         RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
 
@@ -505,7 +517,7 @@ class QueueSyncUpTests: XCTestCase {
 
     func test_givenAcceptedUnresolvedUpsertThenRejectedOnNextRun_whenSynced_thenDeleteIntentStillSurvives() throws {
         let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localId)
         RecordingQueueTarget.upsertCreates = false
         RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
         XCTAssertEqual(try runQueueSync(target: upsertTarget()).status, .failed)
@@ -522,7 +534,7 @@ class QueueSyncUpTests: XCTestCase {
 
     private func assertAcceptedSurvivesNextRejection(lookup: [String: Any]) throws {
         let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localId)
         RecordingQueueTarget.upsertCreates = false
         RecordingQueueTarget.lookupResponder = { _ in .success(lookup) }
         XCTAssertEqual(try runQueueSync(target: upsertTarget()).status, .failed)
@@ -579,7 +591,7 @@ class QueueSyncUpTests: XCTestCase {
         let aSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "acc3", changes: ["Name": "u"])
         let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1", "ParentId": "acc1"])
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localId)
         var create = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == localId && $0["kind"] as? String == "CREATE" })
         create[SyncQueue.acceptedUnresolvedField] = true
         _ = try store.upsert(entries: [create], forSoupNamed: SyncQueue.soupName)
@@ -767,7 +779,7 @@ class QueueSyncUpTests: XCTestCase {
 
     func test_givenCreateThenDelete_whenSynced_thenStaysDeletedFlaggedUntilDeleteReplays() throws {
         let localId = try createAccount("acme")
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localId)
         let snapshots = recordFlagsAtEachCall()
 
         _ = try runQueueSync()
@@ -807,7 +819,7 @@ class QueueSyncUpTests: XCTestCase {
         let localId = try createAccount("acme")
         try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: localId, changes: ["Phone": "1"])
         let other = try createAccount("other")
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localId)
         RecordingQueueTarget.responder = { call in
             call.fields["Name"] as? String == "acme" ? .failure(self.restError(400)) : .success(nil)
         }
@@ -1566,7 +1578,7 @@ class QueueSyncUpTests: XCTestCase {
 
     func test_givenCreateThenDeleteOfSameRecord_whenSynced_thenDeleteUsesServerIdAndRecordRemoved() throws {
         let localAccount = try createAccount("acme")
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localAccount)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localAccount)
 
         let sync = try runQueueSync()
 
@@ -1595,7 +1607,7 @@ class QueueSyncUpTests: XCTestCase {
 
     func test_givenDeleteOfRecordWhoseCreateFailed_whenSynced_thenNoServerCallAndRecordRemoved() throws {
         let localAccount = try createAccount("acme")
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localAccount)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localAccount)
         RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
 
         let sync = try runQueueSync()
@@ -1879,7 +1891,7 @@ class QueueSyncUpTests: XCTestCase {
     func test_givenMoreThanOnePageOfParkedEdits_whenLocalIdRecordDeleted_thenNoEntryLeftBehind() throws {
         QueueSyncUpTask.queuePageSize = 3
         let localAccount = try createAccount("acme")
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localAccount)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localAccount)
         let extra = (0..<10).map { i -> [String: Any] in
             var entry = SyncQueue.buildEntry(sequence: 1000 + i, soupName: QueueSyncUpTests.accounts, recordId: localAccount, sobjectType: "Account", kind: .update, changes: ["Name": "n\(i)"])
             entry[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue
@@ -3257,7 +3269,7 @@ class QueueSyncUpTests: XCTestCase {
 
     func test_givenUpsertAcceptedWithUnresolvedIdAtMaxAttemptsOne_whenDeleteOfItsLocalIdQueued_thenDeleteParkedWithCreate() throws {
         let localId = try createAccount("acme", extra: ["ExtId__c": "ext-1"])
-        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        try queueLegacyDelete(QueueSyncUpTests.accounts, id: localId)
         RecordingQueueTarget.upsertCreates = false
         RecordingQueueTarget.lookupResponder = { _ in .failure(self.restError(404)) }
         let target = upsertTarget()
@@ -3311,14 +3323,25 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
         let before = RecordingQueueTarget.calls.count
         try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
-        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PENDING"])
+        XCTAssertEqual(try queueEntries().count, 0, "the parked create goes with the record at write time")
+        XCTAssertNil(try record(QueueSyncUpTests.accounts, localId))
 
         let sync = try runQueueSync()
 
         XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.count, before)
+    }
+
+    func test_givenUnsentRecord_whenDeleteLocalAndSynced_thenRowAndEntriesGoAndNothingSent() throws {
+        let localId = try createAccount("never")
+
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), [])
         XCTAssertEqual(try queueEntries().count, 0)
         XCTAssertNil(try record(QueueSyncUpTests.accounts, localId))
-        XCTAssertEqual(RecordingQueueTarget.calls.count, before)
     }
 
     func test_givenLocalIdDeleteEntryWithParkedCreate_whenSynced_thenNeverParkedRemovesRecordAndEntries() throws {
