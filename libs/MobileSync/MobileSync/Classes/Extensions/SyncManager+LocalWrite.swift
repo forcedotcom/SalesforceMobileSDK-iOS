@@ -297,7 +297,10 @@ extension SyncManager {
     /// descendants), is removed with them, locally, and nothing is queued: all the queue entries and all the rows of the record
     /// and of its descendants are deleted, in the same transaction, and no request is ever sent for them. A record is unsent when its
     /// id is a local id, it has a `CREATE` entry (pending or parked), and neither that entry nor the `CREATE` of a descendant was
-    /// accepted by the server without the record being identified (`acceptedUnresolved`). Only `parentRef` links count: an entry that
+    /// accepted by the server without the record being identified (`acceptedUnresolved`), and no `CREATE` of them is in flight (its request
+    /// is being sent by a running replay: the record is then flagged and a `DELETE` is queued as for any other record, the descendants stay
+    /// untouched, and the replay remaps that `DELETE` to the server id; the registration is in memory, so a process that dies between the
+    /// send and the answer loses it). Only `parentRef` links count: an entry that
     /// merely holds the id in a field is not removed. The record returned is the one stored before the removal.
     ///
     /// A record soup must use either this queue or flag-based sync up, never both: these calls set the dirty
@@ -326,7 +329,7 @@ extension SyncManager {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
             }
             let sobjectType = try Self.requiredSobjectType(of: record, id: id, soupName: soupName)
-            if try Self.cascadeDelete(transaction, soupName: soupName, id: id, idSoups: idSoups) {
+            if try Self.cascadeDelete(transaction, soupName: soupName, id: id, idSoups: idSoups, inFlight: QueueInFlightCreates.entryIds(store: ObjectIdentifier(store))) {
                 return record
             }
             record[kSyncTargetLocal] = true
@@ -436,7 +439,7 @@ extension SyncManager {
 
     /// Removes an unsent record and its descendants (see `deleteLocal`): returns false, having written nothing, when the record is not
     /// unsent, so that the caller flags it and queues its `DELETE`.
-    private static func cascadeDelete(_ transaction: SmartStore.Transaction, soupName: String, id: String, idSoups: [String]) throws -> Bool {
+    private static func cascadeDelete(_ transaction: SmartStore.Transaction, soupName: String, id: String, idSoups: [String], inFlight: Set<NSNumber>) throws -> Bool {
         guard SyncTarget.isLocalId(id) else { return false }
         let create = SyncQueue.Kind.create.rawValue
         let own = try queueRows(transaction, column: SyncQueue.recordIdField, values: [id])
@@ -466,7 +469,11 @@ extension SyncManager {
         for entry in try queueRows(transaction, column: SyncQueue.recordIdField, values: Array(members.keys)) {
             guard let recordId = entry[SyncQueue.recordIdField] as? String, entry[SyncQueue.soupNameField] as? String == members[recordId] else { return false }
             if entry[SyncQueue.kindField] as? String == create && isFlagSet(entry, SyncQueue.acceptedUnresolvedField) { return false }
-            if let entryId = entry[SmartStore.soupEntryId] as? NSNumber { entryIds.insert(entryId) }
+            if let entryId = entry[SmartStore.soupEntryId] as? NSNumber {
+                // The CREATE of the record or of a descendant is being sent: the completion needs its entry, the usual DELETE is queued
+                if entry[SyncQueue.kindField] as? String == create && inFlight.contains(entryId) { return false }
+                entryIds.insert(entryId)
+            }
         }
 
         // The rows: soups that no longer exist or no longer index Id are skipped; an id held by two soups is ambiguous

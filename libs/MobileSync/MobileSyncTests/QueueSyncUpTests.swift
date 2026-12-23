@@ -4738,6 +4738,117 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(RecordingQueueTarget.calls.count, before, "no request")
     }
 
+    // MARK: deleteLocal while the CREATE request is in flight
+
+    private var inFlightIds: Set<NSNumber> { return QueueInFlightCreates.entryIds(store: ObjectIdentifier(syncManager.store)) }
+
+    func test_givenCreateInFlight_whenDeleteLocalThenCreateSucceeds_thenDeleteQueuedRemappedAndReplayed() throws {
+        let localId = try createAccount("acme")
+        var returned: [String: Any]?
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.method == "POST" else { return }
+            XCTAssertEqual(inFlightIds.count, 1)
+            returned = try? syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(returned?[kSyncTargetLocallyDeleted] as? Bool, true, "the record is flagged, as before the cascade")
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account"], "the DELETE was appended after the run took its snapshot of the queue: the next run sends it")
+        let pending = try queueEntries()
+        XCTAssertEqual(pending.map { $0["kind"] as? String }, ["DELETE"])
+        XCTAssertEqual(pending.first?["recordId"] as? String, "srv_1", "the DELETE is remapped to the server id")
+        let row = try XCTUnwrap(try record(QueueSyncUpTests.accounts, "srv_1"))
+        XCTAssertEqual(flag(row, kSyncTargetLocallyDeleted), true)
+        XCTAssertTrue(inFlightIds.isEmpty)
+
+        XCTAssertEqual(try runQueueSync().status, .done)
+
+        XCTAssertEqual(labels(), ["POST Account", "DELETE Account/srv_1"])
+        XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).count, 0)
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenRootCreateInFlightWithChild_whenDeleteLocalOfRoot_thenFallbackAndChildUntouched() throws {
+        let account = try createAccount("acme")
+        let child = try createContact("child", parent: accountParent(account))
+        var childEntriesDuringCall = 0
+        var childRowDuringCall = false
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.method == "POST", call.objectType == "Account" else { return }
+            _ = try? syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: account)
+            childEntriesDuringCall = ((try? queueEntries()) ?? []).filter { $0["recordId"] as? String == child }.count
+            childRowDuringCall = ((try? contactRow("child")) ?? nil) != nil
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(childEntriesDuringCall, 1)
+        XCTAssertTrue(childRowDuringCall)
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "POST Contact"])
+        XCTAssertEqual(RecordingQueueTarget.calls[1].fields["AccountId"] as? String, "srv_1")
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["DELETE"], "the DELETE queued meanwhile waits for the next run")
+        XCTAssertEqual(try queueEntries().first?["recordId"] as? String, "srv_1")
+        XCTAssertNotNil(try record(QueueSyncUpTests.contacts, "srv_2"), "the child was sent and kept")
+
+        XCTAssertEqual(try runQueueSync().status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "POST Contact", "DELETE Account/srv_1"])
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenDescendantCreateInFlight_whenDeleteLocalOfItsUnsentRoot_thenWholeCallFallsBackWithoutPartialCascade() throws {
+        let account = try createAccount("acme")
+        let child = try createContact("child", parent: accountParent(account))
+        let grandchild = try createContact("grandchild", parent: contactParent(child))
+        let childEntry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == child }?["sequence"] as? Int)
+        // the registry as the replay leaves it while the request of the child is in flight
+        QueueInFlightCreates.register(NSNumber(value: childEntry), store: ObjectIdentifier(syncManager.store))
+        defer { QueueInFlightCreates.unregister(NSNumber(value: childEntry), store: ObjectIdentifier(syncManager.store)) }
+
+        let returned = try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: account)
+
+        XCTAssertEqual(returned[kSyncTargetLocallyDeleted] as? Bool, true)
+        XCTAssertEqual(try queueEntries().compactMap { $0["recordId"] as? String }, [account, child, grandchild, account])
+        XCTAssertEqual(try queueEntries().last?["kind"] as? String, "DELETE")
+        XCTAssertNotNil(try contactRow("child"))
+        XCTAssertNotNil(try contactRow("grandchild"))
+    }
+
+    func test_givenCreateInFlight_whenDeleteLocalOfAnotherUnsentRecord_thenItStillCascades() throws {
+        _ = try createAccount("first")
+        let other = try createAccount("second")
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.fields["Name"] as? String == "first" {
+                _ = try? syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: other)
+            }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account"], "the CREATE that never started was removed at write time")
+        XCTAssertEqual(try allRecords(QueueSyncUpTests.accounts).count, 1)
+        XCTAssertEqual(try queueEntries().count, 0)
+    }
+
+    func test_givenCreateRejectedOrFailing_whenSynced_thenInFlightRegistryClearedAfterEach() throws {
+        _ = try createAccount("rejected")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(400)) }
+        XCTAssertEqual(try runQueueSync().status, .done)
+        XCTAssertTrue(inFlightIds.isEmpty, "after a rejection")
+
+        _ = try createAccount("transport")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(503)) }
+        XCTAssertEqual(try runQueueSync().status, .failed)
+        XCTAssertTrue(inFlightIds.isEmpty, "after a transport error")
+
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        XCTAssertEqual(try runQueueSync().status, .done)
+        XCTAssertTrue(inFlightIds.isEmpty, "after a success")
+    }
+
     func test_givenNewParentAndUpdateOfAnExistingChildAndNewGrandchild_whenSynced_thenReplayedInSequenceOrder() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000009AAA", type: "Account")
         try seedServerRecord(QueueSyncUpTests.contacts, id: "003000000000009AAA", type: "Contact", fields: ["AccountId": "001000000000009AAA", "LastName": "old"])

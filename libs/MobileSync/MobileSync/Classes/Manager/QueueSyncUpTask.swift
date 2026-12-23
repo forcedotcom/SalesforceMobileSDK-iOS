@@ -577,15 +577,30 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private func send(_ entry: QueueEntry, next: Int) {
         guard let target = queueTarget else { return }
+        // A CREATE is registered as in flight before it is dispatched, and read again after that: a `deleteLocal` that committed before the
+        // registration removed the entry (nothing is sent), one that starts after it sees the registration (it queues a DELETE instead).
+        let storeKey = ObjectIdentifier(store)
+        let isCreate = entry.kind == .create
+        if isCreate {
+            QueueInFlightCreates.register(entry.entryId, store: storeKey)
+            if entryIsGone(entry) {
+                QueueInFlightCreates.unregister(entry.entryId, store: storeKey)
+                return replay(from: next)
+            }
+        }
+        let finished = { if isCreate { QueueInFlightCreates.unregister(entry.entryId, store: storeKey) } }
         target.sendRequest(syncManager, entry: entry, onComplete: { [self] response in
             serverWritten()
-            if handle(complete(entry, response: response), entry: entry) {
+            let proceed = handle(complete(entry, response: response), entry: entry)
+            finished()
+            if proceed {
                 replay(from: next)
             }
         }, onFail: { [self] error in
             if QueueSyncUpTarget.isTransportError(error) {
                 transportFailure(entry, error: error, message: "Server call failed for queue entry \(entry.sequence)",
                                  acceptedUnresolved: error.domain == QueueSyncUpTarget.unresolvedUpsertDomain)
+                finished()
             } else if entry.kind == .delete && QueueSyncUpTarget.isNotFound(error) {
                 // Already deleted on the server
                 if handle(complete(entry, response: nil), entry: entry) {
@@ -593,8 +608,10 @@ public class QueueSyncUpTask: SFSyncTask {
                 }
             } else if entry.kind == .update && QueueSyncUpTarget.isRecordGone(error) {
                 recordGone(entry, error: error, next: next)
-            } else if permanentFailure(entry, error: error) {
-                resolveRejectedUpsert(entry, next: next)
+            } else {
+                let proceed = permanentFailure(entry, error: error)
+                finished()
+                if proceed { resolveRejectedUpsert(entry, next: next) }
             }
         })
     }

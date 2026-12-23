@@ -517,3 +517,33 @@ public final class SyncQueue: NSObject {
         return NSDecimalNumber(decimal: decimal).compare(number) == .orderedSame
     }
 }
+
+/// The `CREATE` entries whose request is in flight, per store, in memory only (nothing is persisted). The replay registers an entry
+/// right before it dispatches its `CREATE` and unregisters it after the completion has been written (success, failure or error).
+/// `deleteLocal` reads it in its transaction: it does not remove an unsent record, or one of its descendants, whose `CREATE` is in
+/// flight, because the completion needs the entry to remap what was queued meanwhile. Not covered: a process that dies after the
+/// request was sent and before the answer was handled (the registry is lost, and so is the request outcome).
+enum QueueInFlightCreates {
+    private static let lock = NSLock()
+    private static var entries: [ObjectIdentifier: Set<NSNumber>] = [:]
+
+    static func register(_ entryId: NSNumber, store: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[store, default: []].insert(entryId)
+    }
+
+    static func unregister(_ entryId: NSNumber, store: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var set = entries[store] else { return }
+        set.remove(entryId)
+        entries[store] = set.isEmpty ? nil : set
+    }
+
+    static func entryIds(store: ObjectIdentifier) -> Set<NSNumber> {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[store] ?? []
+    }
+}
