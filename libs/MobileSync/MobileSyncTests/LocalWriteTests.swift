@@ -882,10 +882,23 @@ class LocalWriteTests: XCTestCase {
             try syncManager.createLocal(soupName: LocalWriteTests.contacts, record: contact("c", extra: ["Id": "001notlocal"]), parent: accountParent("local_missing"))
         }
         XCTAssertEqual(try queueEntries().count, 1)
+    }
+
+    func test_givenValidChildWithInvalidParent_whenCreateLocalFails_thenNoSequenceConsumed() throws {
+        let accountId = try newAccountId()
+        try seedServerAccount()
+        try syncManager.deleteLocal(soupName: LocalWriteTests.accounts, id: LocalWriteTests.serverAccountId)
         let parentSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
-        _ = try newContactId("ok", parent: accountParent(accountId))
+        let deleteSequence = try XCTUnwrap(try queueEntries().last?["sequence"] as? Int)
+        XCTAssertEqual(deleteSequence, parentSequence + 1)
+
+        try assertFails(code: .parentNotFound) { try syncManager.createLocal(soupName: LocalWriteTests.contacts, record: contact("c"), parent: accountParent("local_missing")) }
+        try assertFails(code: .parentDeleted) { try syncManager.createLocal(soupName: LocalWriteTests.contacts, record: contact("c"), parent: accountParent(LocalWriteTests.serverAccountId)) }
+        try assertFails(code: .referenceFieldConflict) { try syncManager.createLocal(soupName: LocalWriteTests.contacts, record: contact("c", extra: ["AccountId": "001other"]), parent: accountParent(accountId)) }
         XCTAssertEqual(try queueEntries().count, 2)
-        XCTAssertEqual(try queueEntries().last?["sequence"] as? Int, parentSequence + 1, "the rejected writes consumed no sequence number")
+
+        _ = try newContactId("ok", parent: accountParent(accountId))
+        XCTAssertEqual(try queueEntries().last?["sequence"] as? Int, deleteSequence + 1, "the rejected writes consumed no sequence number")
     }
 
     func test_givenQueueInsertFailing_whenCreateLocalWithParent_thenNoRecordIsSaved() throws {
