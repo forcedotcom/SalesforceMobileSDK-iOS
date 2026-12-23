@@ -59,6 +59,8 @@ public class QueueSyncUpTask: SFSyncTask {
     static var afterStartupSnapshot: (() -> Void)?
     /// Test hook: called when the lookup of an unresolved create fails and the conservative answer is used (it must not happen inside a transaction)
     static var onUnresolvedCreateLookupFailed: ((Error) -> Void)?
+    /// Test hook: called in `send` for a CREATE, before it is registered as in flight.
+    static var beforeCreateRegistered: ((QueueEntry) -> Void)?
     private let queueSync: SyncState
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
@@ -579,9 +581,15 @@ public class QueueSyncUpTask: SFSyncTask {
         guard let target = queueTarget else { return }
         // A CREATE is registered as in flight before it is dispatched, and read again after that: a `deleteLocal` that committed before the
         // registration removed the entry (nothing is sent), one that starts after it sees the registration (it queues a DELETE instead).
+        // Register and re-read are atomic against the transaction of `deleteLocal`: that transaction reads the registry inside itself, and the
+        // store runs its transactions one at a time on a serial queue. Either its read comes after the registration (it falls back to the
+        // DELETE), or it ran entirely before the registration, and then it committed before the re-read below, which starts after the
+        // registration (the entry is gone: nothing is sent). So the steps that precede `send` (conflict check, destination lookup) may
+        // take as long as they like. The re-read checks that the entry exists; an entry parked meanwhile is handled by those steps.
         let storeKey = ObjectIdentifier(store)
         let isCreate = entry.kind == .create
         if isCreate {
+            QueueSyncUpTask.beforeCreateRegistered?(entry)
             QueueInFlightCreates.register(entry.entryId, store: storeKey)
             if entryIsGone(entry) {
                 QueueInFlightCreates.unregister(entry.entryId, store: storeKey)

@@ -4816,6 +4816,22 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertNotNil(try contactRow("grandchild"))
     }
 
+    func test_givenDeleteLocalCommittingJustBeforeTheCreateIsRegistered_whenSynced_thenCreateNotSent() throws {
+        let localId = try createAccount("acme")
+        QueueSyncUpTask.beforeCreateRegistered = { [self] _ in
+            _ = try? syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: localId)
+        }
+        defer { QueueSyncUpTask.beforeCreateRegistered = nil }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), [], "the entry was removed before the registration: nothing is sent")
+        XCTAssertEqual(try queueEntries().count, 0)
+        XCTAssertNil(try record(QueueSyncUpTests.accounts, localId))
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
     func test_givenCreateInFlight_whenDeleteLocalOfAnotherUnsentRecord_thenItStillCascades() throws {
         _ = try createAccount("first")
         let other = try createAccount("second")
