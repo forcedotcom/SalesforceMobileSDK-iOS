@@ -614,15 +614,16 @@ The sync manager can record local changes in an ordered queue, one entry per cha
 | `acceptedUnresolved` | boolean | Set on a `CREATE` that the server accepted but whose record could not be identified. A later local-id `DELETE` of the record is deferred instead of dropped |
 | `localIdFields` | not indexed | Names of the `changes` fields of a `CREATE` whose local id was replaced by the server id of a record that a sync down saved in place of the local one |
 | `skipConflictCheck` | not indexed | Set by `retryParkedEntries` on the entries it was given: the replay sends them without the conflict check. Removed with the entry when it succeeds |
-| `parentRef` | string | Not written by the write API. If present, names a record the entry depends on |
+| `parentRef` | string | Written by `createLocal(soupName:record:parent:)` on the `CREATE` of a record written with a parent: the `Id` of the parent row (a local id until the parent's `CREATE` is replayed, then remapped to the server id; a server id for a parent already on the server). The replay orders, remaps and parks through it. `updateLocal` and `deleteLocal` never write it |
 | `impreciseFields` | not indexed | Names of `changes` fields whose `NSDecimalNumber` value the soup cannot keep exactly. The replay consults it for the external id field only |
 
 ### Local Write API
 
-Extension of `SyncManager` (`SFMobileSyncSyncManager`) in `Extensions/SyncManager+LocalWrite.swift`. All three calls are synchronous and run in one SmartStore transaction (`performTransaction`): the record write and the queue entry both happen or neither does.
+Extension of `SyncManager` (`SFMobileSyncSyncManager`) in `Extensions/SyncManager+LocalWrite.swift`. All the calls are synchronous and run in one SmartStore transaction (`performTransaction`): the record write and the queue entry both happen or neither does.
 
 ```swift
 func createLocal(soupName: String, record: [String: Any]) throws -> [String: Any]
+func createLocal(soupName: String, record: [String: Any], parent: LocalParent?) throws -> [String: Any]
 func updateLocal(soupName: String, id: String, changes: [String: Any]) throws -> [String: Any]
 func deleteLocal(soupName: String, id: String) throws -> [String: Any]
 ```
@@ -630,6 +631,7 @@ func deleteLocal(soupName: String, id: String) throws -> [String: Any]
 ```objc
 // Objective-C selectors
 - (NSDictionary *)createLocalInSoup:(NSString *)soupName record:(NSDictionary *)record error:(NSError **)error;
+- (NSDictionary *)createLocalInSoup:(NSString *)soupName record:(NSDictionary *)record parent:(nullable SFLocalParent *)parent error:(NSError **)error;
 - (NSDictionary *)updateLocalInSoup:(NSString *)soupName id:(NSString *)id changes:(NSDictionary *)changes error:(NSError **)error;
 - (NSDictionary *)deleteLocalInSoup:(NSString *)soupName id:(NSString *)id error:(NSError **)error;
 ```
@@ -640,6 +642,8 @@ func deleteLocal(soupName: String, id: String) throws -> [String: Any]
 | `updateLocal` | `changes` merged into the stored record | `__local__` and `__locally_updated__` true; `__locally_created__` is kept | `UPDATE`, `changes` = the given fields only |
 | `deleteLocal` | Kept in its soup (soft delete) | `__local__` and `__locally_deleted__` true | `DELETE`, no `changes` |
 
+An *unsent* record that has descendants is the exception for `deleteLocal`: see "Parent links" below.
+
 Rules:
 - The soup must exist and have an index on `Id`. The dirty-record query of a sync down reads the `__local__` index (the flag-based sync up reads the four flags: `__local__`, `__locally_created__`, `__locally_updated__`, `__locally_deleted__`), so index them as **string** indexes in the record soup, as in all MobileSync soups (the queue-based sync up does not read them). The write API stores the flags as booleans and does not check their indexes. Index them as strings or leave them unindexed; an integer index is not supported.
 - `createLocal` needs the object type in `attributes.type`. It rejects a record with an `Id` that is not a local id, with an `Id` that already exists, with a `_soup*` key, or with values that cannot be serialized to JSON. The dictionary passed in is not modified.
@@ -648,6 +652,17 @@ Rules:
 - A record soup must use either the queue or flag-based sync up, never both. The write API sets the same dirty flags that flag-based sync-up targets read, and `QueueSyncUpTarget` (below) replays the queue and ignores the flags, so mixing them on one soup gives inconsistent results (unsupported).
 - `__display__` is neither written nor refreshed.
 - The calls do not check whether the sync manager is stopped (they are local writes, not syncs). They block while holding the store, so do not use them from the main thread for large volumes.
+
+#### Parent links
+
+`createLocal(soupName:record:parent:)` writes a record that belongs to another record created or held locally, so that a tree (an account, its contacts, their cases...) can be written offline in separate calls. `LocalParent` (`SFLocalParent` in Objective-C) has three non-optional strings: `soupName` (the soup that holds the parent row, which may differ from the soup of the child), `id` (the `Id` of the parent row: a local id or a server id) and `referenceField` (the field of the record that points to the parent, e.g. `AccountId`). With `parent` nil the call is the same as `createLocal(soupName:record:)`; both Objective-C selectors exist.
+
+- The row and the `CREATE` entry hold `referenceField = parent.id` (set when the record has no value or null; kept when it already equals `parent.id`; any other value fails with 920). The entry gets `parentRef` = the `Id` of the parent row, as stored (a 15- or 18-character id is never normalized). The dictionary passed in is not modified.
+- Validation, after the usual `createLocal` checks and before anything is written: the parent soup exists and indexes `Id` (905 / 906); `referenceField` is a non-empty top-level field that is not an internal field (`Id`, `attributes`, `__display__`, the dirty flags, `__last_error__`, `__sync_id__`, `_soup*`) and not `LastModifiedDate` (916; a target's custom modification date field cannot be detected: do not use it); the parent row exists in the parent soup (917), and a parent with a local id also has a `CREATE` entry for it (917); the parent row is not flagged deleted (918); the record is not its own parent (919).
+- Replay: entries replay in `sequence` order, and a child written after its parent always replays after it, at any depth. When the parent `CREATE` succeeds, `parentRef` and the `changes` reference of the children, and the lookup field of the child rows, are rewritten from the local id to the server id before a child is sent. When an entry is parked (permanent error, `maxAttempts`), all its dependants are parked with it, through `parentRef`, through the same record and through the references in `changes`, at any depth, with the exceptions of Dependants below (for example a `DELETE` of a local id is never parked). `retryParkedEntries` of the root puts the whole tree back; `discardParkedEntries` of the root removes the tree and deletes its rows.
+- Reparenting an existing record and removing the link on update are not supported: `updateLocal` and `deleteLocal` never write `parentRef`.
+
+**Deleting an unsent parent.** `deleteLocal` of a record that is *unsent* (its id is a local id, it has a `CREATE` entry, pending or parked, and neither that entry nor the `CREATE` of a descendant is `acceptedUnresolved`) **and has at least one descendant** does not flag the record or queue a `DELETE`. In the same transaction, with no request: the record and all its descendants (the records whose `CREATE` has the id of the record as `parentRef`, recursively, found from the entries, so they may be in other soups) are deleted from their soups (soups that no longer exist or no longer index `Id` are skipped), and all their queue entries (any kind, any status) are removed. The call returns the record as stored before the removal. If a write fails nothing changes. The existing checks run first (record exists, not already deleted, has an object type). Falls back to the usual flag and `DELETE` when the record or a descendant has an `acceptedUnresolved` `CREATE`, or when the local id of the record or a descendant is held by rows or entries of more than one soup. A record without descendants, a record with a server id, and a record without a `CREATE` entry keep the usual behavior (a parent that was already sent is a normal `DELETE`: the children written before the send keep their `parentRef` with the server id, and the server decides). Only `parentRef` links count: an `UPDATE`, or a `CREATE` that merely holds the deleted id in a field, stays queued with an id that no longer exists; the server rejects it and it is parked. Writing a new child under a parent that is flagged deleted fails (918).
 
 Errors are `NSError`s in `kSFMobileSyncErrorDomain`, with a localized description. Nothing is written when a call fails.
 
@@ -664,6 +679,11 @@ Errors are `NSError`s in `kSFMobileSyncErrorDomain`, with a localized descriptio
 | 913 | Invalid `changes`: empty, internal field, `LastModifiedDate`, or not serializable to JSON |
 | 914 | Store failure (the write did not produce a record) |
 | 915 | `retryParkedEntries` / `discardParkedEntries`: a sequence does not exist or is not `PARKED` |
+| 916 | `createLocal` with a parent: invalid `referenceField` (empty, internal field, `_soup*`, nested path, or `LastModifiedDate`) |
+| 917 | `createLocal` with a parent: the parent row does not exist in the parent soup, or a local parent has no `CREATE` entry |
+| 918 | `createLocal` with a parent: the parent row is flagged deleted |
+| 919 | `createLocal` with a parent: the record is its own parent (its `Id` is the parent id) |
+| 920 | `createLocal` with a parent: `referenceField` already holds a value other than the parent id |
 
 Other failures (for example a SmartStore error that makes the transaction fail) are returned as the underlying `NSError`.
 
@@ -835,10 +855,12 @@ iOS details:
 - Field names containing `.` are treated as JSON paths by the request builder.
 - A plain `CREATE` or a 404 re-create is a `POST`: if the server commits it but the answer or the local commit is lost, a retry creates a second record. Set `externalIdFieldName` to a **Unique** External Id field with a stable value to make the CREATE an upsert.
 - Ghost cleanup removes only clean records, so it can leave an entry for a record it deleted. That entry is parked later as "record missing".
-- Not covered yet: parent/children trees (`parentRef`), per-field conflict resolution (the conflict check compares the record's modification date), batching, coalescing, and Cordova / React Native bridges.
+- Not covered yet: reparenting, per-field conflict resolution (the conflict check compares the record's modification date), batching, coalescing, and Cordova / React Native bridges.
 
 - **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
 - **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run, unless a sync down with a custom `idFieldName` replaced the local row by that key: the replaced row's entries are then dropped, and the entries that referred to the local id are rewritten to the server id. A queued `CREATE` whose external id field held the replaced local id stays a plain create (the fields that held the local id are recorded in the entry, so a create that only referenced the local id in a lookup field is still sent as an upsert if it has an external id).
+- **Cascade delete race:** the write API does not take the replay lock. If `deleteLocal` removes the tree of an unsent parent while the replay has a request of one of its descendants in flight, the server may hold an orphan record, and the completion finds no entry to remap (it is skipped, as for any entry dropped while in flight).
+- **Cascade and references that are not `parentRef`:** the entries that only hold the id of a cascaded record in `changes` stay queued (see "Parent links"). Reusing a cascaded local id while such a reference is still queued can remap that reference to the new record.
 - **Sync down on a custom id key replacing a local create:** when an `OVERWRITE` sync down replaces the row of a create that was not sent (matched on its id field), the entries of that record are dropped and the references to its local id (`parentRef`, top-level `changes` values) of the other entries are rewritten to the id of the saved record.
 - **Entry dropped while in flight:** when a sync down drops an entry while its request is in flight, nothing is recorded for it (no `attempts`, `lastError` or parking, and a create's response does not touch the row that the sync down saved). The replay goes on after a record-level or permanent answer only; a transport error (such as a 503) still fails the run, as for any entry.
 - **Re-create guards:** see the rules of the 404 re-create above. A `DELETE` whose entry was dropped by a sync down while it was in flight removes nothing when it succeeds (what is queued then is newer). If a sync down dropped the entry while its re-create `POST` was in flight, the saved row and the edits queued since are left as they are (they are not moved to the new id), and the posted record is orphaned on the server (a known limitation). With `LEAVE_IF_CHANGED`, a record addressed by `_soupEntryId` is skipped when the row it replaces is dirty, whatever its incoming `Id`. `SyncQueue.dropEntries` matches entries of any kind by record id, so a custom-key sync down can drop the unsent `CREATE` of the row it replaces. A sync down save addressed by `_soupEntryId` drops the entries of the row that it replaces, whatever the incoming `Id`.
