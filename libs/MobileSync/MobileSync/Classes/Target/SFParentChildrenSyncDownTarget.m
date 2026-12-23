@@ -215,6 +215,18 @@
     return maxTimeStamp;
 }
 
+// A re-sync fetches a tree only if the parent and each returned child are newer than the time stamp: the tree is held by its earliest member
+- (long long)getEarliestModificationTimeStampOfSkipped:(NSDictionary *)tree {
+    long long earliest = [super getLatestModificationTimeStamp:@[tree]];
+    if (earliest < 0) return -1;
+    for (NSDictionary *child in tree[self.childrenInfo.sobjectTypePlural] ?: @[]) {
+        long long childTimeStamp = [super getLatestModificationTimeStamp:@[child] modificationDateFieldName:self.childrenInfo.modificationDateFieldName];
+        if (childTimeStamp < 0) return -1;
+        earliest = MIN(earliest, childTimeStamp);
+    }
+    return earliest;
+}
+
 - (void)cleanAndSaveRecordsToLocalStore:(SFMobileSyncSyncManager *)syncManager soupName:(NSString *)soupName records:(NSArray *)records syncId:(NSNumber *)syncId {
     // NB: method is called during sync down so for this target records contain parent and children
 
