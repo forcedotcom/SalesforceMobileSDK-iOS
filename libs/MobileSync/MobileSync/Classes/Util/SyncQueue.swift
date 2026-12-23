@@ -51,7 +51,8 @@ public final class SyncQueue: NSObject {
     static let statusField = "status"
     static let lastErrorField = "lastError"
     static let attemptsField = "attempts"
-    /// Reserved for parent / child records, never written yet.
+    /// The `Id` of the record that a CREATE depends on: written by `createLocal(soupName:record:parent:)` (a local id until the parent
+    /// create is replayed, a server id for a parent already on the server); the replay remaps it and parks the entry with its parent.
     static let parentRefField = "parentRef"
     /// Names of the `changes` fields whose `NSDecimalNumber` value is not what the soup holds (persistence goes through
     /// JSON and doubles). Written at write time, when the exact value is still known; the replay consults it only for the
@@ -480,8 +481,8 @@ public final class SyncQueue: NSObject {
         }
     }
 
-    /// Builds a pending queue entry.
-    static func buildEntry(sequence: Int, soupName: String, recordId: String, sobjectType: String?, kind: Kind, changes: [String: Any]?) -> [String: Any] {
+    /// Builds a pending queue entry. `parentRef` is set on the CREATE of a record written with a parent.
+    static func buildEntry(sequence: Int, soupName: String, recordId: String, sobjectType: String?, kind: Kind, changes: [String: Any]?, parentRef: String? = nil) -> [String: Any] {
         var entry: [String: Any] = [
             sequenceField: sequence,
             soupNameField: soupName,
@@ -492,6 +493,9 @@ public final class SyncQueue: NSObject {
         ]
         if let sobjectType = sobjectType {
             entry[sobjectTypeField] = sobjectType
+        }
+        if let parentRef = parentRef {
+            entry[parentRefField] = parentRef
         }
         if let changes = changes {
             entry[changesField] = changes

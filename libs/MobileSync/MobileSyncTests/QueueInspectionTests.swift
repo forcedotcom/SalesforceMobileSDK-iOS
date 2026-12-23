@@ -970,6 +970,157 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertEqual(try snapshot(), before, "the retry is all or nothing")
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED", "PARKED"])
     }
+
+    // MARK: parent links: parking, retry and discard over a parentRef tree
+
+    private func newAccount(_ name: String) throws -> String {
+        let saved = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": name])
+        return try XCTUnwrap(saved["Id"] as? String)
+    }
+
+    private func newContact(_ name: String, parent: LocalParent) throws -> String {
+        let saved = try syncManager.createLocal(soupName: Self.contacts, record: ["attributes": ["type": "Contact"], "Name": name], parent: parent)
+        return try XCTUnwrap(saved["Id"] as? String)
+    }
+
+    private func underAccount(_ id: String) -> LocalParent { return LocalParent(soupName: Self.accounts, id: id, referenceField: "AccountId") }
+    private func underContact(_ id: String) -> LocalParent { return LocalParent(soupName: Self.contacts, id: id, referenceField: "ReportsToId") }
+
+    /// Rejects (400) the POST of the record with this name.
+    private func reject(posts names: [String]) {
+        RecordingQueueTarget.responder = { call in
+            (call.method == "POST" && names.contains(call.fields["Name"] as? String ?? "")) ? .failure(self.restError(400, ["error": "bad"])) : .success(nil)
+        }
+    }
+
+    /// A (account) with C (contact) and G (contact under C), an UPDATE of C, and an unrelated account U.
+    private func tree() throws -> (a: String, c: String, g: String, u: String) {
+        let a = try newAccount("A")
+        let c = try newContact("C", parent: underAccount(a))
+        let g = try newContact("G", parent: underContact(c))
+        try syncManager.updateLocal(soupName: Self.contacts, id: c, changes: ["Phone": "1"])
+        let u = try newAccount("U")
+        return (a, c, g, u)
+    }
+
+    func test_givenParentCreateRejected_whenSynced_thenWholeTreeParkedNoneSentAndUnrelatedSent() throws {
+        let t = try tree()
+        reject(posts: ["A"])
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "POST Account"], "only A (rejected) and U")
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.compactMap { $0["recordId"] as? String }, [t.a, t.c, t.g, t.c])
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED", "PARKED", "PARKED"])
+        XCTAssertNotNil(entries[0]["lastError"], "the root carries the error")
+        for dependant in entries.dropFirst() {
+            XCTAssertNil(dependant["lastError"])
+            XCTAssertEqual(dependant["attempts"] as? Int, 0)
+        }
+    }
+
+    func test_givenChildCreateRejected_whenSynced_thenGrandchildParkedAndParentSent() throws {
+        let t = try tree()
+        reject(posts: ["C"])
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "POST Contact", "POST Account"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.compactMap { $0["recordId"] as? String }, [t.c, t.g, t.c])
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED", "PARKED"])
+        XCTAssertNil(try queueEntries().first { $0["recordId"] as? String == t.a })
+    }
+
+    func test_givenParkedUpdateOfServerParent_whenSynced_thenChildrenCreatedUnderItAndTheirDescendantsParked() throws {
+        try seedServerRecord(Self.accounts, id: "001000000000001AAA", type: "Account", fields: ["Name": "s"])
+        try syncManager.updateLocal(soupName: Self.accounts, id: "001000000000001AAA", changes: ["Name": "edited"])
+        let c = try newContact("C", parent: underAccount("001000000000001AAA"))
+        let g = try newContact("G", parent: underContact(c))
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Account/001000000000001AAA"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.compactMap { $0["recordId"] as? String }, ["001000000000001AAA", c, g])
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED", "PARKED"])
+    }
+
+    func test_givenParentParkedByAnEarlierRun_whenDescendantWrittenAndSyncedLater_thenStillHeldBack() throws {
+        let a = try newAccount("A")
+        let c = try newContact("C", parent: underAccount(a))
+        reject(posts: ["A"])
+        try runQueueSync()
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+        let g = try newContact("G", parent: underContact(c))
+        let callsBefore = RecordingQueueTarget.calls.count
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.count, callsBefore, "nothing is sent")
+        XCTAssertEqual(try queueEntries().compactMap { $0["recordId"] as? String }, [a, c, g])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED", "PARKED"])
+    }
+
+    func test_givenDependantWhoseOnlyReferenceToTheBlockedParentIsParentRef_whenSynced_thenParkedAndNotSent() throws {
+        let a = try newAccount("A")
+        let c = try newContact("C", parent: underAccount(a))
+        // the create no longer holds the parent id: only parentRef links it
+        var entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == c })
+        var changes = try XCTUnwrap(entry["changes"] as? [String: Any])
+        changes["AccountId"] = nil
+        entry["changes"] = changes
+        _ = try store.upsert(entries: [entry], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
+        var row = try XCTUnwrap(try record(Self.contacts, c))
+        row["AccountId"] = nil
+        _ = try store.upsert(entries: [row], forSoupNamed: Self.contacts, withExternalIdPath: SmartStore.soupEntryId)
+        reject(posts: ["A"])
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account"])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PARKED"])
+    }
+
+    func test_givenParkedTree_whenRootRetried_thenWholeTreePendingAndSentInOrder() throws {
+        let t = try tree()
+        reject(posts: ["A"])
+        try runQueueSync()
+        let rootSequence = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == t.a }?["sequence"] as? Int)
+
+        try syncManager.retryParkedEntries([NSNumber(value: rootSequence)])
+
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING", "PENDING", "PENDING"])
+        RecordingQueueTarget.responder = { _ in .success(nil) }
+        let callsBefore = RecordingQueueTarget.calls.count
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.dropFirst(callsBefore).map { $0.label }, ["POST Account", "POST Contact", "POST Contact", "PATCH Contact/srv_3"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenParkedTree_whenRootDiscarded_thenTreeRemovedRowsRevertedAndUnrelatedKept() throws {
+        let t = try tree()
+        reject(posts: ["A"])
+        try runQueueSync()
+        let rootSequence = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == t.a }?["sequence"] as? Int)
+
+        try syncManager.discardParkedEntries([NSNumber(value: rootSequence)])
+
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertNil(try record(Self.accounts, t.a))
+        XCTAssertNil(try record(Self.contacts, t.c))
+        XCTAssertNil(try record(Self.contacts, t.g))
+    }
 }
 
 /// Network-free tests of the `type: "queue"` target of the JSON sync config (`usersyncs.json` of the test app).

@@ -4605,6 +4605,132 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(second.status, .failed)
         XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
     }
+
+    // MARK: parent links: replay of parentRef trees
+
+    private func createContact(_ name: String, parent: LocalParent) throws -> String {
+        let saved = try syncManager.createLocal(soupName: QueueSyncUpTests.contacts, record: newContact(name), parent: parent)
+        return try XCTUnwrap(saved["Id"] as? String)
+    }
+
+    private func accountParent(_ id: String) -> LocalParent {
+        return LocalParent(soupName: QueueSyncUpTests.accounts, id: id, referenceField: "AccountId")
+    }
+
+    private func contactParent(_ id: String) -> LocalParent {
+        return LocalParent(soupName: QueueSyncUpTests.contacts, id: id, referenceField: "ReportsToId")
+    }
+
+    func test_givenParentChildAndGrandchildWrittenInSeparateCalls_whenSynced_thenReplayedInOrderWithEachReferenceRemappedBeforeTheDependantIsSent() throws {
+        let account = try createAccount("acme")
+        let child = try createContact("child", parent: accountParent(account))
+        let grandchild = try createContact("grandchild", parent: contactParent(child))
+        var seen: [(parentRef: String?, reference: Any?, row: Any?)] = []
+        RecordingQueueTarget.onCall = { [self] call in
+            guard call.objectType == "Contact" else { return }
+            let name = call.fields["LastName"] as? String
+            let entry = try? queueEntries().first { ($0["changes"] as? [String: Any])?["LastName"] as? String == name }
+            let row = try? contactRow(name ?? "")
+            seen.append((entry?["parentRef"] as? String, (entry?["changes"] as? [String: Any])?["AccountId"] ?? (entry?["changes"] as? [String: Any])?["ReportsToId"],
+                         row?["AccountId"] ?? row?["ReportsToId"]))
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "POST Contact", "POST Contact"])
+        XCTAssertEqual(RecordingQueueTarget.calls[1].fields["AccountId"] as? String, "srv_1")
+        XCTAssertEqual(RecordingQueueTarget.calls[2].fields["ReportsToId"] as? String, "srv_2")
+        XCTAssertEqual(seen.map { $0.parentRef }, ["srv_1", "srv_2"], "the entry of the dependant holds the server id when it is sent")
+        XCTAssertEqual(seen.map { $0.reference as? String }, ["srv_1", "srv_2"])
+        XCTAssertEqual(seen.map { $0.row as? String }, ["srv_1", "srv_2"], "and so does its row")
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertNil(try record(QueueSyncUpTests.accounts, account))
+        _ = grandchild
+    }
+
+    func test_givenServerIdsOf15And18Characters_whenTreeSynced_thenReferencesAreRemappedToTheReturnedIds() throws {
+        let account = try createAccount("acme")
+        let child = try createContact("child", parent: accountParent(account))
+        _ = try createContact("grandchild", parent: contactParent(child))
+        RecordingQueueTarget.responder = { call in
+            switch call.fields["LastName"] as? String {
+            case nil: return .success(["id": "001000000000001", "success": true])
+            case "child": return .success(["id": "003000000000002AAA", "success": true])
+            default: return .success(["id": "003000000000003AAA", "success": true])
+            }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls[1].fields["AccountId"] as? String, "001000000000001")
+        XCTAssertEqual(RecordingQueueTarget.calls[2].fields["ReportsToId"] as? String, "003000000000002AAA")
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertEqual(try allRecords(QueueSyncUpTests.contacts).compactMap { $0["Id"] as? String }.sorted(), ["003000000000002AAA", "003000000000003AAA"])
+    }
+
+    func test_givenUpdatedServerParentWithNewChildAndGrandchildAndAChildUpdate_whenSynced_thenReplayedInSequenceOrder() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000001AAA", type: "Account", fields: ["Name": "server"])
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001000000000001AAA", changes: ["Name": "edited"])
+        let child = try createContact("child", parent: accountParent("001000000000001AAA"))
+        _ = try createContact("grandchild", parent: contactParent(child))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: child, changes: ["Phone": "1"])
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["PATCH Account/001000000000001AAA", "POST Contact", "POST Contact", "PATCH Contact/srv_1"])
+        XCTAssertEqual(RecordingQueueTarget.calls[1].fields["AccountId"] as? String, "001000000000001AAA")
+        XCTAssertEqual(RecordingQueueTarget.calls[2].fields["ReportsToId"] as? String, "srv_1")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenNewParentAndUpdateOfAnExistingChildAndNewGrandchild_whenSynced_thenReplayedInSequenceOrder() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000009AAA", type: "Account")
+        try seedServerRecord(QueueSyncUpTests.contacts, id: "003000000000009AAA", type: "Contact", fields: ["AccountId": "001000000000009AAA", "LastName": "old"])
+        let account = try createAccount("acme")
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.contacts, id: "003000000000009AAA", changes: ["Phone": "2"])
+        let child = try createContact("child", parent: accountParent(account))
+        _ = try createContact("grandchild", parent: contactParent(child))
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Account", "PATCH Contact/003000000000009AAA", "POST Contact", "POST Contact"])
+        XCTAssertEqual(RecordingQueueTarget.calls[2].fields["AccountId"] as? String, "srv_1")
+        XCTAssertEqual(RecordingQueueTarget.calls[3].fields["ReportsToId"] as? String, "srv_2")
+    }
+
+    func test_givenParentAcceptedWithoutIdInARealReplay_whenParentDeleted_thenDeleteQueuedAndChildrenKept() throws {
+        let account = try createAccount("acme")
+        let child = try createContact("child", parent: accountParent(account))
+        RecordingQueueTarget.responder = { call in call.objectType == "Account" ? .success([:]) : .success(nil) }
+        let sync = try runQueueSync()
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().first?[SyncQueue.acceptedUnresolvedField] as? Bool, true)
+
+        let returned = try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: account)
+
+        XCTAssertEqual(flag(returned, kSyncTargetLocallyDeleted), true)
+        XCTAssertEqual(try queueEntries().compactMap { $0["recordId"] as? String }, [account, child, account])
+        XCTAssertEqual(try queueEntries().last?["kind"] as? String, "DELETE")
+        XCTAssertNotNil(try record(QueueSyncUpTests.contacts, child))
+    }
+
+    func test_givenCascadedTree_whenSynced_thenNothingIsSent() throws {
+        let account = try createAccount("acme")
+        let child = try createContact("child", parent: accountParent(account))
+        _ = try createContact("grandchild", parent: contactParent(child))
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: account)
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertTrue(RecordingQueueTarget.calls.isEmpty)
+        XCTAssertTrue(try allRecords(QueueSyncUpTests.accounts).isEmpty)
+        XCTAssertTrue(try allRecords(QueueSyncUpTests.contacts).isEmpty)
+    }
 }
 
 
