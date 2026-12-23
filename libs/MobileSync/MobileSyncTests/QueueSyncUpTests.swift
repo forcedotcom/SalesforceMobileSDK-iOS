@@ -4832,6 +4832,23 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertTrue(inFlightIds.isEmpty)
     }
 
+    func test_givenFailingReplay_whenTerminalStatusPublished_thenCreateAlreadyUnregistered() throws {
+        _ = try createAccount("acme")
+        RecordingQueueTarget.responder = { _ in .failure(self.restError(503)) }
+        let expectation = self.expectation(description: "failed")
+        var seenAtTerminal: Set<NSNumber>?
+        let options = SyncOptions.newSyncOptions(forSyncUp: [], mergeMode: .overwrite)
+        _ = try syncManager.syncUp(target: RecordingQueueTarget(), options: options, soupName: SyncQueue.soupName, syncName: nil) { [self] sync in
+            if sync.status == .failed && seenAtTerminal == nil {
+                seenAtTerminal = inFlightIds
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 30)
+
+        XCTAssertEqual(seenAtTerminal, [], "the registration is gone before the status is published and the next replay can start")
+    }
+
     func test_givenCreateInFlight_whenDeleteLocalOfAnotherUnsentRecord_thenItStillCascades() throws {
         _ = try createAccount("first")
         let other = try createAccount("second")

@@ -133,6 +133,14 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// Terminal status (done, failed, stopped): the next queue replay of the store can start.
     public override func updateSync(_ sync: SyncState, countSynched: UInt) {
+        // Before the terminal status is published and the gate released: the next replay may register the same CREATE at once, and the
+        // registrations of this one must not outlive it (whatever path ended it: failure handler, early return, stop)
+        switch sync.status {
+        case .done, .failed, .stopped:
+            unregisterAllCreates()
+        default:
+            break
+        }
         super.updateSync(sync, countSynched: countSynched)
         switch sync.status {
         case .done, .failed, .stopped:
@@ -142,6 +150,33 @@ public class QueueSyncUpTask: SFSyncTask {
         default:
             break
         }
+    }
+
+    /// The CREATE entries that this task registered as in flight (see `QueueInFlightCreates`) and has not unregistered yet
+    private let registeredLock = NSLock()
+    private var registeredCreates = Set<NSNumber>()
+
+    private func registerCreate(_ entryId: NSNumber) {
+        registeredLock.lock()
+        registeredCreates.insert(entryId)
+        registeredLock.unlock()
+        QueueInFlightCreates.register(entryId, store: ObjectIdentifier(store))
+    }
+
+    /// Only what this task registered: a late callback of a finished replay cannot clear the registration of the next one.
+    private func unregisterCreate(_ entryId: NSNumber) {
+        registeredLock.lock()
+        let owned = registeredCreates.remove(entryId) != nil
+        registeredLock.unlock()
+        if owned { QueueInFlightCreates.unregister(entryId, store: ObjectIdentifier(store)) }
+    }
+
+    private func unregisterAllCreates() {
+        registeredLock.lock()
+        let ids = registeredCreates
+        registeredCreates = []
+        registeredLock.unlock()
+        for id in ids { QueueInFlightCreates.unregister(id, store: ObjectIdentifier(store)) }
     }
 
     private let replayLock = NSLock()
@@ -361,6 +396,19 @@ public class QueueSyncUpTask: SFSyncTask {
                 deliver(QueueSyncUpTarget.isNotFound(error) ? .notFound : .inconclusive, nil)
             }
         })
+    }
+
+    /// Whether `entry` is gone from the queue or cannot be read (a store error): used before a CREATE is sent, where doubt means no request.
+    private func entryUnavailable(_ entry: QueueEntry) -> Bool {
+        var present = false
+        do {
+            try transact { transaction in
+                present = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] != nil
+            }
+        } catch {
+            return true
+        }
+        return !present
     }
 
     /// Whether the queue no longer has `entry` (it was discarded or removed): its row is read again.
@@ -586,17 +634,17 @@ public class QueueSyncUpTask: SFSyncTask {
         // DELETE), or it ran entirely before the registration, and then it committed before the re-read below, which starts after the
         // registration (the entry is gone: nothing is sent). So the steps that precede `send` (conflict check, destination lookup) may
         // take as long as they like. The re-read checks that the entry exists; an entry parked meanwhile is handled by those steps.
-        let storeKey = ObjectIdentifier(store)
         let isCreate = entry.kind == .create
         if isCreate {
             QueueSyncUpTask.beforeCreateRegistered?(entry)
-            QueueInFlightCreates.register(entry.entryId, store: storeKey)
-            if entryIsGone(entry) {
-                QueueInFlightCreates.unregister(entry.entryId, store: storeKey)
+            registerCreate(entry.entryId)
+            // Fails closed: an entry that cannot be read is not sent
+            if entryUnavailable(entry) {
+                unregisterCreate(entry.entryId)
                 return replay(from: next)
             }
         }
-        let finished = { if isCreate { QueueInFlightCreates.unregister(entry.entryId, store: storeKey) } }
+        let finished = { [self] in if isCreate { unregisterCreate(entry.entryId) } }
         target.sendRequest(syncManager, entry: entry, onComplete: { [self] response in
             serverWritten()
             let proceed = handle(complete(entry, response: response), entry: entry)
