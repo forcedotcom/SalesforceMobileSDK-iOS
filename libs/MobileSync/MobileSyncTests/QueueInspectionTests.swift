@@ -1051,6 +1051,18 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED", "PARKED"])
     }
 
+    /// Removes the reference field from the CREATE entry and the row of the record, so that only `parentRef` links it.
+    private func keepOnlyParentRef(_ id: String, soupName: String, field: String) throws {
+        var entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == id && $0["kind"] as? String == "CREATE" })
+        var changes = try XCTUnwrap(entry["changes"] as? [String: Any])
+        changes[field] = nil
+        entry["changes"] = changes
+        _ = try store.upsert(entries: [entry], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
+        var row = try XCTUnwrap(try record(soupName, id))
+        row[field] = nil
+        _ = try store.upsert(entries: [row], forSoupNamed: soupName, withExternalIdPath: SmartStore.soupEntryId)
+    }
+
     func test_givenParentParkedByAnEarlierRun_whenDescendantWrittenAndSyncedLater_thenStillHeldBack() throws {
         let a = try newAccount("A")
         let c = try newContact("C", parent: underAccount(a))
@@ -1072,14 +1084,7 @@ class QueueInspectionTests: QueueStoreTestCase {
         let a = try newAccount("A")
         let c = try newContact("C", parent: underAccount(a))
         // the create no longer holds the parent id: only parentRef links it
-        var entry = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == c })
-        var changes = try XCTUnwrap(entry["changes"] as? [String: Any])
-        changes["AccountId"] = nil
-        entry["changes"] = changes
-        _ = try store.upsert(entries: [entry], forSoupNamed: SyncQueue.soupName, withExternalIdPath: SmartStore.soupEntryId)
-        var row = try XCTUnwrap(try record(Self.contacts, c))
-        row["AccountId"] = nil
-        _ = try store.upsert(entries: [row], forSoupNamed: Self.contacts, withExternalIdPath: SmartStore.soupEntryId)
+        try keepOnlyParentRef(c, soupName: Self.contacts, field: "AccountId")
         reject(posts: ["A"])
 
         let sync = try runQueueSync()
@@ -1091,6 +1096,8 @@ class QueueInspectionTests: QueueStoreTestCase {
 
     func test_givenParkedTree_whenRootRetried_thenWholeTreePendingAndSentInOrder() throws {
         let t = try tree()
+        try keepOnlyParentRef(t.c, soupName: Self.contacts, field: "AccountId")
+        try keepOnlyParentRef(t.g, soupName: Self.contacts, field: "ReportsToId")
         reject(posts: ["A"])
         try runQueueSync()
         let rootSequence = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == t.a }?["sequence"] as? Int)
@@ -1110,6 +1117,8 @@ class QueueInspectionTests: QueueStoreTestCase {
 
     func test_givenParkedTree_whenRootDiscarded_thenTreeRemovedRowsRevertedAndUnrelatedKept() throws {
         let t = try tree()
+        try keepOnlyParentRef(t.c, soupName: Self.contacts, field: "AccountId")
+        try keepOnlyParentRef(t.g, soupName: Self.contacts, field: "ReportsToId")
         reject(posts: ["A"])
         try runQueueSync()
         let rootSequence = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == t.a }?["sequence"] as? Int)
@@ -1120,6 +1129,29 @@ class QueueInspectionTests: QueueStoreTestCase {
         XCTAssertNil(try record(Self.accounts, t.a))
         XCTAssertNil(try record(Self.contacts, t.c))
         XCTAssertNil(try record(Self.contacts, t.g))
+    }
+
+    func test_givenParkedServerRootWithChildren_whenRootDiscarded_thenRowKeptWithDirtyFlagsClearedAndChildrenRemoved() throws {
+        let serverId = "001000000000001AAA"
+        try seedServerRecord(Self.accounts, id: serverId, type: "Account", fields: ["Name": "s"])
+        try syncManager.updateLocal(soupName: Self.accounts, id: serverId, changes: ["Name": "edited"])
+        let c = try newContact("C", parent: underAccount(serverId))
+        let g = try newContact("G", parent: underContact(c))
+        try keepOnlyParentRef(c, soupName: Self.contacts, field: "AccountId")
+        try keepOnlyParentRef(g, soupName: Self.contacts, field: "ReportsToId")
+        RecordingQueueTarget.responder = { call in call.method == "PATCH" ? .failure(self.restError(400)) : .success(nil) }
+        try runQueueSync()
+        let rootSequence = try XCTUnwrap(try queueEntries().first { $0["recordId"] as? String == serverId }?["sequence"] as? Int)
+
+        try syncManager.discardParkedEntries([NSNumber(value: rootSequence)])
+
+        XCTAssertTrue(try queueEntries().isEmpty)
+        let row = try XCTUnwrap(try record(Self.accounts, serverId), "the server row is retained")
+        for name in [kSyncTargetLocal, kSyncTargetLocallyCreated, kSyncTargetLocallyUpdated, kSyncTargetLocallyDeleted] {
+            XCTAssertNotEqual((row[name] as? NSNumber)?.boolValue, true, name)
+        }
+        XCTAssertNil(try record(Self.contacts, c))
+        XCTAssertNil(try record(Self.contacts, g))
     }
 }
 

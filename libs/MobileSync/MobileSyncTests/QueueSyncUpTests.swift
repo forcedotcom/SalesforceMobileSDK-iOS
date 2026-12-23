@@ -4709,6 +4709,35 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
+    func test_givenServerParentWithChildThenLaterUpdateOfParent_whenSynced_thenUpdateSentAfterChildCreate() throws {
+        try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000001AAA", type: "Account", fields: ["Name": "server"])
+        _ = try createContact("child", parent: accountParent("001000000000001AAA"))
+        try syncManager.updateLocal(soupName: QueueSyncUpTests.accounts, id: "001000000000001AAA", changes: ["Name": "later"])
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(labels(), ["POST Contact", "PATCH Account/001000000000001AAA"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenRejectedCreateWithoutDescendants_whenDeleteLocalAndSynced_thenRemovedAtOnceAndNoRequest() throws {
+        let rejected = try createAccount("rejected")
+        _ = try createAccount("fine")
+        RecordingQueueTarget.responder = { call in call.fields["Name"] as? String == "rejected" ? .failure(self.restError(400)) : .success(nil) }
+        _ = try runQueueSync()
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+        let before = RecordingQueueTarget.calls.count
+
+        try syncManager.deleteLocal(soupName: QueueSyncUpTests.accounts, id: rejected)
+
+        XCTAssertEqual(try queueEntries().count, 0)
+        XCTAssertNil(try record(QueueSyncUpTests.accounts, rejected))
+        let sync = try runQueueSync()
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.count, before, "no request")
+    }
+
     func test_givenNewParentAndUpdateOfAnExistingChildAndNewGrandchild_whenSynced_thenReplayedInSequenceOrder() throws {
         try seedServerRecord(QueueSyncUpTests.accounts, id: "001000000000009AAA", type: "Account")
         try seedServerRecord(QueueSyncUpTests.contacts, id: "003000000000009AAA", type: "Contact", fields: ["AccountId": "001000000000009AAA", "LastName": "old"])

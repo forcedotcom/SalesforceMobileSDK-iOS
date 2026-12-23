@@ -882,8 +882,10 @@ class LocalWriteTests: XCTestCase {
             try syncManager.createLocal(soupName: LocalWriteTests.contacts, record: contact("c", extra: ["Id": "001notlocal"]), parent: accountParent("local_missing"))
         }
         XCTAssertEqual(try queueEntries().count, 1)
+        let parentSequence = try XCTUnwrap(try queueEntries().first?["sequence"] as? Int)
         _ = try newContactId("ok", parent: accountParent(accountId))
         XCTAssertEqual(try queueEntries().count, 2)
+        XCTAssertEqual(try queueEntries().last?["sequence"] as? Int, parentSequence + 1, "the rejected writes consumed no sequence number")
     }
 
     func test_givenQueueInsertFailing_whenCreateLocalWithParent_thenNoRecordIsSaved() throws {
@@ -901,6 +903,40 @@ class LocalWriteTests: XCTestCase {
         XCTAssertEqual(parent.soupName, LocalWriteTests.accounts)
         XCTAssertEqual(parent.id, "local_x")
         XCTAssertEqual(parent.referenceField, "AccountId")
+    }
+
+    /// Calls the Objective-C selectors through their implementations, as an Objective-C caller would.
+    func test_givenObjectiveCCallPath_whenCreateLocalSelectorsInvoked_thenRowAndQueueEntrySaved() throws {
+        typealias Create = @convention(c) (AnyObject, Selector, NSString, NSDictionary, AutoreleasingUnsafeMutablePointer<NSError?>?) -> NSDictionary?
+        typealias CreateWithParent = @convention(c) (AnyObject, Selector, NSString, NSDictionary, LocalParent?, AutoreleasingUnsafeMutablePointer<NSError?>?) -> NSDictionary?
+        let plain = NSSelectorFromString("createLocalInSoup:record:error:")
+        let withParent = NSSelectorFromString("createLocalInSoup:record:parent:error:")
+        let createImp = unsafeBitCast(syncManager.method(for: plain), to: Create.self)
+        let parentImp = unsafeBitCast(syncManager.method(for: withParent), to: CreateWithParent.self)
+
+        var error: NSError?
+        let account = try XCTUnwrap(createImp(syncManager, plain, LocalWriteTests.accounts as NSString, account("objc") as NSDictionary, &error))
+        XCTAssertNil(error)
+        let accountId = try XCTUnwrap(account["Id"] as? String)
+        let child = try XCTUnwrap(parentImp(syncManager, withParent, LocalWriteTests.contacts as NSString, contact("child") as NSDictionary, accountParent(accountId), &error))
+        XCTAssertNil(error)
+        let childId = try XCTUnwrap(child["Id"] as? String)
+        let nilParent = try XCTUnwrap(parentImp(syncManager, withParent, LocalWriteTests.contacts as NSString, contact("loose") as NSDictionary, nil, &error))
+        XCTAssertNil(error)
+        XCTAssertEqual(child["AccountId"] as? String, accountId)
+
+        XCTAssertNotNil(try row(LocalWriteTests.accounts, accountId))
+        XCTAssertEqual(try row(LocalWriteTests.contacts, childId)?["AccountId"] as? String, accountId)
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.compactMap { $0["recordId"] as? String }, [accountId, childId, try XCTUnwrap(nilParent["Id"] as? String)])
+        XCTAssertNil(entries[0]["parentRef"])
+        XCTAssertEqual(entries[1]["parentRef"] as? String, accountId)
+        XCTAssertNil(entries[2]["parentRef"])
+
+        var failure: NSError?
+        let rejected = parentImp(syncManager, withParent, LocalWriteTests.contacts as NSString, contact("bad") as NSDictionary, accountParent("local_missing"), &failure)
+        XCTAssertNil(rejected)
+        XCTAssertEqual(failure?.code, LocalWriteError.parentNotFound.rawValue)
     }
 
     // MARK: cascade delete of an unsent parent
