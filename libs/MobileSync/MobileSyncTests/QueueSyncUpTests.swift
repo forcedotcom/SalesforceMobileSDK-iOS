@@ -4849,6 +4849,36 @@ class QueueSyncUpTests: XCTestCase {
         XCTAssertEqual(seenAtTerminal, [], "the registration is gone before the status is published and the next replay can start")
     }
 
+    func test_givenRereadBeforeCreateFails_whenSynced_thenSyncFailsNothingSentEntriesPendingRegistryEmpty() throws {
+        let account = try createAccount("acme")
+        _ = try createContact("child", parent: accountParent(account))
+        QueueSyncUpTask.createRereadFault = { NSError(domain: "test", code: 1) }
+        defer { QueueSyncUpTask.createRereadFault = nil }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(labels(), [], "no request, the child is not sent with the local parent id either")
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING"])
+        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 0])
+        XCTAssertNil(entries[0]["lastError"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenRereadBeforeSingleCreateFails_whenSynced_thenNotReportedDone() throws {
+        _ = try createAccount("acme")
+        QueueSyncUpTask.createRereadFault = { NSError(domain: "test", code: 1) }
+        defer { QueueSyncUpTask.createRereadFault = nil }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(labels(), [])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
     func test_givenCreateInFlight_whenDeleteLocalOfAnotherUnsentRecord_thenItStillCascades() throws {
         _ = try createAccount("first")
         let other = try createAccount("second")

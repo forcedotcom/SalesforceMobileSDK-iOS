@@ -61,6 +61,8 @@ public class QueueSyncUpTask: SFSyncTask {
     static var onUnresolvedCreateLookupFailed: ((Error) -> Void)?
     /// Test hook: called in `send` for a CREATE, before it is registered as in flight.
     static var beforeCreateRegistered: ((QueueEntry) -> Void)?
+    /// Test hook: an error to throw from the read that follows the registration of a CREATE.
+    static var createRereadFault: (() -> Error?)?
     private let queueSync: SyncState
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
@@ -398,17 +400,14 @@ public class QueueSyncUpTask: SFSyncTask {
         })
     }
 
-    /// Whether `entry` is gone from the queue or cannot be read (a store error): used before a CREATE is sent, where doubt means no request.
-    private func entryUnavailable(_ entry: QueueEntry) -> Bool {
+    /// Whether `entry` is still in the queue, read again before a CREATE is sent. Throws when the read fails: that is not "gone".
+    private func entryIsPresent(_ entry: QueueEntry) throws -> Bool {
+        if let fault = QueueSyncUpTask.createRereadFault?() { throw fault }
         var present = false
-        do {
-            try transact { transaction in
-                present = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] != nil
-            }
-        } catch {
-            return true
+        try transact { transaction in
+            present = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] != nil
         }
-        return !present
+        return present
     }
 
     /// Whether the queue no longer has `entry` (it was discarded or removed): its row is read again.
@@ -638,8 +637,16 @@ public class QueueSyncUpTask: SFSyncTask {
         if isCreate {
             QueueSyncUpTask.beforeCreateRegistered?(entry)
             registerCreate(entry.entryId)
-            // Fails closed: an entry that cannot be read is not sent
-            if entryUnavailable(entry) {
+            // A store error fails the sync like the read of an entry does (nothing is sent, nothing is written on the entry, its dependants
+            // wait); an entry that was read and is missing was removed by a `deleteLocal`: it is skipped
+            let present: Bool
+            do {
+                present = try entryIsPresent(entry)
+            } catch {
+                unregisterCreate(entry.entryId)
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
+            if !present {
                 unregisterCreate(entry.entryId)
                 return replay(from: next)
             }
