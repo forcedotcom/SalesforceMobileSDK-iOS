@@ -59,6 +59,10 @@ public class QueueSyncUpTask: SFSyncTask {
     static var afterStartupSnapshot: (() -> Void)?
     /// Test hook: called when the lookup of an unresolved create fails and the conservative answer is used (it must not happen inside a transaction)
     static var onUnresolvedCreateLookupFailed: ((Error) -> Void)?
+    /// Test hook: called in `send` for a CREATE, before it is registered as in flight.
+    static var beforeCreateRegistered: ((QueueEntry) -> Void)?
+    /// Test hook: an error to throw from the read that follows the registration of a CREATE.
+    static var createRereadFault: (() -> Error?)?
     private let queueSync: SyncState
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
@@ -131,6 +135,14 @@ public class QueueSyncUpTask: SFSyncTask {
 
     /// Terminal status (done, failed, stopped): the next queue replay of the store can start.
     public override func updateSync(_ sync: SyncState, countSynched: UInt) {
+        // Before the terminal status is published and the gate released: the next replay may register the same CREATE at once, and the
+        // registrations of this one must not outlive it (whatever path ended it: failure handler, early return, stop)
+        switch sync.status {
+        case .done, .failed, .stopped:
+            unregisterAllCreates()
+        default:
+            break
+        }
         super.updateSync(sync, countSynched: countSynched)
         switch sync.status {
         case .done, .failed, .stopped:
@@ -140,6 +152,33 @@ public class QueueSyncUpTask: SFSyncTask {
         default:
             break
         }
+    }
+
+    /// The CREATE entries that this task registered as in flight (see `QueueInFlightCreates`) and has not unregistered yet
+    private let registeredLock = NSLock()
+    private var registeredCreates = Set<NSNumber>()
+
+    private func registerCreate(_ entryId: NSNumber) {
+        registeredLock.lock()
+        registeredCreates.insert(entryId)
+        registeredLock.unlock()
+        QueueInFlightCreates.register(entryId, store: ObjectIdentifier(store))
+    }
+
+    /// Only what this task registered: a late callback of a finished replay cannot clear the registration of the next one.
+    private func unregisterCreate(_ entryId: NSNumber) {
+        registeredLock.lock()
+        let owned = registeredCreates.remove(entryId) != nil
+        registeredLock.unlock()
+        if owned { QueueInFlightCreates.unregister(entryId, store: ObjectIdentifier(store)) }
+    }
+
+    private func unregisterAllCreates() {
+        registeredLock.lock()
+        let ids = registeredCreates
+        registeredCreates = []
+        registeredLock.unlock()
+        for id in ids { QueueInFlightCreates.unregister(id, store: ObjectIdentifier(store)) }
     }
 
     private let replayLock = NSLock()
@@ -361,6 +400,16 @@ public class QueueSyncUpTask: SFSyncTask {
         })
     }
 
+    /// Whether `entry` is still in the queue, read again before a CREATE is sent. Throws when the read fails: that is not "gone".
+    private func entryIsPresent(_ entry: QueueEntry) throws -> Bool {
+        if let fault = QueueSyncUpTask.createRereadFault?() { throw fault }
+        var present = false
+        try transact { transaction in
+            present = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] != nil
+        }
+        return present
+    }
+
     /// Whether the queue no longer has `entry` (it was discarded or removed): its row is read again.
     private func entryIsGone(_ entry: QueueEntry) -> Bool {
         var gone = false
@@ -577,15 +626,44 @@ public class QueueSyncUpTask: SFSyncTask {
 
     private func send(_ entry: QueueEntry, next: Int) {
         guard let target = queueTarget else { return }
+        // A CREATE is registered as in flight before it is dispatched, and read again after that: a `deleteLocal` that committed before the
+        // registration removed the entry (nothing is sent), one that starts after it sees the registration (it queues a DELETE instead).
+        // Register and re-read are atomic against the transaction of `deleteLocal`: that transaction reads the registry inside itself, and the
+        // store runs its transactions one at a time on a serial queue. Either its read comes after the registration (it falls back to the
+        // DELETE), or it ran entirely before the registration, and then it committed before the re-read below, which starts after the
+        // registration (the entry is gone: nothing is sent). So the steps that precede `send` (conflict check, destination lookup) may
+        // take as long as they like. The re-read checks that the entry exists; an entry parked meanwhile is handled by those steps.
+        let isCreate = entry.kind == .create
+        if isCreate {
+            QueueSyncUpTask.beforeCreateRegistered?(entry)
+            registerCreate(entry.entryId)
+            // A store error fails the sync like the read of an entry does (nothing is sent, nothing is written on the entry, its dependants
+            // wait); an entry that was read and is missing was removed by a `deleteLocal`: it is skipped
+            let present: Bool
+            do {
+                present = try entryIsPresent(entry)
+            } catch {
+                unregisterCreate(entry.entryId)
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
+            if !present {
+                unregisterCreate(entry.entryId)
+                return replay(from: next)
+            }
+        }
+        let finished = { [self] in if isCreate { unregisterCreate(entry.entryId) } }
         target.sendRequest(syncManager, entry: entry, onComplete: { [self] response in
             serverWritten()
-            if handle(complete(entry, response: response), entry: entry) {
+            let proceed = handle(complete(entry, response: response), entry: entry)
+            finished()
+            if proceed {
                 replay(from: next)
             }
         }, onFail: { [self] error in
             if QueueSyncUpTarget.isTransportError(error) {
                 transportFailure(entry, error: error, message: "Server call failed for queue entry \(entry.sequence)",
                                  acceptedUnresolved: error.domain == QueueSyncUpTarget.unresolvedUpsertDomain)
+                finished()
             } else if entry.kind == .delete && QueueSyncUpTarget.isNotFound(error) {
                 // Already deleted on the server
                 if handle(complete(entry, response: nil), entry: entry) {
@@ -593,8 +671,10 @@ public class QueueSyncUpTask: SFSyncTask {
                 }
             } else if entry.kind == .update && QueueSyncUpTarget.isRecordGone(error) {
                 recordGone(entry, error: error, next: next)
-            } else if permanentFailure(entry, error: error) {
-                resolveRejectedUpsert(entry, next: next)
+            } else {
+                let proceed = permanentFailure(entry, error: error)
+                finished()
+                if proceed { resolveRejectedUpsert(entry, next: next) }
             }
         })
     }

@@ -42,9 +42,32 @@ enum LocalWriteError: Int {
     case invalidChanges = 913
     case storeFailure = 914
     case entryNotParked = 915
+    case invalidReferenceField = 916
+    case parentNotFound = 917
+    case parentDeleted = 918
+    case selfParent = 919
+    case referenceFieldConflict = 920
 
     func error(_ message: String) -> NSError {
         return NSError(domain: kSFMobileSyncErrorDomain, code: rawValue, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+/// The parent of a record written by `createLocal(soupName:record:parent:)`.
+@objc(SFLocalParent)
+public class LocalParent: NSObject {
+    /// The soup that holds the parent row (it may differ from the soup of the child).
+    @objc public let soupName: String
+    /// The `Id` of the parent row: a local id or a server id.
+    @objc public let id: String
+    /// The field of the child record that points to the parent (for example `AccountId`).
+    @objc public let referenceField: String
+
+    @objc public init(soupName: String, id: String, referenceField: String) {
+        self.soupName = soupName
+        self.id = id
+        self.referenceField = referenceField
+        super.init()
     }
 }
 
@@ -113,11 +136,33 @@ extension SyncManager {
     @objc(createLocalInSoup:record:error:)
     @discardableResult
     public func createLocal(soupName: String, record: [String: Any]) throws -> [String: Any] {
+        return try createLocal(soupName: soupName, record: record, parent: nil)
+    }
+
+    /// Same as `createLocal(soupName:record:)`, for a record that is a child of another record of a soup (written locally or not): the
+    /// `CREATE` entry gets `parentRef` = the `Id` of the parent row, so the replay sends it after its parent, remaps the reference, and parks
+    /// it with its parent. The reference field of the record is set to the parent id (see `LocalParent`).
+    ///
+    /// Fails (nothing written) if the parent soup does not exist or has no `Id` index (905, 906), if `referenceField` is empty, internal,
+    /// `_soup*`, nested or `LastModifiedDate` (916), if the parent row does not exist, or is a local row without a queued `CREATE` (917), if it
+    /// is flagged deleted (918), if the record is its own parent (919) or if its `referenceField` already holds another value (920).
+    /// `parent` nil is the same as `createLocal(soupName:record:)`.
+    ///
+    /// - Parameters:
+    ///   - soupName: name of the soup that holds the record.
+    ///   - record: the record to create.
+    ///   - parent: the parent of the record, if any.
+    @objc(createLocalInSoup:record:parent:error:)
+    @discardableResult
+    public func createLocal(soupName: String, record: [String: Any], parent: LocalParent?) throws -> [String: Any] {
         // The soups that have an Id index: a caller-supplied local id must be unused in all of them.
         // Read here, the store cannot be called from the transaction block.
         let otherSoups = store.allSoupNames().filter { name in
             name != soupName && name != SyncQueue.soupName && store.indices(forSoupNamed: name).contains(where: { $0.path == idField })
         }
+        // The parent soup is checked like the record soup (read here: the store cannot be called from the transaction block)
+        let parentSoupExists = parent.map { store.soupExists(forName: $0.soupName) } ?? true
+        let parentSoupHasIdIndex = parent.map { store.indices(forSoupNamed: $0.soupName).contains(where: { $0.path == idField }) } ?? true
         return try performLocalWrite(soupName: soupName) { transaction in
             guard let sobjectType = Self.sobjectType(of: record), !sobjectType.isEmpty else {
                 throw LocalWriteError.invalidRecord.error("The record must have its object type in \(attributesField).\(typeField)")
@@ -151,6 +196,10 @@ extension SyncManager {
                 guard let id = givenId as? String, SyncTarget.isLocalId(id) else {
                     throw LocalWriteError.invalidId.error("\(idField) must be absent or a local id")
                 }
+                // Checked here: a record cannot be its own parent, and the parent must exist, so the checks of the ids below would fail first
+                if let parent = parent, parent.id == id {
+                    throw LocalWriteError.selfParent.error("The record cannot be its own parent: \(idField) \(id)")
+                }
                 if try Self.lookupEntryId(transaction, soupName, id) != nil {
                     throw LocalWriteError.recordAlreadyExists.error("A record with \(idField) \(id) already exists in \(soupName)")
                 }
@@ -158,7 +207,19 @@ extension SyncManager {
                 recordId = id
             }
 
-            var toSave = record
+            var withParent = record
+            var parentRef: String?
+            if let parent = parent {
+                guard parentSoupExists else {
+                    throw LocalWriteError.soupNotFound.error("Soup \(parent.soupName) does not exist")
+                }
+                guard parentSoupHasIdIndex else {
+                    throw LocalWriteError.idIndexMissing.error("Soup \(parent.soupName) must have an index on \(idField)")
+                }
+                parentRef = try Self.validatedParentRef(transaction, parent: parent, record: &withParent)
+            }
+
+            var toSave = withParent
             toSave[idField] = recordId
             toSave[kSyncTargetLocal] = true
             toSave[kSyncTargetLocallyCreated] = true
@@ -167,8 +228,8 @@ extension SyncManager {
             toSave[kSyncTargetLastError] = nil
 
             let saved = try Self.save(transaction, soupName, toSave)
-            let changes = record.filter { !isInternalField($0.key) }
-            try Self.appendEntry(transaction, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: .create, changes: changes)
+            let changes = withParent.filter { !isInternalField($0.key) }
+            try Self.appendEntry(transaction, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: .create, changes: changes, parentRef: parentRef)
             return saved
         }
     }
@@ -232,6 +293,16 @@ extension SyncManager {
     /// `DELETE` entry to the sync-up queue (`mobilesync_queue`). Both writes happen in one SmartStore
     /// transaction.
     ///
+    /// Exception: an *unsent* record, with or without descendants (records written with it as `parent`, directly or through other
+    /// descendants), is removed with them, locally, and nothing is queued: all the queue entries and all the rows of the record
+    /// and of its descendants are deleted, in the same transaction, and no request is ever sent for them. A record is unsent when its
+    /// id is a local id, it has a `CREATE` entry (pending or parked), and neither that entry nor the `CREATE` of a descendant was
+    /// accepted by the server without the record being identified (`acceptedUnresolved`), and no `CREATE` of them is in flight (its request
+    /// is being sent by a running replay: the record is then flagged and a `DELETE` is queued as for any other record, the descendants stay
+    /// untouched, and the replay remaps that `DELETE` to the server id; the registration is in memory, so a process that dies between the
+    /// send and the answer loses it). Only `parentRef` links count: an entry that
+    /// merely holds the id in a field is not removed. The record returned is the one stored before the removal.
+    ///
     /// A record soup must use either this queue or flag-based sync up, never both: these calls set the dirty
     /// flags that flag-based sync-up targets read; `QueueSyncUpTarget` replays the queue.
     ///
@@ -247,12 +318,20 @@ extension SyncManager {
     @objc(deleteLocalInSoup:id:error:)
     @discardableResult
     public func deleteLocal(soupName: String, id: String) throws -> [String: Any] {
+        // All the soups that exist and index Id: the soups of the descendants of an unsent record are only known from the queue entries
+        // read in the transaction, and the store cannot be called from there.
+        let idSoups = !SyncTarget.isLocalId(id) ? [] : store.allSoupNames().filter { name in
+            name != SyncQueue.soupName && store.indices(forSoupNamed: name).contains(where: { $0.path == idField })
+        }
         return try performLocalWrite(soupName: soupName) { transaction in
             var record = try Self.existingRecord(transaction, soupName, id)
             if isFlagSet(record, kSyncTargetLocallyDeleted) {
                 throw LocalWriteError.recordAlreadyDeleted.error("The record \(id) in \(soupName) is already deleted")
             }
             let sobjectType = try Self.requiredSobjectType(of: record, id: id, soupName: soupName)
+            if try Self.cascadeDelete(transaction, soupName: soupName, id: id, idSoups: idSoups, inFlight: QueueInFlightCreates.entryIds(store: ObjectIdentifier(store))) {
+                return record
+            }
             record[kSyncTargetLocal] = true
             record[kSyncTargetLocallyDeleted] = true
             let saved = try Self.save(transaction, soupName, record)
@@ -298,6 +377,129 @@ extension SyncManager {
     @objc(discardParkedEntries:error:)
     public func discardParkedEntries(_ sequences: [NSNumber]) throws {
         try SyncQueue.discard(store: store, sequences: sequences)
+    }
+
+
+    // MARK: - Parent links
+
+    /// Validates the parent of a record being created and sets its reference field to the parent id when it is absent or null.
+    /// Returns the `Id` of the parent row, as stored (it becomes the `parentRef` of the entry, never normalized).
+    private static func validatedParentRef(_ transaction: SmartStore.Transaction, parent: LocalParent, record: inout [String: Any]) throws -> String {
+        let field = parent.referenceField
+        if field.isEmpty || isInternalField(field) || field.contains(".") || field == modificationDateField {
+            throw LocalWriteError.invalidReferenceField.error("\"\(field)\" cannot be the reference field of a parent: it must be a top-level field that is not an internal field nor \(modificationDateField)")
+        }
+        guard let parentEntryId = try lookupEntryId(transaction, parent.soupName, parent.id),
+              let parentRow = try transaction.retrieve(usingSoupEntryIds: [parentEntryId], fromSoupNamed: parent.soupName).first as? [String: Any] else {
+            throw LocalWriteError.parentNotFound.error("No parent with \(idField) \(parent.id) in \(parent.soupName)")
+        }
+        // A local-only row without a CREATE would never be remapped: the child would be sent with an unresolved id
+        if SyncTarget.isLocalId(parent.id) {
+            let creates = try queueRows(transaction, column: SyncQueue.recordIdField, values: [parent.id], extra: " AND {\(SyncQueue.soupName):\(SyncQueue.kindField)} = '\(SyncQueue.Kind.create.rawValue)'")
+            guard creates.contains(where: { $0[SyncQueue.soupNameField] as? String == parent.soupName }) else {
+                throw LocalWriteError.parentNotFound.error("The parent \(parent.id) in \(parent.soupName) has no CREATE entry in the queue")
+            }
+        }
+        if isFlagSet(parentRow, kSyncTargetLocallyDeleted) {
+            throw LocalWriteError.parentDeleted.error("The parent \(parent.id) in \(parent.soupName) is deleted")
+        }
+        let current = record[field]
+        if current == nil || current is NSNull {
+            record[field] = parent.id
+        } else if (current as? String) != parent.id {
+            throw LocalWriteError.referenceFieldConflict.error("The field \(field) already holds a value other than the parent id")
+        }
+        return parentRow[idField] as? String ?? parent.id
+    }
+
+    /// The raw queue entries whose `column` is one of `values` (plus the `extra` condition, a smart SQL fragment starting with ` AND`).
+    private static func queueRows(_ transaction: SmartStore.Transaction, column: String, values: [String], extra: String = "") throws -> [[String: Any]] {
+        let queue = SyncQueue.soupName
+        let pageSize: UInt = 1000
+        var result: [[String: Any]] = []
+        var start = 0
+        while start < values.count {
+            let chunk = Array(values[start..<min(start + SyncQueue.dropChunkSize, values.count)])
+            start += SyncQueue.dropChunkSize
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let smartSql = "SELECT {\(queue):_soup} FROM {\(queue)} WHERE {\(queue):\(column)} IN (\(placeholders))\(extra)"
+            guard let querySpec = QuerySpec.buildSmartQuerySpec(smartSql: smartSql, pageSize: pageSize) else {
+                throw LocalWriteError.storeFailure.error("Could not build the queue query")
+            }
+            var page: UInt = 0
+            while true {
+                let rows = try transaction.query(using: querySpec, startingFromPageIndex: page, whereArgs: chunk)
+                result.append(contentsOf: rows.compactMap { ($0 as? [Any])?.first as? [String: Any] })
+                if rows.count < Int(pageSize) { break }
+                page += 1
+            }
+        }
+        return result
+    }
+
+    /// Removes an unsent record and its descendants (see `deleteLocal`): returns false, having written nothing, when the record is not
+    /// unsent, so that the caller flags it and queues its `DELETE`.
+    private static func cascadeDelete(_ transaction: SmartStore.Transaction, soupName: String, id: String, idSoups: [String], inFlight: Set<NSNumber>) throws -> Bool {
+        guard SyncTarget.isLocalId(id) else { return false }
+        let create = SyncQueue.Kind.create.rawValue
+        let own = try queueRows(transaction, column: SyncQueue.recordIdField, values: [id])
+        guard own.contains(where: { $0[SyncQueue.kindField] as? String == create && $0[SyncQueue.soupNameField] as? String == soupName }) else { return false }
+
+        // The descendants, level by level: the records whose CREATE has the id of a member as parentRef (the soup comes from the entry)
+        var members: [String: String] = [id: soupName]
+        var frontier = [id]
+        while !frontier.isEmpty {
+            var next: [String] = []
+            let children = try queueRows(transaction, column: SyncQueue.parentRefField, values: frontier, extra: " AND {\(SyncQueue.soupName):\(SyncQueue.kindField)} = '\(create)'")
+            for entry in children {
+                guard let childId = entry[SyncQueue.recordIdField] as? String, let childSoup = entry[SyncQueue.soupNameField] as? String else { continue }
+                if let known = members[childId] {
+                    // the same local id in two soups: the replay rejects it, and the references cannot be attributed to one record
+                    if known != childSoup { return false }
+                    continue
+                }
+                members[childId] = childSoup
+                next.append(childId)
+            }
+            frontier = next
+        }
+
+        // All the entries of the members; an accepted CREATE may have a record on the server: the cascade does not apply
+        var entryIds = Set<NSNumber>()
+        for entry in try queueRows(transaction, column: SyncQueue.recordIdField, values: Array(members.keys)) {
+            guard let recordId = entry[SyncQueue.recordIdField] as? String, entry[SyncQueue.soupNameField] as? String == members[recordId] else { return false }
+            if entry[SyncQueue.kindField] as? String == create && isFlagSet(entry, SyncQueue.acceptedUnresolvedField) { return false }
+            if let entryId = entry[SmartStore.soupEntryId] as? NSNumber {
+                // The CREATE of the record or of a descendant is being sent: the completion needs its entry, the usual DELETE is queued
+                if entry[SyncQueue.kindField] as? String == create && inFlight.contains(entryId) { return false }
+                entryIds.insert(entryId)
+            }
+        }
+
+        // The rows: soups that no longer exist or no longer index Id are skipped; an id held by two soups is ambiguous
+        var rows: [String: [NSNumber]] = [:]
+        for (memberId, memberSoup) in members.sorted(by: { $0.key < $1.key }) where idSoups.contains(memberSoup) {
+            for other in idSoups where other != memberSoup {
+                do {
+                    if try transaction.lookupSoupEntryId(soupNamed: other, fieldPath: idField, fieldValue: memberId) != nil { return false }
+                } catch {
+                    return false
+                }
+            }
+            let found: NSNumber?
+            do {
+                found = try transaction.lookupSoupEntryId(soupNamed: memberSoup, fieldPath: idField, fieldValue: memberId)
+            } catch {
+                return false
+            }
+            if let entryId = found { rows[memberSoup, default: []].append(entryId) }
+        }
+
+        try transaction.remove(entryIds: Array(entryIds), forSoupNamed: SyncQueue.soupName)
+        for (rowSoup, rowIds) in rows {
+            try transaction.remove(entryIds: rowIds, forSoupNamed: rowSoup)
+        }
+        return true
     }
 
     // MARK: - Helpers
@@ -400,9 +602,9 @@ extension SyncManager {
         return result
     }
 
-    private static func appendEntry(_ transaction: SmartStore.Transaction, soupName: String, recordId: String, sobjectType: String?, kind: SyncQueue.Kind, changes: [String: Any]?) throws {
+    private static func appendEntry(_ transaction: SmartStore.Transaction, soupName: String, recordId: String, sobjectType: String?, kind: SyncQueue.Kind, changes: [String: Any]?, parentRef: String? = nil) throws {
         // The sequence is set by `append` (the soup entry id of the new row)
-        let entry = SyncQueue.buildEntry(sequence: 0, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: kind, changes: changes)
+        let entry = SyncQueue.buildEntry(sequence: 0, soupName: soupName, recordId: recordId, sobjectType: sobjectType, kind: kind, changes: changes, parentRef: parentRef)
         try SyncQueue.append(entry, in: transaction)
     }
 }

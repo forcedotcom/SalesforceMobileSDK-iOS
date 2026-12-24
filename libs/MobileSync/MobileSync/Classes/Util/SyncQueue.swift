@@ -51,7 +51,8 @@ public final class SyncQueue: NSObject {
     static let statusField = "status"
     static let lastErrorField = "lastError"
     static let attemptsField = "attempts"
-    /// Reserved for parent / child records, never written yet.
+    /// The `Id` of the record that a CREATE depends on: written by `createLocal(soupName:record:parent:)` (a local id until the parent
+    /// create is replayed, a server id for a parent already on the server); the replay remaps it and parks the entry with its parent.
     static let parentRefField = "parentRef"
     /// Names of the `changes` fields whose `NSDecimalNumber` value is not what the soup holds (persistence goes through
     /// JSON and doubles). Written at write time, when the exact value is still known; the replay consults it only for the
@@ -480,8 +481,8 @@ public final class SyncQueue: NSObject {
         }
     }
 
-    /// Builds a pending queue entry.
-    static func buildEntry(sequence: Int, soupName: String, recordId: String, sobjectType: String?, kind: Kind, changes: [String: Any]?) -> [String: Any] {
+    /// Builds a pending queue entry. `parentRef` is set on the CREATE of a record written with a parent.
+    static func buildEntry(sequence: Int, soupName: String, recordId: String, sobjectType: String?, kind: Kind, changes: [String: Any]?, parentRef: String? = nil) -> [String: Any] {
         var entry: [String: Any] = [
             sequenceField: sequence,
             soupNameField: soupName,
@@ -492,6 +493,9 @@ public final class SyncQueue: NSObject {
         ]
         if let sobjectType = sobjectType {
             entry[sobjectTypeField] = sobjectType
+        }
+        if let parentRef = parentRef {
+            entry[parentRefField] = parentRef
         }
         if let changes = changes {
             entry[changesField] = changes
@@ -511,5 +515,35 @@ public final class SyncQueue: NSObject {
         let double = number.doubleValue
         guard double.isFinite, let decimal = Decimal(string: "\(double)", locale: Locale(identifier: "en_US_POSIX")) else { return false }
         return NSDecimalNumber(decimal: decimal).compare(number) == .orderedSame
+    }
+}
+
+/// The `CREATE` entries whose request is in flight, per store, in memory only (nothing is persisted). The replay registers an entry
+/// right before it dispatches its `CREATE` and unregisters it after the completion has been written (success, failure or error).
+/// `deleteLocal` reads it in its transaction: it does not remove an unsent record, or one of its descendants, whose `CREATE` is in
+/// flight, because the completion needs the entry to remap what was queued meanwhile. Not covered: a process that dies after the
+/// request was sent and before the answer was handled (the registry is lost, and so is the request outcome).
+enum QueueInFlightCreates {
+    private static let lock = NSLock()
+    private static var entries: [ObjectIdentifier: Set<NSNumber>] = [:]
+
+    static func register(_ entryId: NSNumber, store: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        entries[store, default: []].insert(entryId)
+    }
+
+    static func unregister(_ entryId: NSNumber, store: ObjectIdentifier) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var set = entries[store] else { return }
+        set.remove(entryId)
+        entries[store] = set.isEmpty ? nil : set
+    }
+
+    static func entryIds(store: ObjectIdentifier) -> Set<NSNumber> {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[store] ?? []
     }
 }
