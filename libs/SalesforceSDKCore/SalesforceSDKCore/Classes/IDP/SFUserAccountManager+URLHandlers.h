@@ -38,7 +38,7 @@
 @interface SFUserAccountManager (URLHandlers)
 
 /**
- Handle an error situation that occured in the IDP flow.
+ Handle an error situation that occurred in the IDP flow.
  @param command The Error URL request from the idp or SP App.
  @return YES if this is request is handled, NO otherwise.
  */
