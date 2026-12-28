@@ -31,15 +31,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Reading Saved App Attestation Data
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Reject incompatible saved Apple-key and
-     Salesforce-attempt data
-     Failed Keychain access differs from damaged saved data. An App Attest key
-     accepted by Salesforce may coexist with another account's confirmed but
-     unfinished cleanup. Without a compatible accepted key, the unfinished
-     Salesforce key request must match this account/request exactly.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns compatible saved App Attest key details and unfinished
     /// registration progress for the supplied Salesforce App Attestation
     /// request. Throws if saved data is invalid, inaccessible or incompatible.
@@ -129,15 +120,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Saving and Verifying Data
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Verify saved progress for registering the
-     App Attest key with Salesforce
-     After writing unfinished data for registering an App Attest key with
-     Salesforce, we read it back and require exact agreement; after removal, it
-     must be absent. A successful write result alone is insufficient to allow
-     retry or report cleanup complete.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Saves or removes an unfinished attempt to register an Apple App Attest
     /// key with Salesforce and verifies the resulting saved data. Passing nil
     /// removes the saved attempt. Throws if the saved result cannot be
@@ -179,15 +161,6 @@ extension AppAttestationCoordinator {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Report failure to save the identifier of the
-     App Attest key Salesforce accepted
-     A failed write of the Apple key identifier and Salesforce acceptance
-     details is reported separately from saving unfinished attempt data. The
-     calling code must also read back the accepted-key data before treating
-     local completion as successful.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Saves the Apple App Attest key identifier and Salesforce acceptance
     /// details.
     ///
@@ -210,15 +183,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Preserving Started Requests
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Preserve the fact that an Apple or
-     Salesforce request already started
-     If saving a returned result damages the saved step, we try to restore the
-     last verified request-started data for the same attempt, key and hash. If
-     that cannot be verified, later calls remain blocked from repeating the
-     request.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Preserves evidence that an Apple or Salesforce request may have started
     /// when its result cannot be saved reliably.
     ///
@@ -289,15 +253,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Saved-Data Validation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Reject a result if its attempt to register
-     the App Attest key changed
-     We compare format version, change number, attempt UUID, account/request
-     identifiers, Apple key identifier, challenge hash, saved step and Apple
-     attestation object. A key identifier match alone cannot let an old result
-     overwrite newer progress.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws if the saved attempt to register an Apple App Attest key with
     /// Salesforce differs from the supplied attempt.
     ///
@@ -324,15 +279,6 @@ extension AppAttestationCoordinator {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Reject an Apple assertion if the saved key
-     data changed
-     We reread the App Attest key Salesforce accepted and any unfinished
-     Salesforce-attempt data, requiring exact agreement with the initial
-     values. A newly generated Apple assertion cannot be returned for data
-     another call replaced.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws if saved App Attest key details or the attempt to register that
     /// key with Salesforce have changed.
     ///
@@ -355,15 +301,6 @@ extension AppAttestationCoordinator {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Match the Apple key and the attempt
-     Salesforce accepted
-     The saved Mobile SDK device identifier and App Attest key identifier must
-     match. If the saved data also identifies the attempt to register that key
-     with Salesforce and its account/request identifiers, those must match too.
-     A matching key alone cannot replace a different attempt's details.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Indicates whether saved App Attest key details match the specified
     /// attempt to register that key with Salesforce.
     ///
@@ -394,15 +331,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Saved App Attestation Data
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Inspect the accepted Apple key and
-     unfinished Salesforce attempt together
-     SavedAppAttestationData holds both the saved App Attest key accepted by
-     Salesforce and any unfinished attempt to register that key. Later checks
-     compare both values so a change during an Apple or Salesforce request
-     cannot go unnoticed.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Saved App Attest key identifiers and Salesforce acceptance details,
     /// together with any unfinished attempt to register an Apple App Attest
     /// key with Salesforce. Intended for use by AppAttestationCoordinator

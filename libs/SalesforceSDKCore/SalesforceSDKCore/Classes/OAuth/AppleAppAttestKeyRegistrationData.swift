@@ -30,17 +30,6 @@ import Foundation
 extension AppAttestation {
     // MARK: - Accepted App Attest Key Data
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep existing saved App Attest key data
-     readable
-     The saved Mobile SDK device identifier and Apple App Attest key identifier
-     keep their original format. Optional fields identify the attempt that
-     registered this key with Salesforce, its account/request identifiers, and
-     whether Apple has rejected the key. The Apple key remains shared by this
-     app on this device. The Swift registrationRequestIdentifiers property
-     keeps the saved JSON field name registrationContext.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Keychain data identifying an App Attest key Salesforce accepted. It
     /// stores identifiers and acceptance details, never the Apple private key.
     struct AttestationKeychainItem: Codable, Equatable, Sendable {
@@ -75,16 +64,6 @@ extension AppAttestation {
 
     // MARK: - Salesforce App Attestation Request Identifiers
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Identify the Salesforce host, OAuth app and
-     Mobile SDK credentials for this attempt
-     AppAttestationRequestIdentifiers saves the SDK device identifier,
-     authentication host (OAuthCredentials.domain), configured Salesforce OAuth
-     app client ID (clientId) and optional Mobile SDK identifier for these
-     credentials (identifier). The host is lowercased; the client ID and
-     credential identifier are compared as exact text.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Mobile SDK device and credential identifiers, Salesforce authentication
     /// host and Salesforce OAuth client ID for an App Attestation request.
     struct AppAttestationRequestIdentifiers: Codable, Equatable, Sendable {
@@ -140,15 +119,6 @@ extension AppAttestation {
 
         // MARK: - Decoding
 
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Compare restored Salesforce
-         authentication hosts consistently
-         JSON decoding uses AppAttestationRequestIdentifiers's normal
-         initializer, lowercasing the Salesforce authentication host. The
-         configured Salesforce OAuth client ID and Mobile SDK identifier for
-         these credentials retain their original text.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         /// Decodes Salesforce App Attestation request identifiers with a
         /// lowercased Salesforce authentication host.
         ///
@@ -170,17 +140,6 @@ extension AppAttestation {
 
     // MARK: - Pending App Attest Key Registration with Salesforce
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Save progress while registering an App
-     Attest key with Salesforce
-     PendingAppleAppAttestKeyRegistration saves the account/request
-     identifiers, attempt UUID, Apple App Attest key identifier and exact
-     Salesforce challenge hash when available. The saved step describes
-     confirmed progress. A missing result never means an Apple or Salesforce
-     request can safely be repeated. The Swift requestIdentifiers property
-     keeps the saved JSON field name context.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Saved progress for registering an App Attest key with Salesforce,
     /// including request identifiers and any Apple key/challenge data already
     /// obtained. Unknown results remain saved rather than implying another
@@ -278,15 +237,6 @@ extension AppAttestation {
 
         // MARK: - Progress Changes
 
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Increase the saved attempt revision
-         after each step
-         Each change writes schema 2 and increments the revision number for
-         this attempt to register an App Attest key with Salesforce. A late
-         result cannot overwrite data with a different revision. Reaching the
-         integer limit fails rather than reusing an old number.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         /// Updates the step, saved-data format version and revision of this
         /// attempt to register an Apple App Attest key with Salesforce. Throws
         /// if the revision cannot be increased.
@@ -307,16 +257,6 @@ extension AppAttestation {
 
         // MARK: - Saved-Data Validation
 
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Check that saved App Attest attempt data
-         fits its step
-         The pending-attempt decoder accepts schema versions 1 and 2. Version 2
-         can record an Apple key-generation request before it returns, and a
-         returned key before Salesforce supplies a challenge. Later steps
-         require the actual challenge hash and Apple attestation object where
-         applicable.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         /// Indicates whether the saved format version and required fields are
         /// valid for the saved step.
         var hasValidShape: Bool {

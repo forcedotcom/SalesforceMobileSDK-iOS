@@ -27,15 +27,6 @@
 
 import Foundation
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Name only a supported setting, same-account
- credential or Salesforce-input correction
- The method may ask the app to enable the existing setting, use SDK credentials
- for the same intended account, correct the Salesforce authentication host or
- correct the configured Salesforce OAuth app's client ID. None resets or
- replaces an Apple key.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Supported prerequisite named by actionRequired before the app invokes the
 /// same explicit App Attestation method again. Raw String values also appear
 /// under requiredActionKey in NSError.userInfo.

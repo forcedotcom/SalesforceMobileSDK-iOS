@@ -32,16 +32,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
 
     // MARK: - Saved-Data Inspection
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read supported saved App Attest steps
-     without calling either service
-     After checking the original account/attempt, enablement and Apple device
-     support, we read the accepted App Attest key and unfinished attempt to
-     register it with Salesforce. The result lists supported internal steps
-     with comparison values; no Apple or Salesforce request is sent. This is
-     intended for testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns supported saved App Attestation actions and comparison values
     /// for the supplied SDK request without changing Keychain data or
     /// contacting Apple or Salesforce.
@@ -76,16 +66,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
 
     // MARK: - Controlled Saved-Data Actions
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Run one internal saved step only if the
-     inspected data still matches
-     The saved App Attest key identifier and unfinished Salesforce registration
-     attempt must still match the earlier comparison before this call marks the
-     App Attestation Coordinator busy. It uses the normal functions to make
-     Apple assertions or register App Attest keys with Salesforce. Apps do not
-     select these internal steps. This is intended for testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Performs the specified saved App Attestation action if the original SDK
     /// request and saved-data comparison values remain valid.
     ///
@@ -129,16 +109,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
                 && readSDKDeviceIdentifier() == requestIdentifiers.attestationId
         }
         do {
-            /*
-             TEMPORARY REVIEW WALKTHROUGH: Keep Apple assertions, repeated
-             attestKey calls and local saving distinct
-             A fresh Apple assertion requires an App Attest key accepted by
-             Salesforce. Repeating attestKey requires saved awaitingApple.
-             Local completion requires confirmed Salesforce acceptance of that
-             key. None of these paths repeats a Salesforce request whose result
-             is unknown.
-             END TEMPORARY REVIEW WALKTHROUGH
-             */
             switch operation {
             case .generateSalesforceAttestationParameter:
                 guard let registered = savedKeyAndRegistrationData.registered else {
@@ -208,15 +178,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
             throw CancellationError()
         } catch let error
             as InternalAppAttestationRecoveryError
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Keep the specific reason an internal App
-         Attest step failed
-         The internal helper preserves native cancellation and distinguishes
-         changed requests, Keychain failures and Apple errors. An unknown
-         result from registering the App Attest key with Salesforce stays
-         unknown; these details are not extra public error categories.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         { throw error } catch let error as DCError {
             throw InternalAppAttestationRecoveryError.appleAppAttestOrUnderlyingOperationFailed(
                 code: error.code.rawValue
@@ -259,16 +220,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
 
     // MARK: - Comparison and Action Helpers
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Change comparison values after the saved
-     Apple-key data changes
-     Changing the saved identifier of an App Attest key Salesforce accepted or
-     its unfinished Salesforce registration attempt generates new comparison
-     UUIDs in the App Attestation Coordinator. An internal call cannot execute
-     using comparison values from before that change. This is intended for
-     testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns comparison values for saved App Attest key and Salesforce key-
     /// registration data.
     ///
@@ -297,16 +248,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Choose internal steps from confirmed Apple
-     and Salesforce results
-     A key accepted by Salesforce permits a fresh Apple assertion.
-     awaitingApple permits another attestKey with the saved inputs. Confirmed
-     Salesforce acceptance permits matching local completion. Missing or
-     unknown results do not allow a repair step. This is intended for testing
-     purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the saved App Attestation actions available for the supplied
     /// request and saved data.
     ///
@@ -351,16 +292,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         return operations
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Version the saved Salesforce key attempt for
-     this valid account/request
-     The internal helper checks the unchanged pending attempt and the original
-     account/attempt's AppAttestationRequestValidity before increasing its
-     revision. A new AppAttestationRequestValidity gets a fresh revision check;
-     it cannot take over another account's unfinished Salesforce request. This
-     is intended for testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Updates the revision of a saved attempt to register an Apple App Attest
     /// key with Salesforce for the original SDK request.
     ///
@@ -393,15 +324,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Stop when Apple or Salesforce has no
-     confirmed saved result
-     A started Apple attestKey call or Salesforce request to register the App
-     Attest key cannot safely be repeated when its outcome was not saved. Other
-     unsupported steps fail too; Mobile SDK does not invent Salesforce
-     confirmation.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the failure describing why a saved attempt to register an Apple
     /// App Attest key with Salesforce cannot be completed.
     ///
@@ -430,16 +352,6 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         return .unsupportedAppAttestationRecovery(.savedSalesforceAppAttestKeyAcceptanceMissing)
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Discard earlier comparisons after a Keychain
-     write
-     Writing saved App Attest key identifiers or progress for registering those
-     keys with Salesforce changes the App Attestation Coordinator's comparison
-     UUIDs. The next inspection must read fresh saved data. These UUIDs detect
-     changes within that coordinator; they do not make Keychain writes atomic
-     across processes. This is intended for testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Invalidates comparison values for saved App Attest key and Salesforce
     /// key-registration data. Intended for use by AppAttestationCoordinator
     /// only. This is intended for testing purposes only.

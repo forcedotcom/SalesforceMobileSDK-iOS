@@ -206,15 +206,6 @@ public final class FrontdoorBridgeLoginSnapshot: NSObject {
 /// invalid when the attempt ends.
 @objc(SFSDKAuthAttempt)
 public final class AuthAttempt: NSObject {
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Check whether this login attempt still
-     permits App Attestation work
-     Each AuthAttempt has a AppAttestationRequestValidity used by App
-     Attestation checks created for that attempt. Cancelling, replacing or
-     releasing the AuthAttempt invalidates those checks while preserving saved
-     data for registering its App Attest key with Salesforce.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// App Attestation validity check for this Mobile SDK authentication
     /// attempt. Becomes invalid when the attempt is cancelled, replaced or
     /// released.
@@ -232,16 +223,6 @@ public final class AuthAttempt: NSObject {
     /// App Attestation checks.
     @objc public func invalidate() {
         stateLock.lock()
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Invalidate this attempt's App
-         Attestation checks before publishing cancellation
-         While AuthAttempt.stateLock is held, we invalidate
-         appAttestationRequestValidity before setting the existing invalidated
-         flag. Once cancellation is visible, the previous attempt cannot pass
-         final App Attestation checks. deinit below also invalidates
-         appAttestationRequestValidity when this attempt is released.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         appAttestationRequestValidity.invalidate()
         invalidated = true
         stateLock.unlock()

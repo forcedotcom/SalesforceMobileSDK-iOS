@@ -29,15 +29,6 @@ import Foundation
 
 // MARK: - App Attestation Failure Categories
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Tell the app whether the same method can be
- called again
- retry means Mobile SDK established that repeating this same method with the
- same account/request inputs is safe. actionRequired names a supported
- prerequisite; failed gives no supported recovery. Native cancellation keeps
- its original error. Mobile SDK does not schedule another call.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Failure classification indicating whether the same App Attestation method
 /// can be retried, a supported prerequisite is required, or no supported
 /// recovery is available. Task and URL cancellation retain their native
@@ -57,16 +48,6 @@ public enum AppAttestationOperationError: Error, Equatable, Sendable, CustomNSEr
     /// generating a replacement key.
     case failed
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Expose the explicit-method error category
-     through NSError
-     These NSError codes and category/action fields describe failures from
-     registerAppAttestKeyWithSalesforce and
-     generateSalesforceAttestationParameter. Salesforce OAuth errors retain
-     their original domain and code; any added App Attestation category
-     supplements those fields.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// NSError.domain for failures thrown directly by the explicit methods.
     /// This error namespace is separate from the Salesforce authentication
     /// hostname; existing OAuth errors retain their own domain.
@@ -100,14 +81,6 @@ public enum AppAttestationOperationError: Error, Equatable, Sendable, CustomNSEr
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read the App Attestation category through
-     existing Swift error wrappers
-     The initializer reads our Swift error or its NSError category/action
-     fields, including errors carried inside UserAccountManagerError. Unrelated
-     failures and native cancellation return no App Attestation classification.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Creates an App Attestation classification for a Swift error, an
     /// underlying UserAccountManagerError error or recognized NSError
     /// metadata. Returns nil for unrelated errors, cancellation or
@@ -159,15 +132,6 @@ extension AppAttestation {
     // MARK: - Salesforce OAuth Error Annotation
 
     /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep a Salesforce OAuth error without
-     promising another token request
-     app_attest_failed and app_attest_failed_retry do not prove that an
-     authorization code remains unused or that refresh-token rotation can be
-     recovered. We preserve the OAuth error and add failed. No authorization-
-     code exchange or token refresh is automatically repeated.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
-    /*
      After token dispatch, an App Attestation wire label cannot prove that the
      authorization code is unconsumed or refresh-token rotation is recoverable.
      Preserve exact OAuth errors while withholding a stronger replay promise.
@@ -198,13 +162,6 @@ extension AppAttestation {
 
     // MARK: - Cancellation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep cancellation as cancellation
-     Task cancellation and URL cancellation remain their original errors even
-     when another SDK error contains them. They must not become retry or
-     actionRequired for either explicit App Attestation method.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws task cancellation or a cancellation error contained in the
     /// supplied error. Returns normally for unrelated errors.
     ///
@@ -217,14 +174,6 @@ extension AppAttestation {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Find cancellation inside a limited number of
-     error wrappers
-     We look for task or URL cancellation directly, inside RestClient errors or
-     inside NSError's underlying error. The depth limit stops an incorrectly
-     nested error from causing an endless search.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns a cancellation error found in the supplied error or its
     /// recognized underlying errors, or nil if none is found.
     ///

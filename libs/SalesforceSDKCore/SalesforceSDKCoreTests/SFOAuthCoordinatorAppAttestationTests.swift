@@ -112,15 +112,6 @@ final class SFOAuthCoordinatorAppAttestationTests: XCTestCase, SFOAuthCoordinato
         XCTAssertEqual(lastFailureError?.domain, kSFOAuthErrorDomain)
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Test an OAuth failure category without
-     promising code reuse
-     The Salesforce app_attest_failed_retry value, OAuth error domain and
-     message must be preserved at delegate delivery. The extra category is
-     failed because that token response does not prove another authorization-
-     code exchange is safe.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     func test_givenRetryWireLabel_whenDelegateReceivesFailure_thenNoUnprovenOAuthReplayPromise() throws {
         try handleTokenResponse(errorCode: appAttestFailedRetry)
         let error = try XCTUnwrap(lastFailureError)
@@ -130,14 +121,6 @@ final class SFOAuthCoordinatorAppAttestationTests: XCTestCase, SFOAuthCoordinato
         XCTAssertEqual(error.localizedDescription, attestationMessage)
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Test no App Attestation category for
-     invalid_grant
-     An unrelated Salesforce invalid_grant response must keep its existing
-     OAuth failure behavior. It must not acquire an App Attestation retry,
-     actionRequired or failed category.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     func test_givenUnrelatedGrantFailure_whenDelegateReceivesFailure_thenNoAttestationClassification() throws {
         try handleTokenResponse(errorCode: invalidGrant)
         XCTAssertNil(AppAttestationOperationError(classifying: try XCTUnwrap(lastFailureError)))

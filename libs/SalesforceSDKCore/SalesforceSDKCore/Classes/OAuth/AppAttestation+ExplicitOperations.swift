@@ -32,16 +32,6 @@ extension AppAttestation {
 
     // MARK: - Apple App Attest Key Registration with Salesforce
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Register the App Attest key with Salesforce
-     without app-selected steps
-     registerAppAttestKeyWithSalesforce continues a supported saved attempt to
-     register an App Attest key with Salesforce or finishes saving Salesforce's
-     confirmed acceptance. It checks the original account/attempt and SDK
-     device identifier before success. It returns neither an Apple assertion
-     nor an OAuth token.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Registers an Apple App Attest key with Salesforce or completes local
     /// storage of Salesforce's confirmed key acceptance. Repeating a
     /// successful call makes no further request to register that key.
@@ -95,16 +85,6 @@ extension AppAttestation {
 
     // MARK: - Salesforce Attestation Parameter Generation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Create an Apple assertion only after
-     Salesforce accepted the key
-     generateSalesforceAttestationParameter requires an App Attest key already
-     registered with Salesforce. It returns a new Apple assertion encoded in
-     Mobile SDK's Salesforce attestation parameter. It never sends a Salesforce
-     request to register the key or makes an enclosing OAuth exchange safe to
-     repeat.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns a Salesforce attestation parameter containing a fresh Apple
     /// assertion in Mobile SDK's base64 JSON wrapper. Requires an App Attest
     /// key already accepted by Salesforce and does not register a key.
@@ -163,15 +143,6 @@ extension AppAttestation {
 
     // MARK: - Request Validation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Require the intended Salesforce
-     authentication host, OAuth app and exact credentials
-     Known bad host or Salesforce OAuth client-ID input gets a concrete
-     correction. A copied credential object gets useCurrentAccountCredentials
-     only if Mobile SDK has usable credentials for that same intended account;
-     otherwise the method returns failed.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns request identifiers and an original-request validity check for
     /// SDK-recognized credentials, or throws an App Attestation failure
     /// category.
@@ -248,15 +219,6 @@ extension AppAttestation {
 
     // MARK: - Failure Delivery
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Recheck the account or login attempt before
-     returning retry
-     Before delivering a failure, we recheck the original account/credentials
-     relationship or authentication attempt and the SDK device identifier. A
-     busy call cannot deliver retry if that account or attempt became invalid
-     while it waited.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws the App Attestation failure category for an explicit request,
     /// preserving cancellation and rejecting invalidated requests.
     ///

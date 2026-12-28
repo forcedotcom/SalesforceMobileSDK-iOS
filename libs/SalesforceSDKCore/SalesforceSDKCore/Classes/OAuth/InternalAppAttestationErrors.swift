@@ -30,15 +30,6 @@ import Foundation
 // MARK: - Internal Preparation Failures
 
 extension AppAttestation {
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep detailed preparation failures inside
-     Mobile SDK
-     These internal errors distinguish failed Keychain access, changed account
-     or request identifiers, overlapping calls and unknown Apple or Salesforce
-     results. The explicit public methods translate them into retry,
-     actionRequired or failed.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Internal failures while preparing Apple App Attest data for Salesforce
     /// App Attestation.
     enum InternalAppAttestationError: Error, Equatable {
@@ -71,15 +62,6 @@ extension AppAttestation {
 
 // MARK: - Internal Saved-Action Failures
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Keep detailed Apple, Salesforce and Keychain
- failures internal
- The internal step tests use these specific reasons for failure while
- registering an App Attest key with Salesforce or creating an assertion. The
- public methods report their supported retry, actionRequired or failed category
- instead.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Internal failures during saved Apple App Attest actions and Salesforce
 /// attestation-parameter preparation.
 enum InternalAppAttestationRecoveryError: Error, Equatable {
@@ -138,15 +120,6 @@ enum InternalAppAttestationRecoveryError: Error, Equatable {
 
 // MARK: - Unsupported Saved Actions
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Explain why the saved App Attest attempt cannot
- be completed
- Missing Salesforce confirmation, unknown Apple/Salesforce results, damaged
- saved data and an unusable Apple key are distinct internal reasons. Deleting
- their evidence cannot establish that registering the key with Salesforce
- succeeded or is safe to repeat.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Internal reason Mobile SDK cannot complete the requested saved step for an
 /// App Attest key; none supplies a reset or replacement-key instruction.
 enum UnsupportedSavedAppAttestationActionReason: Equatable, Sendable {
@@ -176,15 +149,6 @@ enum UnsupportedSavedAppAttestationActionReason: Equatable, Sendable {
 
 // MARK: - Keychain Failure Operations
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Identify which Keychain read, write or removal
- failed
- These internal values distinguish saving progress for registering the App
- Attest key with Salesforce from saving the key Salesforce accepted. They also
- distinguish readback and unfinished-attempt removal. An error does not imply
- earlier writes were undone.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Identifies the Keychain read, write, verification or removal that failed
 /// for saved Apple App Attest key identifiers or attempts to register those
 /// keys with Salesforce. A failure does not imply earlier writes were undone.

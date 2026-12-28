@@ -32,16 +32,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Accepted App Attest Key Selection
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Use an accepted App Attest key or continue
-     its Salesforce request
-     The optional attestationIfEnabled path and
-     registerAppAttestKeyWithSalesforce share this code for registering an
-     Apple App Attest key with Salesforce. Damaged, conflicting or uncertain
-     saved progress stops the call rather than permitting another key to be
-     generated.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the identifier of an App Attest key accepted by Salesforce,
     /// registering a key or completing compatible saved registration progress
     /// when necessary.
@@ -74,15 +64,6 @@ extension AppAttestationCoordinator {
             throw AppAttestation.InternalAppAttestationError
                 .appAttestKeyRegistrationWithSalesforceCannotContinue
         }
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Check saved data for registering an App
-         Attest key with Salesforce
-         The saved attempt must have a supported format and the same SDK device
-         identifier. Continuing also requires the same Salesforce
-         authentication host, Salesforce OAuth app client ID and optional
-         identifier for the Mobile SDK credential set.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         if let retained {
             guard retained.hasValidShape else {
                 throw AppAttestation.InternalAppAttestationError
@@ -100,15 +81,6 @@ extension AppAttestationCoordinator {
 
         // Reuse an accepted key without removing another account's unfinished
         // attempt.
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Use the accepted Apple key without
-         deleting another account's work
-         The App Attest key accepted by Salesforce is shared by this app on
-         this device. Another account may use that compatible key, but only the
-         account/request named in the saved confirmed attempt may remove its
-         unfinished local cleanup data.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         if let key = try whileRequestIsValid(
             requestValidity,
             {
@@ -155,16 +127,6 @@ extension AppAttestationCoordinator {
         // Continue matching saved work, or save key-generation progress before
         // calling Apple.
         var pending: AppAttestation.PendingAppleAppAttestKeyRegistration
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Match this Salesforce host, OAuth app
-         and SDK credential set before continuing
-         Without an App Attest key already accepted by Salesforce, all saved
-         identifiers must match: SDK device, Salesforce authentication host,
-         Salesforce OAuth app client ID and optional Mobile SDK identifier for
-         these credentials. Another account cannot take over this unfinished
-         attempt.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         if let restored = retained {
             guard restored.requestIdentifiers == requestIdentifiers else {
                 throw AppAttestation.InternalAppAttestationError
@@ -172,15 +134,6 @@ extension AppAttestationCoordinator {
             }
             pending = restored
         } else {
-            /*
-             TEMPORARY REVIEW WALKTHROUGH: Save that Apple key generation is
-             about to start
-             Before calling Apple generateKey, Mobile SDK saves generatingKey.
-             If no confirmed result is saved, a later call cannot know which
-             key Apple created and must not request another. No made-up key
-             identifier or challenge hash is stored.
-             END TEMPORARY REVIEW WALKTHROUGH
-             */
             pending = AppAttestation.PendingAppleAppAttestKeyRegistration(
                 requestIdentifiers: requestIdentifiers,
                 attemptId: UUID(),
@@ -199,15 +152,6 @@ extension AppAttestationCoordinator {
                 throw AppAttestation.InternalAppAttestationError
                     .appAttestKeyRegistrationWithSalesforceCannotContinue
             }
-            /*
-             TEMPORARY REVIEW WALKTHROUGH: Save the returned App Attest key
-             identifier before a Salesforce challenge
-             Once Apple returns its key identifier, Mobile SDK saves it to the
-             unchanged original attempt before checking cancellation or
-             requesting the first Salesforce challenge. A later eligible call
-             can use that same identifier if challenge retrieval fails.
-             END TEMPORARY REVIEW WALKTHROUGH
-             */
             pending.keyId = key
             try pending.advance(to: .appleAppAttestKeyIdentifierSaved)
             // Save the returned Apple key identifier before request validation
@@ -218,15 +162,6 @@ extension AppAttestationCoordinator {
 
         // Save the Salesforce challenge hash before requesting the Apple
         // attestation object.
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Keep the Apple key when the first
-         Salesforce challenge fails
-         The returned App Attest key is already saved. A successful Salesforce
-         challenge is hashed into clientDataHash for Apple attestKey; a failed
-         challenge leaves the same key available without generating a
-         replacement.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         if pending.phase == .appleAppAttestKeyIdentifierSaved {
             try await validateOriginalAppAttestationRequest(
                 pending,
@@ -260,15 +195,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Apple App Attest Key Registration with Salesforce
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Continue the saved steps for registering the
-     App Attest key with Salesforce
-     This method obtains Apple's attestation object for the retained key, sends
-     it to Salesforce, or finishes saving Salesforce's confirmed acceptance
-     locally. registerAppAttestKeyWithSalesforce chooses the supported next
-     step; the app does not choose an internal step.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Completes a supported saved attempt to register an Apple App Attest key
     /// with Salesforce and returns its accepted key identifier.
     ///
@@ -300,14 +226,6 @@ extension AppAttestationCoordinator {
         // Obtain the Apple attestation object only from a supported saved
         // step.
         switch pending.phase {
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Save that Apple attestKey is starting
-         We save attesting before asking Apple to attest the saved App Attest
-         key with the exact saved challenge hash. If the process stops without
-         saving the result, a later call must keep that outcome unknown rather
-         than repeat attestKey.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         case .appleAppAttestKeyAndSalesforceChallengeHashSaved,
             .appleAttestationServerUnavailable:
             try await validateOriginalAppAttestationRequest(
@@ -328,30 +246,12 @@ extension AppAttestationCoordinator {
                 // Only Apple's documented retryable outcome permits another
                 // attestKey call with these exact inputs. Unknown outcomes
                 // remain interrupted, including process termination.
-                /*
-                 TEMPORARY REVIEW WALKTHROUGH: Retain the exact inputs after
-                 Apple serverUnavailable
-                 Apple serverUnavailable permits a later attestKey call with
-                 the same App Attest key identifier and clientDataHash. We save
-                 and read back awaitingApple even if cancellation or account
-                 changes prevent the original call from continuing.
-                 END TEMPORARY REVIEW WALKTHROUGH
-                 */
                 if let dcError = error as? DCError, dcError.code == .serverUnavailable {
                     appleAttestationServerUnavailableConfirmed = true
                     try validateUnchangedSavedKeyRegistration(pending)
                     try pending.advance(to: .appleAttestationServerUnavailable)
                     try savePendingSalesforceKeyRegistration(pending)
                     savedAppAttestationRequestStarted = nil
-                /*
-                 TEMPORARY REVIEW WALKTHROUGH: Save Apple's rejection of this
-                 pending App Attest key
-                 Apple invalidKey changes this unchanged attempt to unusable.
-                 Its saved key and request details remain, so neither this call
-                 nor a later call treats the failure as permission to generate
-                 another key.
-                 END TEMPORARY REVIEW WALKTHROUGH
-                 */
                 } else if let dcError = error as? DCError, dcError.code == .invalidKey {
                     try validateUnchangedSavedKeyRegistration(pending)
                     try pending.advance(to: .appleAppAttestKeyRejected)
@@ -369,30 +269,12 @@ extension AppAttestationCoordinator {
                 throw InternalAppAttestationRecoveryError
                     .appleResultOrSavedAppAttestDataInvalidForRequest
             }
-            /*
-             TEMPORARY REVIEW WALKTHROUGH: Save Apple's attestation object only
-             to its original attempt
-             The returned Apple attestation object is saved only if the
-             original attempt to register the App Attest key with Salesforce
-             has not changed. A cancelled or replaced call may preserve that
-             result but cannot send a stale Salesforce request.
-             END TEMPORARY REVIEW WALKTHROUGH
-             */
             pending.attestation = attestation
             try pending.advance(to: .appleAttestationObjectSaved)
             try savePendingSalesforceKeyRegistration(pending)
             savedAppAttestationRequestStarted = nil
         case .appleAttestationObjectSaved, .salesforceAppAttestKeyAcceptanceSaved:
             break
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Stop when an Apple or Salesforce outcome
-         is not safe to repeat
-         A request with no saved result, an Apple key known to be unusable, or
-         a rejected attempt to register an App Attest key with Salesforce
-         cannot be restarted here. These cases never fall through to generating
-         a new App Attest key.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         case .requestingAppleAttestationObject, .registeringAppAttestKeyWithSalesforce,
             .generatingAppleAppAttestKey, .appleAppAttestKeyIdentifierSaved,
             .appleAppAttestKeyRejected, .appAttestKeyRequestToSalesforceInvalid:
@@ -402,15 +284,6 @@ extension AppAttestationCoordinator {
 
         // Register the saved Apple App Attest key and attestation object with
         // Salesforce.
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Send Apple's attestation object to
-         Salesforce for this key
-         We require the saved Apple attestation object and a still-valid
-         account/request, then save registering before calling Salesforce. This
-         request registers the App Attest key with Salesforce; it does not
-         exchange OAuth tokens.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         if pending.phase == .appleAttestationObjectSaved {
             guard let attestation = pending.attestation else {
                 throw AppAttestation.InternalAppAttestationError
@@ -434,16 +307,6 @@ extension AppAttestationCoordinator {
                 )
             } catch {
                 try AppAttestation.preserveCancellation(error)
-                /*
-                 TEMPORARY REVIEW WALKTHROUGH: Distinguish an invalid local
-                 request from an unknown Salesforce result
-                 A locally invalid request to register the App Attest key with
-                 Salesforce is saved as rejected. Other failures leave the
-                 Salesforce outcome unknown unless success was confirmed. An
-                 HTTP error alone does not prove that Salesforce request or an
-                 OAuth token request is safe to repeat.
-                 END TEMPORARY REVIEW WALKTHROUGH
-                 */
                 if case .invalidRequest = error as? RestClientError {
                     try validateUnchangedSavedKeyRegistration(pending)
                     try pending.advance(to: .appAttestKeyRequestToSalesforceInvalid)
@@ -456,16 +319,6 @@ extension AppAttestationCoordinator {
                 throw error
             }
             try validateUnchangedSavedKeyRegistration(pending)
-            /*
-             TEMPORARY REVIEW WALKTHROUGH: Save that Salesforce accepted the
-             App Attest key
-             After Salesforce confirms it accepted the App Attest key, Mobile
-             SDK saves serverRegistered before saving the accepted key
-             identifier locally. Apple's now-unused attestation object is
-             removed from the pending data. A later call can finish local
-             storage without sending the request again.
-             END TEMPORARY REVIEW WALKTHROUGH
-             */
             try pending.advance(to: .salesforceAppAttestKeyAcceptanceSaved)
             // Salesforce accepted the App Attest key; its saved Apple
             // attestation object is no longer needed.
@@ -499,16 +352,6 @@ extension AppAttestationCoordinator {
                 throw AppAttestation.InternalAppAttestationError
                     .savedAppAttestDataDoesNotMatchRequest
             }
-            /*
-             TEMPORARY REVIEW WALKTHROUGH: Read back the accepted App Attest
-             key identifier before deleting attempt data
-             We save the App Attest key identifier with the device identifier
-             and details of the attempt Salesforce accepted, then read it back.
-             Only matching unfinished attempt data is removed. A failed write,
-             readback or removal cannot silently count as full local
-             completion.
-             END TEMPORARY REVIEW WALKTHROUGH
-             */
             let item = AppAttestation.AttestationKeychainItem(
                 attestationId: requestIdentifiers.attestationId,
                 keyId: key,
@@ -539,15 +382,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Registration Completion and Failure Helpers
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Try saving Salesforce's confirmed Apple-key
-     acceptance once more
-     Only saved, read-back confirmation that Salesforce accepted the App Attest
-     key permits this extra local attempt. It may write the accepted-key data,
-     read it back or remove unfinished-attempt data; it never calls Apple
-     attestKey or Salesforce registerkey again.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Finishes local storage of confirmed Salesforce acceptance of an Apple
     /// App Attest key. Propagates cancellation.
     ///
@@ -597,15 +431,6 @@ extension AppAttestationCoordinator {
         return false
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Remove only this call's attempt that never
-     reached Apple generateKey
-     If the initial Keychain write failed before any Apple call started, this
-     call may remove its own unissued generatingKey data and verify absence
-     before offering retry. A restored attempt with an unknown Apple generation
-     result cannot be removed this way.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// After a Keychain failure, removes this call's saved attempt to register
     /// an Apple App Attest key with Salesforce if no Apple or Salesforce
     /// request has started. Throws retry when no saved attempt or accepted key
@@ -660,15 +485,6 @@ extension AppAttestationCoordinator {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Offer retry only from verified progress for
-     this Salesforce key request
-     The account/request identifiers and attempt UUID must still match. The
-     saved step and failed call must prove registerAppAttestKeyWithSalesforce
-     can run again safely. Unknown Apple key-generation, Apple attestation or
-     Salesforce acceptance outcomes remain failed and are not erased.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Classifies a failure to register an Apple App Attest key with
     /// Salesforce as retry or failed, based on verified saved progress.
     ///

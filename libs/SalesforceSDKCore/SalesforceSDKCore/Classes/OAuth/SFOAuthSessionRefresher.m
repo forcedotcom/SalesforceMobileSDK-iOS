@@ -43,15 +43,6 @@ SFSDK_USE_DEPRECATED_BEGIN
 
 @end
            
-/*
- TEMPORARY REVIEW WALKTHROUGH: Declare private Swift methods used by OAuth
- refresh
- The existing refresher requests an optional Salesforce attestation parameter
- for its exact credentials and obtains compatible App Attestation error
- categories. These declarations do not ask the app to choose steps for
- registering the Apple key with Salesforce.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 @interface SFSDKAppAttestation (SalesforceAppAttestationOAuthRefreshClient)
 /// Annotates recognized Salesforce App Attestation OAuth refresh failures with
 /// the `failed` category.
@@ -128,16 +119,6 @@ SFSDK_USE_DEPRECATED_BEGIN
 
     // Capture the exact credentials, Salesforce authentication host and OAuth
     // client ID.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep the Salesforce attestation parameter
-     tied to this refresh request
-     The credential object, Salesforce authentication host, configured
-     Salesforce OAuth client ID and native-request check must still match when
-     preparation of the Salesforce attestation parameter completes. If optional
-     preparation returns nil, the existing refresh flow still determines the
-     OAuth result.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     SFOAuthCredentials *appAttestationCredentials = self.credentials;
     NSString *salesforceAuthenticationHost = [appAttestationCredentials.domain copy];
     NSString *salesforceOAuthClientIdentifier = [appAttestationCredentials.clientId copy];
@@ -256,15 +237,6 @@ SFSDK_USE_DEPRECATED_BEGIN
 }
 
 - (void)completeWithError:(NSError *)error {
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep the refresh failure callback without
-     promising another token request
-     Before delivering the existing NSError, we add the same conservative App
-     Attestation category used by code exchange. Original OAuth error fields
-     and local token values remain available; no refresh request is
-     automatically repeated.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     error = [SFSDKAppAttestation oauthErrorWithAppAttestationCategory:error];
     [SFSDKCoreLogger e:[self class] format:@"%@ Refresh failed with error: %@", NSStringFromSelector(_cmd), error];
 

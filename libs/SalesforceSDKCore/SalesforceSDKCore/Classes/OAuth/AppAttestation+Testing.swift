@@ -31,16 +31,6 @@ extension AppAttestation {
 
     // MARK: - Saved-Data Inspection
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Inspect supported internal steps without
-     contacting Apple or Salesforce
-     This internal method reads which saved App Attest steps can run and
-     rechecks the original account or authentication attempt before returning.
-     An empty result describes supported steps only; it does not permit
-     deleting data or replacing the Apple key. This is intended for testing
-     purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the supported saved App Attestation actions for the supplied
     /// SDK request without changing Keychain data or contacting Apple or
     /// Salesforce. Throws userAccountManagerAppAttestationDisabled when
@@ -90,17 +80,6 @@ extension AppAttestation {
 
     // MARK: - Controlled Saved-Data Actions
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Check saved App Attest data before executing
-     an internal step
-     The internal method reads the saved accepted App Attest key identifier and
-     unfinished Salesforce registration attempt, then passes their comparison
-     values to the App Attestation Coordinator. It checks the original SDK
-     account or authentication attempt again before returning. Changed data
-     causes failure without an automatic retry. This is intended for testing
-     purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Performs a supported saved App Attestation action if the original SDK
     /// request and saved-data comparison values remain valid. Changed data or
     /// an invalid request prevents completion; no automatic retry is
@@ -158,15 +137,6 @@ extension AppAttestation {
 
     // MARK: - Test Validation Helpers
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Reject a late failure after logout or
-     attempt cancellation
-     Cancellation keeps its original error. For other failures, we check
-     whether the original SDK account/credentials relationship or
-     authentication attempt remains valid before returning information about
-     another possible App Attestation call.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws if the supplied error or current task indicates cancellation, or
     /// the original SDK request is no longer valid.
     ///

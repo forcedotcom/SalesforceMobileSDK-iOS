@@ -29,16 +29,6 @@ import Foundation
 
 // MARK: - Saved-Action Interface
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Let internal step tests call the shared App
- Attestation Coordinator
- The production App Attestation Coordinator implements this protocol for
- inspecting and executing saved steps for Apple App Attest keys. Test
- substitutes check the original SDK account or authentication attempt and saved
- key-registration data without another production way to register keys with
- Salesforce. This is intended for testing purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Internal interface for inspecting saved App Attest data and performing
 /// supported saved App Attestation actions. This is intended for testing
 /// purposes only.
@@ -87,16 +77,6 @@ protocol SavedAppAttestationActionHandling: Sendable {
 
 // MARK: - Supported Actions
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Keep the old step-selection cases inside Mobile
- SDK
- These internal cases support tests of particular saved steps when registering
- an App Attest key with Salesforce or making an Apple assertion. Apps instead
- call registerAppAttestKeyWithSalesforce or
- generateSalesforceAttestationParameter and let Mobile SDK select the supported
- steps. This is intended for testing purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Supported internal actions for saved Apple App Attest key-registration data
 /// and Salesforce attestation parameters. This is intended for testing
 /// purposes only.
@@ -119,15 +99,6 @@ enum SavedAppAttestationAction: Hashable, Sendable {
 
 // MARK: - Action Results
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Separate Salesforce key acceptance from the
- returned attestation parameter
- The internal result can report that an App Attest key is registered with
- Salesforce, or carry an Apple assertion encoded in the Mobile SDK wrapper.
- assertion(String) is the encoded Salesforce parameter, not raw Apple assertion
- bytes, and must not be logged. This is intended for testing purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Result of a saved App Attestation action: completed Salesforce key
 /// acceptance or a Salesforce attestation parameter. This is intended for
 /// testing purposes only.
@@ -151,16 +122,6 @@ enum SavedAppAttestationActionResult: Equatable, Sendable {
 // MARK: - Saved-Data Comparison Values
 
 extension AppAttestation {
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Identify the saved App Attest data that was
-     inspected
-     The comparison UUIDs identify the accepted App Attest key
-     identifier/details and unfinished attempt to register that key with
-     Salesforce as read by the App Attestation Coordinator. Internal execution
-     rejects comparison values from before that saved data changed. This is
-     intended for testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Comparison values for saved App Attest key data and an unfinished
     /// attempt to register an App Attest key with Salesforce. These are local
     /// values, not Salesforce-issued versions. This is intended for testing
@@ -183,16 +144,6 @@ extension AppAttestation {
         let pendingKeyRegistrationDataVersion: UUID?
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Return supported internal steps with their
-     comparison values
-     AvailableSavedAppAttestationActions pairs the supported saved App Attest
-     steps with the exact storage comparison used to select them. A later
-     execution must check again because the accepted-key or unfinished
-     Salesforce-attempt data may have changed. This is intended for testing
-     purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Supported saved App Attestation actions and their saved-data comparison
     /// values. This is intended for testing purposes only.
     struct AvailableSavedAppAttestationActions: Sendable {

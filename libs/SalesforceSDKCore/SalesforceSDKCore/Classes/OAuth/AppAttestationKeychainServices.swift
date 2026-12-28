@@ -28,14 +28,6 @@
 import Foundation
 import Security
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Group App Attest Keychain storage
- Functions for saving and retrieving App Attest key identifiers and attempts to
- register those keys with Salesforce in Keychain. The production defaults
- remain beside their declarations. Controlled tests supply replacements.
- Replacing these functions is intended for testing purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Functions for saving and retrieving App Attest key identifiers and attempts
 /// to register those keys with Salesforce in Keychain. Production
 /// implementations are provided by default. Replacing these functions is
@@ -43,15 +35,6 @@ import Security
 struct AppAttestationKeychainServices {
     // MARK: - Accepted App Attest Key Storage
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read the accepted App Attest key identifier
-     without hiding Keychain errors
-     An uncached Keychain read distinguishes missing accepted-key data from
-     failed access. The existing cleanup for a changed SDK device identifier
-     remains, but failed removal stops the call instead of assuming the
-     previous saved device/key pair was removed.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the saved App Attest key identifier Salesforce accepted for the
     /// supplied Mobile SDK device identifier, or nil if none matches.
     ///
@@ -95,15 +78,6 @@ struct AppAttestationKeychainServices {
         return nil
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Save the identifier of the App Attest key
-     Salesforce accepted
-     Keychain data keeps the Mobile SDK device identifier, App Attest key
-     identifier and details of Salesforce acceptance. A failed uncached write
-     is reported to the App Attestation Coordinator; it also verifies the saved
-     value by reading Keychain again.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Saves the Apple App Attest key identifier accepted by Salesforce, its
     /// Mobile SDK device identifier and any Salesforce acceptance details.
     ///
@@ -127,14 +101,6 @@ struct AppAttestationKeychainServices {
 
     // MARK: - Unfinished Key Registration with Salesforce
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read Keychain data for registering an App
-     Attest key with Salesforce
-     Only Keychain not-found means there is no saved attempt to register an App
-     Attest key with Salesforce. Failed access or undecodable bytes stop the
-     call rather than allow a new attempt to overwrite uncertainty.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the saved attempt to register an Apple App Attest key with
     /// Salesforce, or nil if none exists.
     ///
@@ -160,15 +126,6 @@ struct AppAttestationKeychainServices {
             )
         }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Write or remove progress for registering an
-     App Attest key with Salesforce
-     We encode the complete saved attempt to register an App Attest key with
-     Salesforce, or remove it after local completion is verified. Already
-     absent is acceptable when removing it; other Keychain failures are
-     reported.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Saves an unfinished attempt to register an Apple App Attest key with
     /// Salesforce, or removes the saved attempt when passed nil.
     ///
@@ -204,14 +161,6 @@ struct AppAttestationKeychainServices {
 
     // MARK: - Complete Saved-Key Inspection
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read saved Salesforce acceptance details
-     without making an assertion
-     Explicit methods read the complete accepted App Attest key data from
-     Keychain. The device, key and completed attempt can be checked without
-     requesting an Apple assertion or contacting Salesforce.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns saved details for the Apple App Attest key Salesforce accepted.
     /// A nil function disables this lookup for controlled tests.
     ///

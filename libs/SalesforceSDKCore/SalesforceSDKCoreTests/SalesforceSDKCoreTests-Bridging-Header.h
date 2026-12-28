@@ -57,15 +57,6 @@
 
 // Tests supply Salesforce token responses while retaining SDK request/parsing
 // code.
-/*
- TEMPORARY REVIEW WALKTHROUGH: Let Swift tests replace only the Salesforce
- token-response transport
- These declarations expose the existing send method so controlled tests can
- supply response bytes while retaining SDK OAuth request construction and
- parsing. No genuine Salesforce token request is sent. This is intended for
- testing purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 @interface SFSDKOAuth2 (SalesforceAppAttestationTransportTesting)
 /// Sends a Salesforce OAuth token request through the transport exposed to
 /// Swift tests.
@@ -87,15 +78,6 @@
     NS_SWIFT_NAME(sendAppAttestationTestTokenRequest(_:endpoint:retry:completion:));
 @end
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Let Swift tests supply local Resources responses
- and clean up their sessions
- The existing REST methods let tests use a session handled entirely by a local
- URLProtocol while retaining production code that builds Resources requests and
- adds their Authorization header. Network identifiers let each test remove its
- own sessions afterwards. This is intended for testing purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 @interface SFRestAPI (SalesforceAppAttestationTransportTesting)
 /// Creates a REST client for the supplied Mobile SDK user account.
 ///

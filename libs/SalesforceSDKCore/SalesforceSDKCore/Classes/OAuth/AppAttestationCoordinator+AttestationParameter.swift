@@ -32,15 +32,6 @@ extension AppAttestationCoordinator {
 
     // MARK: - Salesforce Attestation Parameter Generation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Make an Apple assertion from a new
-     Salesforce challenge
-     Mobile SDK fetches a Salesforce challenge, hashes it and passes the hash
-     to Apple generateAssertion using the App Attest key Salesforce accepted.
-     It then encodes the Apple assertion in the Mobile SDK wrapper. Changed
-     account/request or saved-key data blocks the result.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns a fresh Salesforce attestation parameter for the supplied
     /// accepted App Attest key. Throws if the original request or expected
     /// saved data no longer matches.
@@ -98,15 +89,6 @@ extension AppAttestationCoordinator {
             assertion = try await appleAppAttestServices.generateAppleAssertion(key, hash)
         } catch {
             try AppAttestation.preserveCancellation(error)
-            /*
-             TEMPORARY REVIEW WALKTHROUGH: Remember that Apple rejected a
-             previously accepted App Attest key
-             When Apple returns invalidKey, only the matching saved App Attest
-             key is marked unusable, and only while the original account or
-             attempt remains valid. A later call cannot silently generate
-             another key.
-             END TEMPORARY REVIEW WALKTHROUGH
-             */
             if let dcError = error as? DCError, dcError.code == .invalidKey {
                 try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
                 try whileRequestIsValid(requestValidity) {

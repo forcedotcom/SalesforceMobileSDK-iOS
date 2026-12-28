@@ -1,13 +1,3 @@
-<!--
-TEMPORARY REVIEW WALKTHROUGH: Describe the Apple data used for Salesforce App
-Attestation
-The guide distinguishes Apple's key-attestation object from an Apple assertion,
-Mobile SDK's JSON wrapper and Salesforce's attestation parameter. It also
-describes the existing enablement setting and the exact account or
-authentication-attempt credentials used by these methods.
-END TEMPORARY REVIEW WALKTHROUGH
--->
-
 # Explicit App Attestation operations
 
 App Attestation uses `UserAccountManager.shared.appAttestationEnabled`, which
@@ -36,17 +26,6 @@ another current account does not redirect the original App Attestation call.
 The account-less host/client-ID API stores no credential identifier. These three
 values are distinct from the Mobile SDK device identifier, Apple App Attest key
 identifier and UUID for an attempt to register that key with Salesforce.
-
-<!--
-TEMPORARY REVIEW WALKTHROUGH: Separate registering the Apple key with
-Salesforce from making assertions
-registerAppAttestKeyWithSalesforce continues supported saved steps for
-registering an App Attest key with Salesforce.
-generateSalesforceAttestationParameter instead requires a key Salesforce
-already accepted. Neither returns an OAuth token or requires the app to choose
-a saved internal step.
-END TEMPORARY REVIEW WALKTHROUGH
--->
 
 ## Registering an App Attest key with Salesforce and generating assertions
 
@@ -78,16 +57,6 @@ device. If one SDK account's saved registration attempt confirms Salesforce
 acceptance but awaits local cleanup, another SDK account can use a compatible
 accepted key. It cannot resume or remove the first account's saved attempt to
 register that key with Salesforce.
-
-<!--
-TEMPORARY REVIEW WALKTHROUGH: Explain retry and supported app actions without
-scheduling another call
-The documented errors match the explicit methods: retry the same method when
-safe, perform the named supported prerequisite, or stop with failed. The Swift
-example illustrates these choices; its earlier type-check evidence remains
-unchanged.
-END TEMPORARY REVIEW WALKTHROUGH
--->
 
 ## Three failure categories
 
@@ -150,15 +119,6 @@ The classification also bridges through `NSError.userInfo`, using
 `actionRequired` and `failed`; actions use the Swift case names above. The typed
 Swift initializer reads this same metadata. OAuth errors retain their original
 domain, code, wire string, localization and other information.
-
-<!--
-TEMPORARY REVIEW WALKTHROUGH: Keep App Attestation retry separate from
-repeating an OAuth exchange
-Safe continuation of Apple-key work does not prove that an authorization code
-is unused or a refresh token still works. The guide preserves those limits and
-describes DPoP nonce handling as separate from an app decision to retry.
-END TEMPORARY REVIEW WALKTHROUGH
--->
 
 ## A retry promise belongs to its method
 

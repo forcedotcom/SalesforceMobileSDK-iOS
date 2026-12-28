@@ -27,29 +27,10 @@
 
 import Foundation
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Group Mobile SDK identity and App Attestation
- settings
- Functions for the Mobile SDK device identifier and Salesforce App Attestation
- setting. The production defaults remain beside their declarations. Controlled
- tests supply replacements. Replacing these functions is intended for testing
- purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Functions for the Mobile SDK device identifier and Salesforce App
 /// Attestation setting. Production implementations are provided by default.
 /// Replacing these functions is intended for testing purposes only.
 struct AppAttestationSDKServices {
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read the existing device identifier and App
-     Attestation setting
-     SalesforceManager.deviceId supplies the SDK device identifier, normally
-     initialized from identifierForVendor.
-     UserAccountManager.appAttestationEnabled controls whether Mobile SDK
-     starts work; Apple isSupported reports device support. Turning the setting
-     off does not delete saved Apple-key data.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the Mobile SDK device identifier.
     ///
     /// - Returns: The Mobile SDK device identifier, which is distinct from an

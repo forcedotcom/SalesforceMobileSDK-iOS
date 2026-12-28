@@ -29,30 +29,12 @@ import CryptoKit
 import DeviceCheck
 import Foundation
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Use one App Attestation Coordinator for App
- Attest keys and fresh Apple assertions
- The top-level internal App Attestation Coordinator handles registering Apple
- App Attest keys with Salesforce and requesting fresh Apple assertions.
- AppAttestation keeps the shared instance. Its busy flag remains set across
- waits for Apple or Salesforce, preventing competing key operations.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Coordinates registering Apple App Attest keys with Salesforce and preparing
 /// Salesforce attestation parameters.
 actor AppAttestationCoordinator {
 
     // MARK: - Initialization
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep the chosen Keychain, Apple and
-     Salesforce functions
-     Omitting the four service parameters selects their production defaults.
-     The App Attestation Coordinator retains the selected Apple App Attest,
-     Salesforce API, Keychain and Mobile SDK service functions for its
-     lifetime. Supplying replacements is intended for testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Creates an App Attestation Coordinator with the supplied service
     /// functions or their production defaults.
     ///
@@ -82,15 +64,6 @@ actor AppAttestationCoordinator {
 
     // MARK: - App Attestation Operations
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Prepare an optional Salesforce attestation
-     parameter
-     This call marks the App Attestation Coordinator busy, obtains an App
-     Attest key registered with Salesforce or completes the saved registration
-     attempt, then requests a fresh Apple assertion. It clears the busy flag on
-     success or failure and never retries itself.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns a Salesforce attestation parameter containing a fresh Apple
     /// assertion. Registers an Apple App Attest key with Salesforce when
     /// necessary.
@@ -150,16 +123,6 @@ actor AppAttestationCoordinator {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Choose the saved step for registering the
-     App Attest key with Salesforce
-     The call keeps the App Attestation Coordinator busy and uses the same code
-     as optional attestationIfEnabled preparation to finish supported Apple App
-     Attest/Salesforce steps or save Salesforce's confirmed key acceptance. The
-     app calls registerAppAttestKeyWithSalesforce rather than choosing a saved
-     step.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Registers an Apple App Attest key with Salesforce or completes local
     /// storage of Salesforce's confirmed acceptance for the supplied SDK
     /// request.
@@ -242,15 +205,6 @@ actor AppAttestationCoordinator {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Create an assertion only with the App Attest
-     key Salesforce accepted
-     This method cannot register an App Attest key with Salesforce. It may
-     offer retry after a supported temporary challenge failure or Apple
-     serverUnavailable only while the original account/attempt and saved
-     accepted-key data remain unchanged.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns a fresh Salesforce attestation parameter for an App Attest key
     /// already accepted by Salesforce. Does not register a key.
     ///
@@ -335,16 +289,6 @@ actor AppAttestationCoordinator {
 
     // MARK: - Device Information
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read Apple support and the Mobile SDK device
-     identifier
-     These App Attestation Coordinator helpers read Apple App Attest support
-     and SalesforceManager.deviceId without obtaining Apple attestation objects
-     or assertions. The returned reader lets code on Swift's main actor compare
-     the Mobile SDK device identifier again before returning the Salesforce
-     attestation parameter.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Indicates if Apple App Attest is supported on this device.
     ///
     /// - Returns: `true` when Apple App Attest is supported on this device;
@@ -374,16 +318,6 @@ actor AppAttestationCoordinator {
 
     // MARK: - Request Validation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Check whether an explicit App Attestation
-     call may start
-     We require valid identifiers for the SDK account or authentication
-     attempt, UserAccountManager.appAttestationEnabled, Apple App Attest device
-     support and the expected Mobile SDK device identifier. If another call is
-     using the App Attestation Coordinator, retry is returned without changing
-     that call's busy flag or saved registration data.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Validates an explicit App Attestation request and returns its device
     /// and Salesforce request identifiers. Throws an App Attestation failure
     /// category if the request cannot start.
@@ -425,15 +359,6 @@ actor AppAttestationCoordinator {
         return requestIdentifiers
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Check enablement when each App Attestation
-     call begins
-     A new call checks UserAccountManager.appAttestationEnabled and Apple App
-     Attest support. A call already started may finish if its original account
-     or authentication attempt remains valid; a later call sees the changed
-     setting. Neither toggle deletes saved Apple-key data.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws if Mobile SDK's Salesforce App Attestation is disabled or Apple
     /// App Attest is unsupported on this device. Intended for use by
     /// AppAttestationCoordinator only.
@@ -447,15 +372,6 @@ actor AppAttestationCoordinator {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Combine the Mobile SDK device identifier
-     with the original request identifiers
-     We use the existing SDK device identifier with the Salesforce
-     authentication host, configured Salesforce OAuth client ID and Mobile SDK
-     identifier for these credentials. Empty SDK device identity fails; no per-
-     install UUID or guessed app configuration action is created.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns App Attestation request identifiers for the supplied SDK
     /// credentials and current Mobile SDK device identifier. Throws if the
     /// device identifier is empty.
@@ -487,15 +403,6 @@ actor AppAttestationCoordinator {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Check task cancellation and whether the
-     original request still applies
-     The App Attestation Coordinator checks task cancellation before and after
-     calling the supplied original-request validity function on Swift's main
-     actor. In SDK login and refresh flows, that function rejects a request
-     that was replaced while an Apple or Salesforce call was pending.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws if the task is cancelled or the original App Attestation request
     /// is no longer valid.
     ///
@@ -514,15 +421,6 @@ actor AppAttestationCoordinator {
         try Task.checkCancellation()
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Check both the original request and its
-     saved Apple-key attempt
-     Continuing requires the request to remain current and the entire saved
-     attempt to register the App Attest key with Salesforce to remain
-     unchanged. Checking only one would allow old work to affect a newer
-     request.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws if the task is cancelled or the original App Attestation request
     /// is no longer valid.
     ///
@@ -541,17 +439,6 @@ actor AppAttestationCoordinator {
         try validateUnchangedSavedKeyRegistration(pending)
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Order final App Attest key-identifier writes
-     against logout or cancellation
-     whileRequestIsValid uses the original account or authentication attempt's
-     AppAttestationRequestValidity. Its NSLock protects the accepted App Attest
-     key-identifier write, pending-attempt cleanup or final result check. If
-     invalidation runs first, these actions fail; if they run first, they
-     finish before invalidation proceeds. No Apple or Salesforce call is
-     awaited while it is held.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Performs a synchronous action while the original App Attestation
     /// request remains valid.
     ///
@@ -577,15 +464,6 @@ actor AppAttestationCoordinator {
 
     // MARK: - Failure Classification
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Recognize a failed Keychain step when
-     deciding whether retry is safe
-     This helper identifies a storage error; it does not establish that
-     repeating registerAppAttestKeyWithSalesforce is safe. The calling code
-     must also check the exact saved Apple-key attempt and whether any Apple or
-     Salesforce request was already sent.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Indicates whether an error represents a Keychain access or saved-data
     /// verification failure.
     ///
@@ -604,15 +482,6 @@ actor AppAttestationCoordinator {
         return false
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Allow another challenge request only for
-     supported temporary failures
-     Known connection failures, Salesforce throttling and server errors can
-     permit another challenge request. This decision concerns retrieving
-     challenge text; it does not permit repeating a request to register an App
-     Attest key with Salesforce or an OAuth token request.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Indicates whether Salesforce challenge retrieval failed with a
     /// supported temporary network or HTTP condition.
     ///
@@ -644,15 +513,6 @@ actor AppAttestationCoordinator {
 
     // MARK: - Shared Helpers
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Clear failure details from the previous key
-     operation
-     A newly started call clears the previous call's failure-step and request
-     details. unverifiedKeyRegistrationAttemptIdentifier is retained: if a
-     prior Apple or Salesforce result could not be safely saved, a later call
-     must not repeat that request.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Initializes request-step tracking for a new Salesforce App Attestation
     /// call.
     private func beginAppAttestationRequestTracking() {
@@ -662,15 +522,6 @@ actor AppAttestationCoordinator {
         savedAppAttestationRequestStarted = nil
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Hash the Salesforce challenge before passing
-     it to Apple
-     The App Attestation Coordinator's sha256 helper applies SHA-256 to the
-     UTF-8 Salesforce challenge text. Repeating Apple attestKey after
-     serverUnavailable uses the same saved hash; making a fresh Apple assertion
-     requires a new Salesforce challenge and hash.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the SHA-256 hash of the UTF-8 Salesforce challenge.
     ///
     /// - Parameter challenge: Salesforce challenge text whose UTF-8
@@ -708,15 +559,6 @@ actor AppAttestationCoordinator {
     /// functions. Intended for use by AppAttestationCoordinator only.
     let sdkServices: AppAttestationSDKServices
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Keep other calls out until the active key
-     operation finishes
-     appAttestationCallInProgress stays true across asynchronous Apple and
-     Salesforce calls. Only the call that set it clears it. Nearby fields
-     remember the failed step and any Apple or Salesforce request whose outcome
-     is not confirmed.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Indicates whether an App Attestation call is in progress. Intended for
     /// use by AppAttestationCoordinator only.
     var appAttestationCallInProgress = false

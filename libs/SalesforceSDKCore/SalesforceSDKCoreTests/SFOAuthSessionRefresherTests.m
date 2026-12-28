@@ -34,15 +34,6 @@
 #import "SFSDKOAuthConstants.h"
 #import "SFSDKAuthSession.h"
 #import "SFSDKAuthRequest.h"
-/*
- TEMPORARY REVIEW WALKTHROUGH: Use the actual generated Objective-C App
- Attestation methods
- These tests import Swift's generated header to call
- registerAppAttestKeyWithSalesforceForCredentials and read its NSError
- category/action constants. They do not declare a separate substitute public
- API.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 #import <SalesforceSDKCore/SalesforceSDKCore-Swift.h>
 
 // Expose the private initializer used in production code.
@@ -182,14 +173,6 @@ SFSDK_USE_DEPRECATED_BEGIN
     }];
 }
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Test the real Objective-C refresh error callback
- with synthetic transport
- A controlled Salesforce token rejection must arrive once with original OAuth
- fields and an unchanged local refresh token. The extra App Attestation
- category is failed, and no automatic token-refresh request follows.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 - (void)test_givenAttestationRetryWire_whenObjCRefreshFails_thenKeepsNSErrorAndExposesConservativeCategory {
     SFUserAccountManager *manager = [SFUserAccountManager sharedInstance];
     SFAuthClientFactoryBlock originalFactory = manager.authClient;
@@ -222,15 +205,6 @@ SFSDK_USE_DEPRECATED_BEGIN
     manager.appAttestationEnabled = originalEnabled;
 }
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Test correction of the Salesforce authentication
- host from Objective-C
- registerAppAttestKeyWithSalesforceForCredentials receives an invalid
- OAuthCredentials.domain authentication host. It must complete once on the main
- thread with actionRequired and correctDomain, without calling Apple or asking
- Salesforce to accept the App Attest key.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 - (void)test_givenInvalidDomain_whenObjCRegistrationMethodCompletes_thenDeliversSupportedActionOnce {
     SFOAuthCredentials *credentials = self.oauthSessionRefresher.credentials;
     NSString *originalDomain = credentials.domain;

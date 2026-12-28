@@ -67,15 +67,6 @@
 
 @end
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Declare private Swift methods used by OAuth
- login
- These private declarations let the Salesforce OAuth coordinator identify its
- exact AuthAttempt and OAuthCredentials objects, renew App Attestation account
- checks after successful login, request an optional Salesforce attestation
- parameter and add App Attestation error categories.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 @interface SFSDKAppAttestation (SalesforceAppAttestationOAuthLoginClient)
 /// Annotates recognized Salesforce App Attestation OAuth failures with the
 /// `failed` category.
@@ -127,14 +118,6 @@
 @implementation SFOAuthCoordinator
 
 @synthesize credentials          = _credentials;
-/*
- TEMPORARY REVIEW WALKTHROUGH: Use stored authAttempt with the synchronized
- accessors below
- The custom getter and setter use _authAttempt. This lets the setter invalidate
- the previous authentication attempt before another object replaces it, so
- unfinished App Attestation work cannot continue through that old attempt.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 @synthesize authAttempt          = _authAttempt;
 @synthesize delegate             = _delegate;
 @synthesize timeout              = _timeout;
@@ -504,15 +487,6 @@
 
 #pragma mark - Properties
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Invalidate the previous login attempt before
- replacing it
- Both accessors use @synchronized(self). If the setter receives a different
- AuthAttempt, it invalidates the old object before assigning the new one.
- Checks created for the old attempt therefore fail rather than continuing under
- the new login.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Returns the current Mobile SDK authentication attempt, or nil if none is
 /// assigned.
 ///
@@ -575,14 +549,6 @@
 
 - (void)notifyDelegateOfFailure:(NSError*)error authInfo:(SFOAuthInfo *)info
 {
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Add an App Attestation category before the
-     existing OAuth failure callback
-     A Salesforce App Attestation token error keeps its original OAuth fields
-     and delegate delivery. The extra failed category does not promise that the
-     authorization code or token request can be sent again safely.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     error = [SFSDKAppAttestation oauthErrorWithAppAttestationCategory:error];
     self.authenticating = NO;
     if ([self.delegate respondsToSelector:@selector(oauthCoordinator:didFailWithError:authInfo:)]) {
@@ -976,16 +942,6 @@
 
         // Capture the exact credentials, Salesforce authentication host and
         // OAuth client ID.
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Keep the Salesforce attestation
-         parameter tied to this host and OAuth app
-         We retain the exact credentials, Salesforce authentication host
-         (domain), configured Salesforce OAuth app client ID (clientId) and
-         AuthAttempt. All must still match after Apple/Salesforce work before
-         exchanging the code. A replaced request cannot receive a Salesforce
-         attestation parameter prepared for an older request.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         SFOAuthCredentials *appAttestationCredentials = self.credentials;
         NSString *salesforceAuthenticationHost = [appAttestationCredentials.domain copy];
         NSString *salesforceOAuthClientIdentifier = [appAttestationCredentials.clientId copy];
@@ -1428,15 +1384,6 @@
 
 #pragma mark - App Attestation Account Tracking
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Allow a new account check only from this current
- successful login
- The SDK account must still use this Salesforce OAuth coordinator's exact
- OAuthCredentials object and current AuthAttempt. A late callback from a
- cancelled or replaced login cannot create a new valid
- AppAttestationRequestValidity for that account.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 - (void)trackAppAttestationAccountAfterCurrentAuthentication:(SFUserAccount *)account {
     SFSDKAuthAttempt *attempt = self.authAttempt;
     if ([self isCurrentAuthAttempt:attempt]

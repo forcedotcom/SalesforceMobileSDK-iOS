@@ -74,15 +74,6 @@
 #import <objc/runtime.h>
 
 /*
- TEMPORARY REVIEW WALKTHROUGH: Order account changes before publishing new App
- Attestation checks
- The manager calls private Swift methods while holding _accountsLock during
- account changes. Final Keychain writes use a different
- AppAttestationRequestValidity NSLock and never look accounts up while holding
- it. Keeping that order avoids one thread waiting on the other in a cycle.
- END TEMPORARY REVIEW WALKTHROUGH
- */
-/*
  Private Swift methods tracking exact accounts, credentials and native-login
  attempts while _accountsLock protects account-map changes. Final Keychain
  completion checks never look accounts up while holding
@@ -128,16 +119,6 @@
 + (void)invalidateAppAttestationLoginAttempt:(NSObject *)attempt;
 @end
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Use the completing OAuth coordinator to
- recognize a new login
- After successful authentication, the Mobile SDK user account manager asks the
- completing Salesforce OAuth coordinator to create the SDK account's new
- AppAttestationRequestValidity. The OAuth coordinator checks the exact
- OAuthCredentials and AuthAttempt objects, rejecting a late result from a
- replaced login.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 @interface SFOAuthCoordinator (AppAttestationAuthenticatedAccountTracking)
 /// Tracks the authenticated Mobile SDK account when it still has the same
 /// OAuthCredentials object and current AuthAttempt.
@@ -855,17 +836,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     }
 
     // End App Attestation checks before the account enters LoggingOut.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate this account's checks before
-     asynchronous logout work
-     While holding _accountsLock, we invalidate the account's
-     AppAttestationRequestValidity before entering LoggingOut. If preparation
-     of the Salesforce attestation parameter finishes while push-notification
-     cleanup is still running, the old account check still fails. Saved App
-     Attest key identifiers and unfinished attempts to register those keys with
-     Salesforce are preserved.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     [_accountsLock lock];
     [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:user];
     BOOL loggingOutTransitionSucceeded = [user transitionToLoginState:SFUserAccountLoginStateLoggingOut];
@@ -1859,15 +1829,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
     // End the previous native login-attempt check before creating the next
     // one.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate the previous native-login attempt
-     before replacing it
-     The previous native attempt object loses its AppAttestationRequestValidity
-     before abandoned-session cleanup. The new attempt object is then
-     associated with this session and its exact credentials, so the two login
-     attempts cannot share a valid check.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     NSObject *previousAppAttestationLoginAttempt =
         objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey);
     if (previousAppAttestationLoginAttempt) {
@@ -1925,15 +1886,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     // A superseded attempt must not clean up its successor's key or nonce.
     if (session && objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey) == context[@"attempt"]) {
         [self cleanupAbandonedNativeSession:session];
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Invalidate only the native-login attempt
-         being abandoned
-         The surrounding identity check ensures this is still the abandoned
-         attempt, not its successor. Its AppAttestationRequestValidity is
-         invalidated before clearing the session's reference to it; unrelated
-         authenticated accounts keep their own checks.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         NSObject *appAttestationLoginAttemptToInvalidate =
             objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey);
         if (appAttestationLoginAttemptToInvalidate) {
@@ -2005,15 +1957,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     if (!objc_getAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey)) {
         objc_setAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey, [NSUUID UUID], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Identify the native-login attempt creating
-     this account
-     The existing native attempt object and session credentials are tracked
-     together for App Attestation checks. The pending Apple-key request
-     therefore stays associated with this attempt rather than whichever account
-     is selected later.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     [SFSDKAppAttestation trackAppAttestationNativeLoginAttemptCredentials:
         objc_getAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey)
                                                           credentials:authSession.credentials];
@@ -2095,15 +2038,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     
 
     // Invalidate old account objects before replacing the loaded account map.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate checks issued for account objects
-     about to be reloaded
-     Before replacing the account map, we invalidate
-     AppAttestationRequestValidity values tied to its previous account objects.
-     Loading persisted accounts is not a new successful login and cannot clear
-     remembered logout restrictions.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     for (SFUserAccount *account in _userAccountMap.allValues) {
         [SFSDKAppAttestation invalidateAppAttestationAccountObject:account];
     }
@@ -2114,14 +2048,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
     // Track the loaded credential objects without treating a reload as a new
     // login.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Track the exact newly loaded account objects
-     Eligible loaded accounts may receive new AppAttestationRequestValidity
-     values. Checks held by previous account objects stay invalid, and
-     identifiers remembered as logged out still cannot be revived by ordinary
-     loading.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     for (SFUserAccount *account in _userAccountMap.allValues) {
         [SFSDKAppAttestation trackAppAttestationAccountCredentials:account];
     }
@@ -2198,16 +2124,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
     // Invalidate App Attestation checks for every cached SDK account before
     // removing the accounts from the account map.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate every cached account check before
-     clearing the account map
-     Each cached account's AppAttestationRequestValidity is invalidated before
-     references are removed. Retaining an old account or
-     AppAttestationCredentialIdentifiersAndValidity cannot then pass the final
-     checks. Identifiers of App Attest keys Salesforce accepted and unfinished
-     attempts to register those keys remain in Keychain.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     for (SFUserAccount *account in _userAccountMap.allValues) {
         [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:account];
     }
@@ -2233,15 +2149,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     NSUInteger oldCount = self.userAccountMap.count;
 
     // End checks for a different account object being replaced in the cache.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate a different cached object for the
-     account being saved
-     If the account map contains another object with the same identity, its
-     previous AppAttestationRequestValidity is invalidated before replacement.
-     Only a successful save below can track the proposed account object for new
-     App Attestation calls.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     SFUserAccount *previousAccount = self.userAccountMap[userAccount.accountIdentity];
     if (previousAccount && previousAccount != userAccount) {
         [SFSDKAppAttestation invalidateAppAttestationAccountObject:previousAccount];
@@ -2253,30 +2160,12 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     success = [self.accountPersister saveAccountForUser:userAccount error:error];
     if (success) {
         [self.userAccountMap setObject:userAccount forKey:userAccount.accountIdentity];
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Track the saved account only after
-         persistence succeeds
-         After saving and inserting the account, ordinary account tracking may
-         provide its AppAttestationRequestValidity. This does not count as
-         successful authentication and cannot remove a remembered logout
-         restriction.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         [SFSDKAppAttestation trackAppAttestationAccountCredentials:userAccount];
         if (self.userAccountMap.count>1 && oldCount<self.userAccountMap.count ) {
             [SFSDKAppFeatureMarkers registerAppFeature:kSFAppFeatureMultiUser];
         }
 
     } else {
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Invalidate affected account checks if
-         saving fails
-         A failed save invalidates AppAttestationRequestValidity values for
-         both the proposed account and any different cached account it
-         replaced. Neither object may continue App Attestation work as though
-         account persistence succeeded.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:userAccount];
         if (previousAccount && previousAccount != userAccount) {
             [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:previousAccount];
@@ -2292,15 +2181,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
     // End checks for both the requested account and a different cached
     // instance.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate both account objects before
-     deleting persisted account data
-     The deletion request may supply a different object from the cached account
-     with the same identity. Both AppAttestationRequestValidity values are
-     invalidated before deletion, so even a failed delete cannot let their old
-     App Attestation calls finish.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:user];
     SFUserAccount *cachedAccount = self.userAccountMap[user.accountIdentity];
     if (cachedAccount && cachedAccount != user) {
@@ -2358,16 +2238,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
             accountDataChange &= ~SFUserAccountDataChangeUnknown;
 
         [_accountsLock lock];
-        /*
-         TEMPORARY REVIEW WALKTHROUGH: Invalidate checks before applying
-         changed account credentials
-         While holding _accountsLock, a replacement credential object or
-         changed Salesforce authentication host/domain or Salesforce OAuth
-         client ID/clientId invalidates the previous
-         AppAttestationRequestValidity. The account setter also handles direct
-         credential-object replacement outside this manager path.
-         END TEMPORARY REVIEW WALKTHROUGH
-         */
         if (currentAccount.credentials != credentials
                 || [credentials hasPropertyValueChangedForKey:@"domain"]
                 || [credentials hasPropertyValueChangedForKey:@"clientId"]) {
@@ -2845,14 +2715,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 - (void)invalidateNativeIdentityRetrieval:(SFSDKAuthSession *)authSession {
     if (!authSession.oauthCoordinator.useNativeAuth) { return; }
     // Invalidate callbacks before reclaiming the transaction's bound key.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate native-login App Attestation
-     checks before identity cleanup
-     The existing native attempt object loses its AppAttestationRequestValidity
-     before identity callbacks are removed or cancelled. A later callback
-     cannot continue an App Attestation operation through that old attempt.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     NSObject *appAttestationLoginAttempt =
         objc_getAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey);
     if (appAttestationLoginAttempt) {
@@ -2967,16 +2829,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
     // Create a new account check only after successful authentication of this
     // same session.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Allow a new account check only after the
-     current login succeeds
-     Refresh and refresh-token migration are excluded. The exact SDK
-     authentication session must still be authenticating and the account map
-     must still contain this SDK account before the Salesforce OAuth
-     coordinator creates a new AppAttestationRequestValidity. Ordinary save or
-     reload cannot substitute for successful login.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     SFOAuthType completedAuthType = authSession.oauthCoordinator.authInfo.authType;
     if (completedAuthType != SFOAuthTypeRefresh
             && completedAuthType != SFOAuthTypeRefreshTokenMigration) {
@@ -2995,14 +2847,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     // Promote auth-method feature flags to the now-known user account.
     // Write the per-user flag and clear the transient global flag so it does not
     // bleed into other users' User-Agent strings.
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Reuse the completed OAuth type for the
-     existing feature flags
-     completedAuthType moved above so the new successful-login check can use it
-     too. The browser-login and token-migration feature-flag decisions below
-     keep using the same OAuth type.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     if (completedAuthType == SFOAuthTypeAdvancedBrowser) {
         [SFSDKAppFeatureMarkers registerAppFeature:kSFAppFeatureSafariBrowserForLogin forUser:userAccount];
         [SFSDKAppFeatureMarkers unregisterAppFeature:kSFAppFeatureTokenMigration forUser:userAccount];

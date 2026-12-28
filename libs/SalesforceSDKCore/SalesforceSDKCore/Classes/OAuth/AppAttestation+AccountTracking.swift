@@ -32,16 +32,6 @@ extension AppAttestation {
 
     // MARK: - Credential Identification and Validation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Find the original SDK account or login
-     attempt for these exact credentials
-     We match the credential object itself, then read its Salesforce
-     authentication host (domain), Salesforce OAuth app client ID (clientId)
-     and Mobile SDK identifier for these credentials (identifier) together.
-     Equal strings on a copied object cannot acquire the original
-     AppAttestationRequestValidity.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the Salesforce authentication host, Salesforce OAuth client ID,
     /// Mobile SDK credential identifier and original-request validity check
     /// for the supplied SDK credentials. Requires the exact OAuthCredentials
@@ -117,16 +107,6 @@ extension AppAttestation {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Check the original account/attempt before
-     internal work
-     Malformed identifiers, task cancellation or an invalid
-     AppAttestationRequestValidity stop the call before it reaches the internal
-     implementation. AppAttestationRequestValidity refers to the original SDK
-     account/credentials or authentication attempt, not iOS permission or OAuth
-     scopes.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Throws if Salesforce App Attestation identifiers are invalid or the
     /// original SDK request is no longer valid. Propagates task cancellation.
     ///
@@ -156,14 +136,6 @@ extension AppAttestation {
 
     // MARK: - Mobile SDK Account Tracking
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Track an account after ordinary loading or
-     saving
-     Private Mobile SDK callbacks use this method for an existing account. It
-     preserves remembered logout restrictions: loading or saving an account
-     does not establish a new successful authentication.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Tracks a saved or loaded Mobile SDK account without establishing a new
     /// authenticated session.
     ///
@@ -174,15 +146,6 @@ extension AppAttestation {
         trackAppAttestationAccountCredentials(account, afterSuccessfulAuthentication: false)
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Allow a new account check only after a
-     still-valid login completes
-     Successful authentication may create a new AppAttestationRequestValidity
-     for previously logged-out account identifiers. The completing AuthAttempt
-     must still be valid when this happens, so a cancelled login cannot make
-     the account usable again.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Tracks a Mobile SDK account after successful authentication, provided
     /// its AuthAttempt remains valid.
     ///
@@ -204,15 +167,6 @@ extension AppAttestation {
 
     // MARK: - Authentication Attempt Tracking
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Tie a credential check to its AuthAttempt
-     The exact credential object and identifying strings receive a
-     AppAttestationRequestValidity that also checks
-     AuthAttempt.appAttestationRequestValidity. Changing those strings
-     invalidates the old credential check; cancelling the attempt invalidates
-     all checks created for that attempt.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Tracks the exact OAuthCredentials object for an active Mobile SDK
     /// authentication attempt.
     ///
@@ -240,15 +194,6 @@ extension AppAttestation {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Track the existing native-login attempt and
-     its credentials
-     The native authentication attempt object identifies which exact
-     credentials may request App Attestation work. Native-login callbacks
-     invalidate that object's AppAttestationRequestValidity when the attempt is
-     abandoned or replaced.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Tracks the exact OAuthCredentials object for an active Mobile SDK
     /// Native Login attempt.
     ///
@@ -277,14 +222,6 @@ extension AppAttestation {
 
     // MARK: - Invalidation
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Cancel this attempt's check without logging
-     an account out
-     An abandoned or replaced authentication attempt loses its
-     AppAttestationRequestValidity. This does not add unrelated authenticated
-     account identifiers to the remembered logout set.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Invalidates App Attestation checks for this authentication attempt
     /// without marking an unrelated authenticated account as logged out.
     ///
@@ -298,16 +235,6 @@ extension AppAttestation {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate the previous check before a
-     Salesforce or SDK identifier changes
-     Setters notify this method before changing the Salesforce authentication
-     host, configured Salesforce OAuth client ID or Mobile SDK identifier for
-     these credentials. Saved App Attest key identifiers and unfinished
-     Salesforce requests remain intact; only the old credential check becomes
-     invalid.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Invalidates App Attestation checks for the supplied OAuthCredentials
     /// object.
     ///
@@ -318,15 +245,6 @@ extension AppAttestation {
         appAttestationAccountAndLoginAttemptTracker.invalidate(credentials: credentials)
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Invalidate checks issued for an account
-     object being replaced
-     Replacing or reloading an account ends its previous
-     AppAttestationRequestValidity without declaring logout. The replacement
-     may get a different valid check, but anything retaining the old one
-     continues to fail.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Invalidates App Attestation checks for the supplied Mobile SDK account
     /// without recording a logout.
     ///
@@ -340,16 +258,6 @@ extension AppAttestation {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Remember this account's Salesforce and SDK
-     identifiers after logout
-     We invalidate its AppAttestationRequestValidity and remember the
-     Salesforce authentication host, configured OAuth app client ID and Mobile
-     SDK identifier for these credentials. Ordinary save/reload cannot clear
-     the restriction; a valid successful authentication can establish a new
-     account relationship.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Invalidates App Attestation checks and records the supplied Mobile SDK
     /// account as logged out.
     ///
@@ -362,16 +270,6 @@ extension AppAttestation {
 
     // MARK: - Credential Helpers
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read the account's Salesforce and Mobile SDK
-     identifiers together
-     While credential-object synchronization is held, we read the Salesforce
-     authentication host, Salesforce OAuth app client ID and Mobile SDK
-     identifier for these credentials. Only a logged-in, nondeleted account
-     with valid input can be tracked. Final-write AppAttestationRequestValidity
-     closures never look accounts up.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Updates App Attestation tracking for a Mobile SDK account,
     /// distinguishing ordinary account persistence from successful
     /// authentication.
@@ -405,15 +303,6 @@ extension AppAttestation {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Read identifying Salesforce and SDK values
-     without OAuth tokens
-     The Salesforce authentication host is lowercased. The Salesforce OAuth app
-     client ID and Mobile SDK identifier for this credential set keep exact
-     text. These values match the original account or login attempt; access and
-     refresh tokens are not read.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the Salesforce authentication host, Salesforce OAuth client ID
     /// and Mobile SDK credential identifier for the supplied credentials.
     ///
@@ -435,15 +324,6 @@ extension AppAttestation {
         )
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Validate the Salesforce authentication host
-     and both kinds of credential identifiers
-     The Salesforce authentication host must be a lowercased DNS host outside
-     shared login pools, without a URL path or user-info syntax. The configured
-     Salesforce OAuth app client ID and the Mobile SDK identifier for its
-     credential set must both be nonempty.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Indicates whether the Salesforce authentication host, Salesforce OAuth
     /// client ID and Mobile SDK credential identifier satisfy App
     /// Attestation's requirements.
@@ -481,17 +361,6 @@ extension AppAttestation {
 
     // MARK: - Shared Tracker
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Share account tracking while isolating test
-     substitutes
-     AppAttestationAccountAndLoginAttemptTracker tracks the exact SDK
-     account/credentials and authentication-attempt relationships used for App
-     Attestation. Task-local overrides let each test supply its own account
-     list or App Attestation Coordinator without replacing the shared
-     production implementation. These task-local substitutes are intended for
-     testing purposes only.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Shared App Attestation account and authentication-attempt tracker.
     ///
     /// Intended for use by AppAttestation only.

@@ -28,28 +28,12 @@
 import DeviceCheck
 import Foundation
 
-/*
- TEMPORARY REVIEW WALKTHROUGH: Group Apple App Attest operations
- Functions for Apple App Attest support, key generation, attestation objects
- and assertions. The production defaults remain beside their declarations.
- Controlled tests supply replacements. Replacing these functions is intended
- for testing purposes only.
- END TEMPORARY REVIEW WALKTHROUGH
- */
 /// Functions for Apple App Attest support, key generation, attestation objects
 /// and assertions. Production implementations are provided by default.
 /// Replacing these functions is intended for testing purposes only.
 struct AppleAppAttestServices {
     // MARK: - Functions
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Ask Apple App Attest to create the key
-     Apple generateKey returns an App Attest key identifier, not the private
-     key. Mobile SDK saves that identifier before requesting the first
-     Salesforce challenge so a challenge failure does not lose the identifier
-     needed to use the key.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Generates an Apple App Attest key and returns its identifier, not
     /// private-key data.
     ///
@@ -60,15 +44,6 @@ struct AppleAppAttestServices {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Ask Apple to attest the key that will be
-     registered with Salesforce
-     Apple attestKey receives the saved App Attest key identifier and exact
-     clientDataHash. Its Apple attestation object is then used to register that
-     key with Salesforce. It is different from the Apple assertion later used
-     for a token request.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns the raw Apple attestation object for the supplied App Attest
     /// key identifier and Salesforce challenge hash.
     ///
@@ -90,15 +65,6 @@ struct AppleAppAttestServices {
         }
     }
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Ask Apple for an assertion using the key
-     Salesforce accepted
-     Apple generateAssertion uses the App Attest key already registered with
-     Salesforce and a new Salesforce challenge hash. Mobile SDK wraps the
-     returned Apple assertion for Salesforce's attestation token-request
-     parameter.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Returns raw Apple assertion data for the supplied App Attest key
     /// identifier and Salesforce challenge hash.
     ///
@@ -128,14 +94,6 @@ struct AppleAppAttestServices {
 
     // MARK: - Failure Logging
 
-    /*
-     TEMPORARY REVIEW WALKTHROUGH: Log Apple App Attest failures without
-     sensitive error text
-     Known Apple errors log only their DeviceCheck numeric code. Other errors
-     produce a fixed message. Apple attestation objects, assertions and
-     provider error descriptions are not included in this log.
-     END TEMPORARY REVIEW WALKTHROUGH
-     */
     /// Performs an Apple App Attest operation, logging failures and rethrowing
     /// them unchanged.
     ///
