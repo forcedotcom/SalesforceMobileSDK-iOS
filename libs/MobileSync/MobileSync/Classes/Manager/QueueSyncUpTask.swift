@@ -619,7 +619,8 @@ public class QueueSyncUpTask: SFSyncTask {
         return Batch(members: members, start: index, end: end)
     }
 
-    private func entryKey(_ entry: QueueEntry) -> String { return entry.entryId.stringValue }
+    /// Composite reference ids start with a letter
+    private func entryKey(_ entry: QueueEntry) -> String { return "e\(entry.entryId.stringValue)" }
 
     /// Conflict checks of the batch (one Composite request for all of them), then the send of what is left.
     private func runBatch(_ batch: Batch, target: QueueSyncUpTarget) {

@@ -1082,6 +1082,21 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertFalse(progress.contains(66), "no update for the skipped entry: \(progress)")
     }
 
+    func test_givenBatchWithLookups_whenReplayed_thenReferenceIdsStartWithALetterAndAreDistinct() throws {
+        try seedUpdates(["u1", "u2", "u3"], modified: older)
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertGreaterThanOrEqual(RecordingQueueTarget.composites.count, 2, "lookups and writes: \(requests())")
+        for batch in RecordingQueueTarget.composites {
+            let refIds = batch.compactMap { $0.refId }
+            XCTAssertEqual(refIds.count, batch.count)
+            XCTAssertEqual(Set(refIds).count, refIds.count)
+            XCTAssertTrue(refIds.allSatisfy { $0.first?.isLetter == true }, "\(refIds)")
+        }
+    }
+
     func test_givenOverwrite_whenUpdatesReplayed_thenNotBatched() throws {
         try seedUpdates(["u1", "u2", "u3"])
 
