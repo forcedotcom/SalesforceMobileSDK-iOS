@@ -31,8 +31,59 @@ import SalesforceSDKCore
 public typealias OnSendCompleteCallback =  ([String: RecordResponse]) -> ()
 public typealias OnFailCallback = (Error) -> ()
 
+/// A sub-response of a composite request as the server sent it: status and body are kept as they are.
+struct CompositeSubResult {
+    let referenceId: String
+    let httpStatusCode: Int
+    /// Parsed body: a dictionary, an array (errors), or nil (no content)
+    let body: Any?
+
+    var isSuccess: Bool { return (200..<300).contains(httpStatusCode) }
+
+    /// The error of a failed sub-response, shaped like the error of a single failed request (same domain, HTTP status as
+    /// code, parsed body as `userInfo`), so that it goes through the same classification.
+    var asError: NSError {
+        var info: [String: Any] = [:]
+        if let dict = body as? [String: Any] {
+            info = dict
+        } else if let body = body, !(body is NSNull) {
+            info = ["error": body]
+        }
+        return NSError(domain: SFRestErrorDomain, code: httpStatusCode, userInfo: info)
+    }
+}
+
 @objc(SFCompositeRequestHelper)
 public class CompositeRequestHelper:NSObject {
+    /// Domain of the error of a composite answer that cannot be read (a transport-class failure)
+    static let malformedAnswerDomain = "com.salesforce.mobilesync.composite.malformedAnswer"
+
+    /// Sends REST requests (any method) as one composite request and keeps each sub-response as it came (status and body).
+    /// Exactly one of the two callbacks is called, once: `onFail` for a failure of the request (transport error, non-2xx) and
+    /// for an answer that is not the expected envelope.
+    static func sendAsCompositeRequest(allOrNone: Bool, restRequests: [RestRequest], refIds: [String], onComplete: @escaping ([String: CompositeSubResult]) -> Void, onFail: @escaping (NSError) -> Void) {
+        let request = RestClient.shared.compositeRequest(restRequests, refIds: refIds, allOrNone: allOrNone, apiVersion: nil)
+        NetworkUtils.sendRequest(withMobileSyncUserAgent: request) { _, error, _ in
+            onFail((error ?? NSError(domain: malformedAnswerDomain, code: 0, userInfo: [NSLocalizedDescriptionKey: "The composite request failed"])) as NSError)
+        } successBlock: { response, _ in
+            guard let subResults = parseSubResults(response) else {
+                return onFail(NSError(domain: malformedAnswerDomain, code: 0, userInfo: [NSLocalizedDescriptionKey: "The composite answer is not the expected JSON"]))
+            }
+            onComplete(subResults)
+        }
+    }
+
+    /// The sub-responses by reference id, or nil if `response` is not a composite envelope.
+    static func parseSubResults(_ response: Any?) -> [String: CompositeSubResult]? {
+        guard let envelope = response as? [String: Any], let entries = envelope["compositeResponse"] as? [[String: Any]] else { return nil }
+        var results = [String: CompositeSubResult]()
+        for entry in entries {
+            guard let refId = entry["referenceId"] as? String, let status = (entry["httpStatusCode"] as? NSNumber)?.intValue else { return nil }
+            results[refId] = CompositeSubResult(referenceId: refId, httpStatusCode: status, body: entry["body"])
+        }
+        return results
+    }
+
     // Send record requests using a composite batch request
     @objc
     public static func sendAsCompositeBatchRequest(_ syncManager: SyncManager, allOrNone: Bool, recordRequests: [RecordRequest], onComplete: @escaping OnSendCompleteCallback, onFail: @escaping OnFailCallback) {
@@ -43,15 +94,17 @@ public class CompositeRequestHelper:NSObject {
                                                          apiVersion: nil)
   
         NetworkUtils.sendRequest(withMobileSyncUserAgent: request) { response, error, urlResponse in
-            onFail(error!)
+            onFail(error ?? NSError(domain: malformedAnswerDomain, code: 0, userInfo: [NSLocalizedDescriptionKey: "The composite request failed"]))
         } successBlock: { response, urlResponse in
-            if let response  = response as? [String:Any] {
+            if let response  = response as? [String:Any], response["compositeResponse"] is [Any] {
                 var refIdToRecordResponse = [String:RecordResponse]()
                 let compositeResponse = CompositeResponse(response)
                 compositeResponse.subResponses.forEach {
                     refIdToRecordResponse[$0.referenceId] = RecordResponse.fromCompositeSubResponse(compositeSubResponse:$0)
                 }
                 onComplete(refIdToRecordResponse)
+            } else {
+                onFail(NSError(domain: malformedAnswerDomain, code: 0, userInfo: [NSLocalizedDescriptionKey: "The composite answer is not the expected JSON"]))
             }
         }
     }
