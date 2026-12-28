@@ -738,19 +738,6 @@ When a `CREATE` of local id `L` returns server id `S`, one transaction (together
 
 The 15- and 18-character forms of a server id are one record. The `(soupName, localId) -> serverId` map of the run is applied to later requests of the same run; it is not persisted, because the rewrite above already persisted every completed `CREATE`. Local ids are unique store-wide, because references are rewritten across soups: `createLocal` rejects a caller-supplied id already used by a record or an entry of another soup.
 
-### Error policy and parked entries
-
-Three options on `QueueSyncUpTarget` (the third, `maxBatchSize`, is described under [Batched replay](#batched-replay)). They are properties of the target, persisted in its JSON, so `reSync` and named syncs keep them. Missing keys mean the defaults.
-
-```swift
-let target = try QueueSyncUpTarget(onPermanentError: .park, maxAttempts: 5)   // or set the properties
-target.onPermanentError = .stop      // JSON "onPermanentError": "PARK" (default) or "STOP"
-target.maxAttempts = 3               // JSON "maxAttempts": 0 (default) means never
-```
-
-- The throwing initializer rejects a negative `maxAttempts`.
-- A persisted target with an unknown policy, or a negative or non-numeric `maxAttempts`, still loads: the defaults are used and a warning is logged.
-
 ### Batched replay
 
 Consecutive entries that do not depend on each other are sent in one Composite request (`allOrNone=false`, up to `maxBatchSize` sub-requests, in sequence order) instead of one request each. The outcomes, the error policy and the conflict semantics are those of single requests.
@@ -764,6 +751,19 @@ target.maxBatchSize = 10             // JSON "maxBatchSize": default 25, clamped
 - The answer of each sub-request is persisted in sequence order through the code of a single response. The first stopping outcome (a transport failure, or a rejection under `STOP`) is remembered, the other answers are still persisted (failed ones after it are left alone), then the sync fails. A failure of the whole request stops the sync and only the first entry of the batch gets the attempt.
 - Before a batch is sent every member is read again: a removed one is dropped, a changed or parked one abandons the batch (nothing is sent, the replay resumes at its first entry, with fresh conflict checks).
 - A `QueueSyncUpTarget` subclass that overrides `createOnServer`, `updateOnServer` or `deleteOnServer` is not called for batched entries: set `maxBatchSize` to `1`.
+
+### Error policy and parked entries
+
+Three options on `QueueSyncUpTarget` (the third, `maxBatchSize`, is described under [Batched replay](#batched-replay)). They are properties of the target, persisted in its JSON, so `reSync` and named syncs keep them. Missing keys mean the defaults.
+
+```swift
+let target = try QueueSyncUpTarget(onPermanentError: .park, maxAttempts: 5)   // or set the properties
+target.onPermanentError = .stop      // JSON "onPermanentError": "PARK" (default) or "STOP"
+target.maxAttempts = 3               // JSON "maxAttempts": 0 (default) means never
+```
+
+- The throwing initializer rejects a negative `maxAttempts`.
+- A persisted target with an unknown policy, or a negative or non-numeric `maxAttempts`, still loads: the defaults are used and a warning is logged.
 
 Summary of the behavior:
 
