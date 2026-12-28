@@ -710,6 +710,7 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         QueueSyncUpTask.beforeCreateRegistered = nil
         QueueSyncUpTask.createRereadFault = nil
         QueueSyncUpTask.beforeBatchDispatch = nil
+        QueueSyncUpTask.afterStartupSnapshot = nil
         UserAccountManager.shared.currentUserAccount = originalUser
         super.tearDown()
     }
@@ -1016,7 +1017,7 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(sync.progress, 100)
     }
 
-    func test_givenFirstLookupEntryRewrittenWhileWholeLookupFails_whenReplayed_thenNoAttemptChargedAndBatchBuiltAgain() throws {
+    func test_givenFirstLookupEntryRewrittenWhileWholeLookupFails_whenReplayed_thenNoAttemptChargedNothingSentAndSyncFails() throws {
         try seedUpdates(["acc1", "acc2"], modified: older)
         var fired = false
         RecordingQueueTarget.onComposite = { [self] calls in
@@ -1025,20 +1026,39 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
                 try? rewriteQueueRow(for: "acc1") { $0["changes"] = ["Name": "rewritten"] }
             }
         }
-        var lookupFailed = false
         RecordingQueueTarget.compositeOutcome = { [self] calls, subs in
-            if !lookupFailed, calls.contains(where: { $0.method == "RETRIEVE" }) {
-                lookupFailed = true
-                return .whole(restError(503))
-            }
-            return .subs(subs)
+            calls.contains(where: { $0.method == "RETRIEVE" }) ? .whole(restError(503)) : .subs(subs)
         }
 
         let sync = try runQueueSync(mergeMode: .leaveIfChanged)
 
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C2"], "only the lookup was sent")
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING"])
+        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 0])
+    }
+
+    func test_givenEntryRemovedAfterTheSnapshotInsideTheSpan_whenReplayed_thenSkippedAndProgressCoversTheSpan() throws {
+        try seedUpdates(["u1", "u2", "u3"])
+        QueueSyncUpTask.afterStartupSnapshot = { [self] in try? removeQueueRow(for: "u2") }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
         XCTAssertEqual(sync.status, .done)
-        XCTAssertEqual(RecordingQueueTarget.composites.last?.compactMap { $0.fields["Name"] as? String }.contains("rewritten"), true)
-        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertEqual(composite(0), ["PATCH Account/u1", "PATCH Account/u3"])
+        XCTAssertEqual(sync.progress, 100)
+    }
+
+    func test_givenEntryRemovedAfterTheSnapshotTrailingTheBatch_whenReplayed_thenProgressReaches100() throws {
+        try seedUpdates(["u1", "u2", "u3"])
+        QueueSyncUpTask.afterStartupSnapshot = { [self] in try? removeQueueRow(for: "u3") }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(composite(0), ["PATCH Account/u1", "PATCH Account/u2"])
+        XCTAssertEqual(sync.progress, 100)
     }
 
     func test_givenOverwrite_whenUpdatesReplayed_thenNotBatched() throws {
