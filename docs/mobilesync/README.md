@@ -740,7 +740,7 @@ The 15- and 18-character forms of a server id are one record. The `(soupName, lo
 
 ### Error policy and parked entries
 
-Two options on `QueueSyncUpTarget`. They are properties of the target, persisted in its JSON, so `reSync` and named syncs keep them. Missing keys mean the defaults.
+Three options on `QueueSyncUpTarget` (the third, `maxBatchSize`, is described under [Batched replay](#batched-replay)). They are properties of the target, persisted in its JSON, so `reSync` and named syncs keep them. Missing keys mean the defaults.
 
 ```swift
 let target = try QueueSyncUpTarget(onPermanentError: .park, maxAttempts: 5)   // or set the properties
@@ -750,6 +750,20 @@ target.maxAttempts = 3               // JSON "maxAttempts": 0 (default) means ne
 
 - The throwing initializer rejects a negative `maxAttempts`.
 - A persisted target with an unknown policy, or a negative or non-numeric `maxAttempts`, still loads: the defaults are used and a warning is logged.
+
+### Batched replay
+
+Consecutive entries that do not depend on each other are sent in one Composite request (`allOrNone=false`, up to `maxBatchSize` sub-requests, in sequence order) instead of one request each. The outcomes, the error policy and the conflict semantics are those of single requests.
+
+```swift
+target.maxBatchSize = 10             // JSON "maxBatchSize": default 25, clamped to 1...25, 1 turns batching off
+```
+
+- An entry joins a batch only if it is `PENDING`, has no record-level problem, is not an upsert, is not the DELETE of a local id, is not an UPDATE under `OVERWRITE` (its 404 can trigger the re-create, which runs alone), and does not depend on a member: its record id, its `parentRef` and the ids in its `changes` differ from the record ids of the members. While the run holds blocks or upsert state (for example a parked entry), entries are sent alone. A batch of one entry is a single request.
+- Under `LEAVE_IF_CHANGED`, the modification dates of the entries that need a conflict check are read in one Composite request of GETs before anything of the batch is written, so the checks see the server as it was before the batch's own writes. Each answer is handled as the answer of a single check. A failure of the whole lookup stops the sync before any write, and only the first entry that took part in it gets the attempt (only if it is unchanged).
+- The answer of each sub-request is persisted in sequence order through the code of a single response. The first stopping outcome (a transport failure, or a rejection under `STOP`) is remembered, the other answers are still persisted (failed ones after it are left alone), then the sync fails. A failure of the whole request stops the sync and only the first entry of the batch gets the attempt.
+- Before a batch is sent every member is read again: a removed one is dropped, a changed or parked one abandons the batch (nothing is sent, the replay resumes at its first entry, with fresh conflict checks).
+- A `QueueSyncUpTarget` subclass that overrides `createOnServer`, `updateOnServer` or `deleteOnServer` is not called for batched entries: set `maxBatchSize` to `1`.
 
 Summary of the behavior:
 
