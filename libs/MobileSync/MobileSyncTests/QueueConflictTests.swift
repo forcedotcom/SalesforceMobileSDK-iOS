@@ -1754,4 +1754,22 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
 
         XCTAssertNotNil(try record(Self.accounts, created), "the create may exist on the server: the record is kept")
     }
+
+    func test_givenConflictOfSecondEntryAndRecordLevelErrorOfFirstUnderStop_whenReplayed_thenSyncStopsAndConflictIsParked() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { call in .success(["LastModifiedDate": call.objectId == "acc2" ? self.newer : self.older]) }
+        RecordingQueueTarget.responder = { call in call.objectId == "acc1" ? .failure(self.restError(400)) : .success(nil) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed, "the sync stops on the rejection of the first entry")
+        XCTAssertEqual(requests(), ["C2", "PATCH Account/acc1"], "one lookup, then the write of the first entry only (a batch of one is a single request)")
+        let first = try XCTUnwrap(try entry(for: "acc1"))
+        XCTAssertEqual(first["attempts"] as? Int, 1)
+        XCTAssertNotNil(first["lastError"], "the stop rule applies to the first entry")
+        XCTAssertEqual(status(first), "PENDING")
+        XCTAssertEqual(status(try XCTUnwrap(try entry(for: "acc2"))), "PARKED", "the conflict decision was persisted before the writes (a single replay would have left it PENDING)")
+    }
 }
