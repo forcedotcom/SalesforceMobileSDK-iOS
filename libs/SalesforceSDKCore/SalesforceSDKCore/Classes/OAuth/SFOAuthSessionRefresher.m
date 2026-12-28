@@ -43,6 +43,43 @@ SFSDK_USE_DEPRECATED_BEGIN
 
 @end
            
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Declare private Swift methods used by OAuth
+ refresh
+ The existing refresher requests an optional Salesforce attestation parameter
+ for its exact credentials and obtains compatible App Attestation error
+ categories. These declarations do not ask the app to choose steps for
+ registering the Apple key with Salesforce.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+@interface SFSDKAppAttestation (SalesforceAppAttestationOAuthRefreshClient)
+/// Annotates recognized Salesforce App Attestation OAuth refresh failures with
+/// the `failed` category.
+///
+/// - Parameter error: Salesforce OAuth error to annotate with its App
+/// Attestation failure category.
+///
+/// - Returns: The original error unchanged when cancellation is recognized or
+/// its Salesforce OAuth error string is not an App Attestation error;
+/// otherwise, an error retaining the original domain, code and OAuth fields,
+/// with category `failed` and no required action.
++ (NSError *)oauthErrorWithAppAttestationCategory:(NSError *)error;
+
+/// Prepares an optional Salesforce attestation parameter for the supplied SDK
+/// credentials. Completes with nil if preparation fails or the original SDK
+/// request is no longer valid.
+///
+/// - Parameter credentials: Exact OAuthCredentials object for the Mobile SDK
+/// account or authentication attempt.
+/// - Parameter isOriginalRequestValid: Main-actor predicate indicating whether
+/// the original App Attestation request may continue.
+/// - Parameter completion: Callback receiving the optional Salesforce
+/// attestation parameter, or nil when preparation is unavailable or fails.
++ (void)attestationIfEnabledForCredentials:(SFOAuthCredentials *)credentials
+                    isOriginalRequestValid:(BOOL (^)(void))isOriginalRequestValid
+                         completionHandler:(void (^)(NSString * _Nullable))completion;
+@end
+
 @implementation SFOAuthSessionRefresher
 
 - (instancetype)initWithCredentials:(SFOAuthCredentials *)credentials {
@@ -88,7 +125,32 @@ SFSDK_USE_DEPRECATED_BEGIN
     }
     
     __weak typeof(self) weakSelf = self;
-    [SFSDKAppAttestation attestationIfEnabledFor:self.credentials.domain consumerKey:self.credentials.clientId completionHandler:^(NSString * _Nullable attestation) {
+
+    // Capture the exact credentials, Salesforce authentication host and OAuth
+    // client ID.
+    /*
+     TEMPORARY REVIEW WALKTHROUGH: Keep the Salesforce attestation parameter
+     tied to this refresh request
+     The credential object, Salesforce authentication host, configured
+     Salesforce OAuth client ID and native-request check must still match when
+     preparation of the Salesforce attestation parameter completes. If optional
+     preparation returns nil, the existing refresh flow still determines the
+     OAuth result.
+     END TEMPORARY REVIEW WALKTHROUGH
+     */
+    SFOAuthCredentials *appAttestationCredentials = self.credentials;
+    NSString *salesforceAuthenticationHost = [appAttestationCredentials.domain copy];
+    NSString *salesforceOAuthClientIdentifier = [appAttestationCredentials.clientId copy];
+
+    // Prepare the Salesforce attestation parameter for this same request.
+    [SFSDKAppAttestation attestationIfEnabledForCredentials:appAttestationCredentials
+                                     isOriginalRequestValid:^BOOL {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        return strongSelf && strongSelf.credentials == appAttestationCredentials
+            && [appAttestationCredentials.domain isEqualToString:salesforceAuthenticationHost]
+            && [appAttestationCredentials.clientId isEqualToString:salesforceOAuthClientIdentifier]
+            && (!strongSelf.nativeRequestIsCurrent || strongSelf.nativeRequestIsCurrent());
+    } completionHandler:^(NSString * _Nullable attestation) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         [strongSelf executeRefreshWithAttestation:attestation];
@@ -194,6 +256,16 @@ SFSDK_USE_DEPRECATED_BEGIN
 }
 
 - (void)completeWithError:(NSError *)error {
+    /*
+     TEMPORARY REVIEW WALKTHROUGH: Keep the refresh failure callback without
+     promising another token request
+     Before delivering the existing NSError, we add the same conservative App
+     Attestation category used by code exchange. Original OAuth error fields
+     and local token values remain available; no refresh request is
+     automatically repeated.
+     END TEMPORARY REVIEW WALKTHROUGH
+     */
+    error = [SFSDKAppAttestation oauthErrorWithAppAttestationCategory:error];
     [SFSDKCoreLogger e:[self class] format:@"%@ Refresh failed with error: %@", NSStringFromSelector(_cmd), error];
 
     if (self.errorBlock) {

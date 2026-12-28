@@ -34,6 +34,16 @@
 #import "SFSDKOAuthConstants.h"
 #import "SFSDKAuthSession.h"
 #import "SFSDKAuthRequest.h"
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Use the actual generated Objective-C App
+ Attestation methods
+ These tests import Swift's generated header to call
+ registerAppAttestKeyWithSalesforceForCredentials and read its NSError
+ category/action constants. They do not declare a separate substitute public
+ API.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+#import <SalesforceSDKCore/SalesforceSDKCore-Swift.h>
 
 // Expose the private initializer used in production code.
 @interface SFSDKOAuthTokenEndpointResponse ()
@@ -170,6 +180,74 @@ SFSDK_USE_DEPRECATED_BEGIN
         XCTAssertTrue(inputError.code == SFOAuthSessionRefreshErrorCodeInvalidCredentials, @"Wrong error code for input error");
         self.oauthSessionRefresher.credentials.refreshToken = origRefreshToken;
     }];
+}
+
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Test the real Objective-C refresh error callback
+ with synthetic transport
+ A controlled Salesforce token rejection must arrive once with original OAuth
+ fields and an unchanged local refresh token. The extra App Attestation
+ category is failed, and no automatic token-refresh request follows.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+- (void)test_givenAttestationRetryWire_whenObjCRefreshFails_thenKeepsNSErrorAndExposesConservativeCategory {
+    SFUserAccountManager *manager = [SFUserAccountManager sharedInstance];
+    SFAuthClientFactoryBlock originalFactory = manager.authClient;
+    BOOL originalEnabled = manager.appAttestationEnabled;
+    manager.appAttestationEnabled = NO;
+    SFSDKOAuthClientStub *stub = [[SFSDKOAuthClientStub alloc] init];
+    stub.stubbedResponse = [[SFSDKOAuthTokenEndpointResponse alloc]
+        initWithDictionary:@{@"error": @"app_attest_failed_retry", @"error_description": @"synthetic rejection"}
+        parseAdditionalFields:nil];
+    manager.authClient = ^{ return stub; };
+    NSString *originalRefreshToken = self.oauthSessionRefresher.credentials.refreshToken;
+    XCTestExpectation *delivered = [self expectationWithDescription:@"Objective-C failure delivered once"];
+    __block NSUInteger completions = 0;
+    [self.oauthSessionRefresher refreshSessionWithCompletion:^(SFOAuthCredentials *credentials) {
+        XCTFail(@"Expected unchanged OAuth error delivery");
+        [delivered fulfill];
+    } error:^(NSError *error) {
+        completions += 1;
+        XCTAssertEqualObjects(error.domain, stub.stubbedResponse.error.error.domain);
+        XCTAssertEqual(error.code, stub.stubbedResponse.error.error.code);
+        XCTAssertEqualObjects(error.userInfo[kSFOAuthError], @"app_attest_failed_retry");
+        XCTAssertEqualObjects(error.userInfo[SFSDKAppAttestation.operationErrorCategoryKey], @"failed");
+        XCTAssertNil(error.userInfo[SFSDKAppAttestation.requiredActionKey]);
+        [delivered fulfill];
+    }];
+    [self waitForExpectationsWithTimeout:2.0 handler:nil];
+    XCTAssertEqual(completions, 1U);
+    XCTAssertEqualObjects(self.oauthSessionRefresher.credentials.refreshToken, originalRefreshToken);
+    manager.authClient = originalFactory;
+    manager.appAttestationEnabled = originalEnabled;
+}
+
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Test correction of the Salesforce authentication
+ host from Objective-C
+ registerAppAttestKeyWithSalesforceForCredentials receives an invalid
+ OAuthCredentials.domain authentication host. It must complete once on the main
+ thread with actionRequired and correctDomain, without calling Apple or asking
+ Salesforce to accept the App Attest key.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+- (void)test_givenInvalidDomain_whenObjCRegistrationMethodCompletes_thenDeliversSupportedActionOnce {
+    SFOAuthCredentials *credentials = self.oauthSessionRefresher.credentials;
+    NSString *originalDomain = credentials.domain;
+    credentials.domain = @"https://example.invalid/path";
+    XCTestExpectation *delivered = [self expectationWithDescription:@"Required operation NSError bridge"];
+    __block NSUInteger completions = 0;
+    [SFSDKAppAttestation registerAppAttestKeyWithSalesforceForCredentials:credentials completionHandler:^(NSError *error) {
+        completions += 1;
+        XCTAssertTrue([NSThread isMainThread]);
+        XCTAssertNotNil(error);
+        XCTAssertEqualObjects(error.userInfo[SFSDKAppAttestation.operationErrorCategoryKey], @"actionRequired");
+        XCTAssertEqualObjects(error.userInfo[SFSDKAppAttestation.requiredActionKey], @"correctDomain");
+        [delivered fulfill];
+    }];
+    [self waitForExpectationsWithTimeout:2.0 handler:nil];
+    XCTAssertEqual(completions, 1U);
+    credentials.domain = originalDomain;
 }
 
 - (void)testFailedRefresh {

@@ -67,9 +67,75 @@
 
 @end
 
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Declare private Swift methods used by OAuth
+ login
+ These private declarations let the Salesforce OAuth coordinator identify its
+ exact AuthAttempt and OAuthCredentials objects, renew App Attestation account
+ checks after successful login, request an optional Salesforce attestation
+ parameter and add App Attestation error categories.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+@interface SFSDKAppAttestation (SalesforceAppAttestationOAuthLoginClient)
+/// Annotates recognized Salesforce App Attestation OAuth failures with the
+/// `failed` category.
+///
+/// - Parameter error: Salesforce OAuth error to annotate with its App
+/// Attestation failure category.
+///
+/// - Returns: The original error unchanged when cancellation is recognized or
+/// its Salesforce OAuth error string is not an App Attestation error;
+/// otherwise, an error retaining the original domain, code and OAuth fields,
+/// with category `failed` and no required action.
++ (NSError *)oauthErrorWithAppAttestationCategory:(NSError *)error;
+
+/// Tracks the exact OAuthCredentials object for an active Mobile SDK
+/// authentication attempt.
+///
+/// - Parameter attempt: SDK authentication attempt associated with the
+/// supplied credentials.
+/// - Parameter credentials: Exact OAuthCredentials object for the Mobile SDK
+/// account or authentication attempt.
++ (void)trackAppAttestationLoginAttemptCredentials:(SFSDKAuthAttempt *)attempt
+                                       credentials:(SFOAuthCredentials *)credentials;
+
+/// Tracks a Mobile SDK account after successful authentication, provided its
+/// AuthAttempt remains valid.
+///
+/// - Parameter account: Mobile SDK user account associated with the App
+/// Attestation credentials.
+/// - Parameter attempt: SDK authentication attempt that established the
+/// account credentials.
++ (void)trackAppAttestationAccountAfterAuthentication:(SFUserAccount *)account
+                                              attempt:(SFSDKAuthAttempt *)attempt;
+
+/// Prepares an optional Salesforce attestation parameter for the supplied SDK
+/// credentials. Completes with nil if preparation fails or the original SDK
+/// request is no longer valid.
+///
+/// - Parameter credentials: Exact OAuthCredentials object for the Mobile SDK
+/// account or authentication attempt.
+/// - Parameter isOriginalRequestValid: Main-actor predicate indicating whether
+/// the original App Attestation request may continue.
+/// - Parameter completion: Callback receiving the optional Salesforce
+/// attestation parameter, or nil when preparation is unavailable or fails.
++ (void)attestationIfEnabledForCredentials:(SFOAuthCredentials *)credentials
+                    isOriginalRequestValid:(BOOL (^)(void))isOriginalRequestValid
+                         completionHandler:(void (^)(NSString * _Nullable))completion;
+@end
+
 @implementation SFOAuthCoordinator
 
 @synthesize credentials          = _credentials;
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Use stored authAttempt with the synchronized
+ accessors below
+ The custom getter and setter use _authAttempt. This lets the setter invalidate
+ the previous authentication attempt before another object replaces it, so
+ unfinished App Attestation work cannot continue through that old attempt.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+@synthesize authAttempt          = _authAttempt;
 @synthesize delegate             = _delegate;
 @synthesize timeout              = _timeout;
 @synthesize view                 = _view;
@@ -438,6 +504,42 @@
 
 #pragma mark - Properties
 
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Invalidate the previous login attempt before
+ replacing it
+ Both accessors use @synchronized(self). If the setter receives a different
+ AuthAttempt, it invalidates the old object before assigning the new one.
+ Checks created for the old attempt therefore fail rather than continuing under
+ the new login.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+/// Returns the current Mobile SDK authentication attempt, or nil if none is
+/// assigned.
+///
+/// - Returns: The stored SDK authentication-attempt object, or `nil` if none
+/// is assigned.
+- (SFSDKAuthAttempt *)authAttempt {
+    @synchronized(self) {
+        return _authAttempt;
+    }
+}
+
+/// Sets the current Mobile SDK authentication attempt and invalidates a
+/// different previous attempt.
+///
+/// - Parameter attempt: New SDK authentication attempt, or nil when
+/// authentication has ended.
+- (void)setAuthAttempt:(SFSDKAuthAttempt *)attempt {
+    @synchronized(self) {
+        if (_authAttempt != attempt) {
+            // End the previous login-attempt check before storing its
+            // replacement.
+            [_authAttempt invalidate];
+            _authAttempt = attempt;
+        }
+    }
+}
+
 - (WKWebView *)view {
     if (_view == nil) {
         WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
@@ -473,6 +575,15 @@
 
 - (void)notifyDelegateOfFailure:(NSError*)error authInfo:(SFOAuthInfo *)info
 {
+    /*
+     TEMPORARY REVIEW WALKTHROUGH: Add an App Attestation category before the
+     existing OAuth failure callback
+     A Salesforce App Attestation token error keeps its original OAuth fields
+     and delegate delivery. The extra failed category does not promise that the
+     authorization code or token request can be sent again safely.
+     END TEMPORARY REVIEW WALKTHROUGH
+     */
+    error = [SFSDKAppAttestation oauthErrorWithAppAttestationCategory:error];
     self.authenticating = NO;
     if ([self.delegate respondsToSelector:@selector(oauthCoordinator:didFailWithError:authInfo:)]) {
         // Preflight can fail before a native attempt exists. Retain that ownership
@@ -862,7 +973,34 @@
     if (self.approvalCode) {
         // Authorization-code login: acquire app attestation (if enabled), then exchange the code.
         __weak typeof(self) weakSelf = self;
-        [SFSDKAppAttestation attestationIfEnabledFor:self.credentials.domain consumerKey:self.credentials.clientId completionHandler:^(NSString * _Nullable attestation) {
+
+        // Capture the exact credentials, Salesforce authentication host and
+        // OAuth client ID.
+        /*
+         TEMPORARY REVIEW WALKTHROUGH: Keep the Salesforce attestation
+         parameter tied to this host and OAuth app
+         We retain the exact credentials, Salesforce authentication host
+         (domain), configured Salesforce OAuth app client ID (clientId) and
+         AuthAttempt. All must still match after Apple/Salesforce work before
+         exchanging the code. A replaced request cannot receive a Salesforce
+         attestation parameter prepared for an older request.
+         END TEMPORARY REVIEW WALKTHROUGH
+         */
+        SFOAuthCredentials *appAttestationCredentials = self.credentials;
+        NSString *salesforceAuthenticationHost = [appAttestationCredentials.domain copy];
+        NSString *salesforceOAuthClientIdentifier = [appAttestationCredentials.clientId copy];
+        [SFSDKAppAttestation trackAppAttestationLoginAttemptCredentials:authAttempt
+                                                         credentials:appAttestationCredentials];
+
+        // Prepare the Salesforce attestation parameter for this same request.
+        [SFSDKAppAttestation attestationIfEnabledForCredentials:appAttestationCredentials
+                                         isOriginalRequestValid:^BOOL {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            return [strongSelf isCurrentAuthAttempt:authAttempt]
+                && strongSelf.credentials == appAttestationCredentials
+                && [appAttestationCredentials.domain isEqualToString:salesforceAuthenticationHost]
+                && [appAttestationCredentials.clientId isEqualToString:salesforceOAuthClientIdentifier];
+        } completionHandler:^(NSString * _Nullable attestation) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (![strongSelf isCurrentAuthAttempt:authAttempt]) { return; }
             [strongSelf exchangeApprovalCodeWithAttestation:attestation];
@@ -1286,6 +1424,25 @@
     // and causing the login screen to show the My Domain after logout instead of
     // the Welcome/Discovery page.  credentials.domain is all the auth flow needs.
     [self authenticate];
+}
+
+#pragma mark - App Attestation Account Tracking
+
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Allow a new account check only from this current
+ successful login
+ The SDK account must still use this Salesforce OAuth coordinator's exact
+ OAuthCredentials object and current AuthAttempt. A late callback from a
+ cancelled or replaced login cannot create a new valid
+ AppAttestationRequestValidity for that account.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+- (void)trackAppAttestationAccountAfterCurrentAuthentication:(SFUserAccount *)account {
+    SFSDKAuthAttempt *attempt = self.authAttempt;
+    if ([self isCurrentAuthAttempt:attempt]
+            && account.credentials == self.credentials) {
+        [SFSDKAppAttestation trackAppAttestationAccountAfterAuthentication:account attempt:attempt];
+    }
 }
 
 #pragma mark - WKNavigationDelegate (User-Agent Token Flow)

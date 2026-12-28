@@ -31,6 +31,23 @@
 #import "SFOAuthCredentials+Internal.h"
 #import "SFUserAccountIdentity+Internal.h"
 
+/*
+ TEMPORARY REVIEW WALKTHROUGH: Notify App Attestation checks before an account
+ changes credentials
+ This private method lets the existing account setter invalidate the previous
+ account/credentials AppAttestationRequestValidity. The notification does not
+ add public account API or delete saved Apple-key data.
+ END TEMPORARY REVIEW WALKTHROUGH
+ */
+@interface SFSDKAppAttestation (AppAttestationAccountCredentialChanges)
+/// Invalidates App Attestation checks for the supplied Mobile SDK account
+/// without recording a logout.
+///
+/// - Parameter account: Mobile SDK account whose issued App Attestation
+/// validity checks are invalidated.
++ (void)invalidateAppAttestationAccountObject:(SFUserAccount *)account;
+@end
+
 static NSString * const kUser_ACCESS_SCOPES       = @"accessScopes";
 static NSString * const kUser_CREDENTIALS         = @"credentials";
 static NSString * const kUser_ID_DATA             = @"idData";
@@ -259,6 +276,18 @@ NSString * const kUserAccountPhotoEncryptionKeyLabel = @"com.salesforce.userAcco
     SFOAuthCredentials *currentCredentials = _credentials;
     SFUserAccountIdentity *accIdentity =  _accountIdentity;
     if (credentials != currentCredentials) {
+        // Invalidate checks tied to the previous credential object before
+        // replacing it.
+        /*
+         TEMPORARY REVIEW WALKTHROUGH: Invalidate the previous
+         account/credentials check before replacement
+         Before observers move to a different credential object, the account
+         setter invalidates the previous AppAttestationRequestValidity. This is
+         object replacement, not logout: saved progress for registering the App
+         Attest key with Salesforce remains untouched.
+         END TEMPORARY REVIEW WALKTHROUGH
+         */
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:self];
         if (_observingCredentials) {
             [currentCredentials removeObserver:self forKeyPath:kCredentialsUserIdPropName];
             [currentCredentials removeObserver:self forKeyPath:kCredentialsOrgIdPropName];
