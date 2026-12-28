@@ -38,7 +38,26 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
         let objectId: String?
         let externalId: String?
         let fields: NSDictionary
+        /// The reference id of a sub-request of a Composite request (the entry id)
+        var refId: String? = nil
         var label: String { return "\(method) \(objectType)" + (objectId.map { "/\($0)" } ?? "") }
+    }
+    /// What the Composite request answers: the sub-responses, or a failure of the whole request.
+    enum CompositeAnswer {
+        case subs([String: CompositeSubResult])
+        case whole(NSError)
+    }
+    /// The batch size of the targets built by the tests: one request per entry, so that the tests that stub single requests keep their
+    /// meaning. The batching tests set it to 25.
+    static var defaultBatchSize = 1
+
+    override init() {
+        super.init()
+        maxBatchSize = Self.defaultBatchSize
+    }
+
+    required init(dict: [AnyHashable: Any]) {
+        super.init(dict: dict)
     }
     typealias Response = Result<[AnyHashable: Any]?, NSError>
 
@@ -59,6 +78,21 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
     /// The default is a record much older than any local date.
     static var retrieveResponder: (Call) -> Response = { _ in .success(["LastModifiedDate": "2000-01-01T00:00:00.000+0000"]) }
 
+    /// Changes the answer of the Composite request. The default answers each sub-request like the single request: through `responder`
+    /// (and `retrieveResponder` for the `GET`s of the conflict checks).
+    static var compositeOutcome: ([Call], [String: CompositeSubResult]) -> CompositeAnswer = { _, subs in .subs(subs) }
+    /// Returns a semaphore to hold the answer to a Composite request open (see `holdAnswer`).
+    static var holdComposite: ([Call]) -> DispatchSemaphore? = { _ in nil }
+    /// Called before a Composite request is answered, with its sub-requests.
+    static var onComposite: ([Call]) -> Void = { _ in }
+
+    /// The Composite requests that were sent (their sub-requests, in order)
+    static var composites: [[Call]] {
+        lock.lock(); defer { lock.unlock() }
+        return recordedComposites
+    }
+    private static var recordedComposites: [[Call]] = []
+
     static var calls: [Call] {
         lock.lock(); defer { lock.unlock() }
         return recorded
@@ -67,7 +101,12 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
     static func reset() {
         lock.lock(); defer { lock.unlock() }
         recorded = []
+        recordedComposites = []
         createdCount = 0
+        defaultBatchSize = 1
+        compositeOutcome = { _, subs in .subs(subs) }
+        holdComposite = { _ in nil }
+        onComposite = { _ in }
         responder = { _ in .success(nil) }
         onCall = { _ in }
         holdAnswer = { _ in nil }
@@ -130,6 +169,69 @@ final class RecordingQueueTarget: QueueSyncUpTarget {
         switch responder(call) {
         case .failure(let error): onFail(error)
         case .success(let response): onComplete(response)
+        }
+    }
+
+    private static func call(of request: RestRequest, refId: String) -> Call {
+        let parts = request.path.split(separator: "/").map(String.init)
+        let sobjects = parts.firstIndex(of: "sobjects")
+        let type = sobjects.flatMap { $0 + 1 < parts.count ? parts[$0 + 1] : nil } ?? ""
+        let id = sobjects.flatMap { $0 + 2 < parts.count ? parts[$0 + 2] : nil }
+        let body = (request.value(forKey: "requestBodyAsDictionary") as? [String: Any]) ?? [:]
+        let method: String
+        switch request.method {
+        case .GET: method = "RETRIEVE"
+        case .POST: method = "POST"
+        case .PATCH: method = "PATCH"
+        case .DELETE: method = "DELETE"
+        default: method = "OTHER"
+        }
+        return Call(method: method, objectType: type, objectId: id, externalId: nil, fields: body as NSDictionary, refId: refId)
+    }
+
+    /// The sub-response of a sub-request, answered like the single request
+    private func subResult(_ call: Call) -> CompositeSubResult {
+        let refId = call.refId ?? ""
+        let answer = call.method == "RETRIEVE" ? Self.retrieveResponder(call) : Self.responder(call)
+        switch answer {
+        case .failure(let error):
+            return CompositeSubResult(referenceId: refId, httpStatusCode: error.code, body: error.userInfo.isEmpty ? nil : error.userInfo)
+        case .success(let response):
+            if let response = response { return CompositeSubResult(referenceId: refId, httpStatusCode: call.method == "POST" ? 201 : 200, body: response) }
+            if call.method == "POST" {
+                Self.lock.lock()
+                Self.createdCount += 1
+                let n = Self.createdCount
+                Self.lock.unlock()
+                return CompositeSubResult(referenceId: refId, httpStatusCode: 201, body: ["id": "srv_\(n)", "success": true])
+            }
+            return CompositeSubResult(referenceId: refId, httpStatusCode: call.method == "RETRIEVE" ? 200 : 204, body: nil)
+        }
+    }
+
+    override func sendComposite(_ syncManager: SyncManager, requests: [RestRequest], refIds: [String],
+                                onComplete: @escaping ([String: CompositeSubResult]) -> Void, onFail: @escaping (NSError) -> Void) {
+        let calls = zip(requests, refIds).map { Self.call(of: $0, refId: $1) }
+        Self.lock.lock()
+        Self.recordedComposites.append(calls)
+        Self.recorded.append(Call(method: "COMPOSITE", objectType: "", objectId: nil, externalId: nil, fields: ["count": calls.count]))
+        Self.recorded.append(contentsOf: calls)
+        let hold = Self.holdComposite(calls)
+        let onComposite = Self.onComposite
+        Self.lock.unlock()
+        onComposite(calls)
+        let answer: () -> Void = { [self] in
+            var subs: [String: CompositeSubResult] = [:]
+            for call in calls { subs[call.refId ?? ""] = subResult(call) }
+            switch Self.compositeOutcome(calls, subs) {
+            case .subs(let answered): onComplete(answered)
+            case .whole(let error): onFail(error)
+            }
+        }
+        if let hold = hold {
+            DispatchQueue.global().async { hold.wait(); answer() }
+        } else {
+            answer()
         }
     }
 

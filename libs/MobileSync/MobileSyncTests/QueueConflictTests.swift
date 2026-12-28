@@ -682,3 +682,879 @@ class QueueConflictTests: QueueStoreTestCase {
     }
 
 }
+
+/// Network-free tests of the batched replay: consecutive independent entries sent in one Composite request, and the conflict checks
+/// fetched in one Composite request. The recording target answers a Composite request like the single requests (`responder`,
+/// `retrieveResponder`), unless `compositeOutcome` says otherwise.
+class QueueBatchedReplayTests: QueueStoreTestCase {
+    override class var storeName: String { return "QueueBatchedReplayTests" }
+
+    private let older = "2024-01-01T00:00:00.000+0000"
+    private let newer = "2024-02-01T00:00:00.000+0000"
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        RecordingQueueTarget.defaultBatchSize = QueueSyncUpTarget.compositeLimit
+    }
+
+    override func tearDown() {
+        QueueSyncUpTask.beforeCreateRegistered = nil
+        QueueSyncUpTask.createRereadFault = nil
+        super.tearDown()
+    }
+
+    // MARK: helpers
+
+    /// The requests that were sent: `C<n>` for a Composite request of n sub-requests, the label of a single request otherwise.
+    private func requests() -> [String] {
+        var result: [String] = []
+        var skip = 0
+        for call in RecordingQueueTarget.calls {
+            if skip > 0 { skip -= 1; continue }
+            if call.method == "COMPOSITE" {
+                let count = (call.fields["count"] as? Int) ?? 0
+                skip = count
+                result.append("C\(count)")
+            } else {
+                result.append(call.label)
+            }
+        }
+        return result
+    }
+
+    private func composite(_ index: Int) -> [String] {
+        let all = RecordingQueueTarget.composites
+        return index < all.count ? all[index].map { $0.label } : []
+    }
+
+    private func seedAccount(_ id: String, modified: String? = nil, name: String = "a") throws {
+        var fields: [String: Any] = ["Name": name]
+        if let modified = modified { fields["LastModifiedDate"] = modified }
+        try seedServerRecord(Self.accounts, id: id, type: "Account", fields: fields)
+    }
+
+    /// Seeds the accounts and queues an update of each
+    private func seedUpdates(_ ids: [String], modified: String? = nil) throws {
+        for id in ids {
+            try seedAccount(id, modified: modified)
+            try syncManager.updateLocal(soupName: Self.accounts, id: id, changes: ["Name": "x_\(id)"])
+        }
+    }
+
+    @discardableResult
+    private func createAccount(_ name: String) throws -> String {
+        let saved = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": name])
+        return try XCTUnwrap(saved["Id"] as? String)
+    }
+
+    @discardableResult
+    private func createContact(_ name: String, parent: String) throws -> String {
+        let link = LocalParent(soupName: Self.accounts, id: parent, referenceField: "AccountId")
+        let saved = try syncManager.createLocal(soupName: Self.contacts, record: ["attributes": ["type": "Contact"], "LastName": name], parent: link)
+        return try XCTUnwrap(saved["Id"] as? String)
+    }
+
+    private func entry(for recordId: String) throws -> [String: Any]? {
+        return try queueEntries().first { $0["recordId"] as? String == recordId }
+    }
+
+    private func removeQueueRow(for recordId: String) throws {
+        let row = try XCTUnwrap(try entry(for: recordId))
+        let id = try XCTUnwrap(row[SmartStore.soupEntryId] as? NSNumber)
+        try store.remove(entryIds: [id], forSoupNamed: SyncQueue.soupName)
+    }
+
+    private func rewriteQueueRow(for recordId: String, _ change: (inout [String: Any]) -> Void) throws {
+        var row = try XCTUnwrap(try entry(for: recordId))
+        change(&row)
+        _ = store.upsert(entries: [row], forSoupNamed: SyncQueue.soupName)
+    }
+
+    private var inFlightIds: Set<NSNumber> { return QueueInFlightCreates.entryIds(store: ObjectIdentifier(store)) }
+
+    /// Starts a queue sync without waiting for it
+    private func startQueueSync(target: QueueSyncUpTarget? = nil, mergeMode: SyncMergeMode = .overwrite, fieldlist: [String] = [], finished: XCTestExpectation) throws -> SyncState {
+        let options = SyncOptions.newSyncOptions(forSyncUp: fieldlist, mergeMode: mergeMode)
+        var done = false
+        return try XCTUnwrap(try syncManager.syncUp(target: target ?? RecordingQueueTarget(), options: options, soupName: SyncQueue.soupName, syncName: nil) { sync in
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !done {
+                done = true
+                finished.fulfill()
+            }
+        })
+    }
+
+    private func finalState(_ sync: SyncState) throws -> SyncState {
+        return try XCTUnwrap(syncManager.syncStatus(forId: NSNumber(value: sync.syncId)))
+    }
+
+    private func subResultFailure(_ status: Int, _ body: Any? = nil) -> CompositeSubResult {
+        return CompositeSubResult(referenceId: "r", httpStatusCode: status, body: body)
+    }
+
+    // MARK: 1 - 3 batches and the batch size
+
+    func test_givenThreeIndependentUpdatesWithoutStoredDate_whenReplayed_thenOneCompositeOfThreePatches() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3"])
+        XCTAssertEqual(composite(0), ["PATCH Account/acc1", "PATCH Account/acc2", "PATCH Account/acc3"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertEqual(try record(Self.accounts, "acc2")?["Name"] as? String, "x_acc2")
+        XCTAssertEqual(flag(try record(Self.accounts, "acc2"), kSyncTargetLocal), false)
+    }
+
+    func test_givenSixtyCreates_whenReplayed_thenCompositesOf25And25And10CompletedInOrder() throws {
+        for n in 1...60 { try createAccount("n\(n)") }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.composites.map { $0.count }, [25, 25, 10])
+        XCTAssertEqual(requests(), ["C25", "C25", "C10"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        let records = try allRecords(Self.accounts)
+        XCTAssertEqual(records.count, 60)
+        for n in 1...60 {
+            let stored = try XCTUnwrap(records.first { $0["Name"] as? String == "n\(n)" })
+            XCTAssertEqual(stored["Id"] as? String, "srv_\(n)")
+        }
+    }
+
+    func test_givenMaxBatchSizeOne_whenReplayed_thenOneRequestPerEntry() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+        let target = RecordingQueueTarget()
+        target.maxBatchSize = 1
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["PATCH Account/acc1", "PATCH Account/acc2", "PATCH Account/acc3"])
+    }
+
+    func test_givenMaxBatchSize_whenSetSerializedAndBuilt_thenClampedAndKept() throws {
+        let target = QueueSyncUpTarget()
+        XCTAssertEqual(target.maxBatchSize, 25)
+        target.maxBatchSize = 0
+        XCTAssertEqual(target.maxBatchSize, 1)
+        target.maxBatchSize = -4
+        XCTAssertEqual(target.maxBatchSize, 1)
+        target.maxBatchSize = 100
+        XCTAssertEqual(target.maxBatchSize, 25)
+        target.maxBatchSize = 7
+
+        let dict = target.asDict()
+        XCTAssertEqual(dict["maxBatchSize"] as? Int, 7)
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: dict as? [AnyHashable: Any]).maxBatchSize, 7)
+        // as it comes from a JSON configuration
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: ["maxBatchSize": 3]).maxBatchSize, 3)
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: ["maxBatchSize": 99]).maxBatchSize, 25)
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: ["maxBatchSize": 0]).maxBatchSize, 1)
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: [:]).maxBatchSize, 25)
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: ["maxBatchSize": "ten"]).maxBatchSize, 25)
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: ["maxBatchSize": true]).maxBatchSize, 25)
+        XCTAssertEqual(QueueSyncUpTarget.build(dict: ["maxBatchSize": 2.5]).maxBatchSize, 25)
+    }
+
+    // MARK: 4 - 9 which entries are batched
+
+    func test_givenCreateThenUpdateOfTheSameLocalRecord_whenReplayed_thenTwoRequests() throws {
+        let id = try createAccount("a")
+        try syncManager.updateLocal(soupName: Self.accounts, id: id, changes: ["Name": "b"])
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["POST Account", "PATCH Account/srv_1"])
+    }
+
+    func test_givenChildCreatedBehindItsParent_whenReplayed_thenParentAloneThenChildWithRemappedParent() throws {
+        let account = try createAccount("parent")
+        try createContact("child", parent: account)
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["POST Account", "POST Contact"])
+        let contactCall = try XCTUnwrap(RecordingQueueTarget.calls.last)
+        XCTAssertEqual(contactCall.fields["AccountId"] as? String, "srv_1")
+    }
+
+    func test_givenParentThenUnrelatedUpdateThenChild_whenReplayed_thenBatchOfParentAndUpdateThenChild() throws {
+        let account = try createAccount("parent")
+        try seedUpdates(["u1"])
+        try createContact("child", parent: account)
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "POST Contact"])
+        XCTAssertEqual(composite(0), ["POST Account", "PATCH Account/u1"])
+        XCTAssertEqual(RecordingQueueTarget.calls.last?.fields["AccountId"] as? String, "srv_1")
+    }
+
+    func test_givenMixedUnrelatedEntries_whenReplayed_thenOneRequestAndOutcomesLikeSingleRequests() throws {
+        try createAccount("new")
+        try seedUpdates(["u1"])
+        try seedAccount("d1")
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d1")
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3"])
+        XCTAssertEqual(composite(0), ["POST Account", "PATCH Account/u1", "DELETE Account/d1"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertNil(try record(Self.accounts, "d1"))
+        XCTAssertNotNil(try record(Self.accounts, "srv_1"))
+        XCTAssertEqual(try record(Self.accounts, "u1")?["Name"] as? String, "x_u1")
+    }
+
+    func test_givenDeletesAroundAnUpsert_whenReplayed_thenBatchUpsertAloneBatch() throws {
+        for id in ["d1", "d2", "d3", "d4"] { try seedAccount(id) }
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d1")
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d2")
+        try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "up", "ExtId__c": "X1"])
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d3")
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d4")
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "UPSERT Account", "C2"])
+        XCTAssertEqual(composite(0), ["DELETE Account/d1", "DELETE Account/d2"])
+        XCTAssertEqual(composite(1), ["DELETE Account/d3", "DELETE Account/d4"])
+    }
+
+    func test_givenUpsertThatWasRejected_whenReplayed_thenNoBatchForTheRestOfTheRun() throws {
+        try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "up", "ExtId__c": "X1"])
+        try seedUpdates(["u1", "u2", "u3"])
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertFalse(requests().contains { $0.hasPrefix("C") }, "\(requests())")
+        XCTAssertEqual(requests().filter { $0.hasPrefix("PATCH") }.count, 3)
+    }
+
+    func test_givenDeleteOfLocalIdInsideTheSpan_whenReplayed_thenCompletedLocallyAndBatchFlushedAroundIt() throws {
+        try seedUpdates(["u1", "u2"])
+        let localId = "local_000000042"
+        _ = store.upsert(entries: [["Id": localId, "attributes": ["type": "Account"], "Name": "never", kSyncTargetLocal: true, kSyncTargetLocallyCreated: true,
+                                    kSyncTargetLocallyUpdated: false, kSyncTargetLocallyDeleted: true]], forSoupNamed: Self.accounts)
+        let sequence = (try queueEntries().compactMap { $0["sequence"] as? Int }.max() ?? 0) + 1
+        _ = store.upsert(entries: [SyncQueue.buildEntry(sequence: sequence, soupName: Self.accounts, recordId: localId, sobjectType: "Account", kind: .delete, changes: nil)], forSoupNamed: SyncQueue.soupName)
+        try seedUpdates(["u3", "u4"])
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "C2"])
+        XCTAssertEqual(composite(0), ["PATCH Account/u1", "PATCH Account/u2"])
+        XCTAssertEqual(composite(1), ["PATCH Account/u3", "PATCH Account/u4"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertNil(try record(Self.accounts, localId))
+    }
+
+    func test_givenEntryOfTheSpanIsParked_whenBatchBuilt_thenBatchEndsThere() throws {
+        let first = try createAccount("first")
+        try syncManager.updateLocal(soupName: Self.accounts, id: first, changes: ["Name": "again"])
+        try seedUpdates(["u1", "u2", "u3"])
+        RecordingQueueTarget.onCall = { [self] call in
+            if call.method == "POST" {
+                try? rewriteQueueRow(for: "u2") { $0["status"] = "PARKED" }
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["POST Account", "C2", "PATCH Account/u3"])
+        XCTAssertEqual(composite(0), ["PATCH Account/srv_1", "PATCH Account/u1"])
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["u2"])
+    }
+
+    func test_givenSpanHoldsARemovedEntry_whenReplayed_thenSkippedAndProgressCoversTheSpan() throws {
+        try seedUpdates(["u1", "u2", "u3"])
+        try removeQueueRow(for: "u2")
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2"])
+        XCTAssertEqual(composite(0), ["PATCH Account/u1", "PATCH Account/u3"])
+        XCTAssertEqual(sync.progress, 100)
+    }
+
+    func test_givenOverwrite_whenUpdatesReplayed_thenNotBatched() throws {
+        try seedUpdates(["u1", "u2", "u3"])
+
+        let sync = try runQueueSync(mergeMode: .overwrite)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["PATCH Account/u1", "PATCH Account/u2", "PATCH Account/u3"])
+    }
+
+    func test_givenOverwriteUpdateOfRecordDeletedOnServer_whenReplayed_thenSentAloneAndTheOthersBatchAroundIt() throws {
+        try createAccount("a")
+        try createAccount("b")
+        try seedUpdates(["u1"])
+        try createAccount("c")
+        try createAccount("d")
+        RecordingQueueTarget.responder = { call in call.objectId == "u1" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+        let finished = expectation(description: "finished")
+        let started = try startQueueSync(fieldlist: ["Name"], finished: finished)
+        wait(for: [finished], timeout: 30)
+
+        XCTAssertEqual(try finalState(started).status, .done)
+        XCTAssertEqual(requests(), ["C2", "PATCH Account/u1", "RECREATE Account", "C2"])
+    }
+
+    // MARK: 10 - 15, 36, 39, 40 conflict checks
+
+    func test_givenThreeUpdatesNoneChanged_whenReplayed_thenOneLookupCompositeThenOneSend() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3", "C3"])
+        XCTAssertEqual(composite(0), ["RETRIEVE Account/acc1", "RETRIEVE Account/acc2", "RETRIEVE Account/acc3"])
+        XCTAssertEqual(composite(1), ["PATCH Account/acc1", "PATCH Account/acc2", "PATCH Account/acc3"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenOneOfThreeChanged_whenReplayed_thenItIsParkedWithDependantsAndTheOthersAreSent() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"], modified: older)
+        try syncManager.updateLocal(soupName: Self.accounts, id: "acc2", changes: ["Name": "again"])
+        RecordingQueueTarget.retrieveResponder = { call in .success(["LastModifiedDate": call.objectId == "acc2" ? self.newer : self.older]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3", "C2"])
+        XCTAssertEqual(composite(1), ["PATCH Account/acc1", "PATCH Account/acc3"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }, ["acc2", "acc2"])
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED"])
+        XCTAssertTrue(lastErrorText(entries[0]).contains("Server record changed since the last sync down"))
+    }
+
+    func test_givenLookupAnswers404_whenReplayed_thenGoneOnlyForNotFoundCodesAndBareNotFoundIsRecordLevel() throws {
+        try seedUpdates(["u1"], modified: older)
+        try seedAccount("d2", modified: older)
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d2")
+        try seedUpdates(["u3"], modified: older)
+        try seedAccount("d4", modified: older)
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d4")
+        try seedUpdates(["u5"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { call in
+            switch call.objectId {
+            case "u1": return .failure(self.notFound("NOT_FOUND"))
+            case "d2": return .failure(self.notFound("ENTITY_IS_DELETED"))
+            case "u3", "d4": return .failure(self.restError(404))
+            default: return .success(["LastModifiedDate": self.older])
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C5", "PATCH Account/u5"])
+        XCTAssertNil(try record(Self.accounts, "d2"), "the delete of a record that is gone completes locally, without a request")
+        XCTAssertNotNil(try record(Self.accounts, "d4"), "a bare 404 is not 'gone'")
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }, ["u1", "u3", "d4"])
+        XCTAssertTrue(lastErrorText(entries[0]).contains("Server record was deleted"))
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED", "PARKED"])
+    }
+
+    func test_givenLookupRecordLevelErrorUnderPark_whenReplayed_thenItIsParkedAndTheOthersContinue() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { call in call.objectId == "acc2" ? .failure(self.restError(400)) : .success(["LastModifiedDate": self.older]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3", "C2"])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED"])
+    }
+
+    func test_givenLookupRecordLevelErrorUnderStop_whenReplayed_thenSyncStopsBeforeAnyWrite() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { call in call.objectId == "acc2" ? .failure(self.restError(400)) : .success(["LastModifiedDate": self.older]) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C3"])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING", "PENDING", "PENDING"])
+    }
+
+    func test_givenLookupTransportErrorForTheSecondEntry_whenReplayed_thenStopsBeforeAnyWriteAndOnlyItGetsTheAttempt() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { call in call.objectId == "acc2" ? .failure(self.restError(503)) : .success(["LastModifiedDate": self.older]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C2"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 1])
+        XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING"])
+    }
+
+    func test_givenWholeLookupRequestFails_whenReplayedWithLeadingCreate_thenFirstEntryOfTheLookupGetsTheAttempt() throws {
+        try createAccount("lead")
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        RecordingQueueTarget.compositeOutcome = { _, _ in .whole(self.restError(503)) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C2"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }.count, 3)
+        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 1, 0])
+    }
+
+    func test_givenThirtyUpdates_whenReplayed_thenLookupsAndSendsInBatchesOf25And5() throws {
+        let ids = (1...30).map { String(format: "acc%02d", $0) }
+        try seedUpdates(ids, modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C25", "C25", "C5", "C5"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenLookupsAndWrites_whenReplayed_thenEveryLookupPrecedesTheFirstWrite() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        try createAccount("new")
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "C3"])
+        XCTAssertEqual(composite(0).filter { $0.hasPrefix("RETRIEVE") }.count, 2)
+        XCTAssertEqual(composite(1), ["PATCH Account/acc1", "PATCH Account/acc2", "POST Account"])
+    }
+
+    func test_givenLookupLeavesOneSurvivor_whenReplayed_thenSingleSendAndExactlyOneLookupRequest() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { call in .success(["LastModifiedDate": call.objectId == "acc2" ? self.newer : self.older]) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "PATCH Account/acc1"])
+        XCTAssertEqual(RecordingQueueTarget.calls.filter { $0.method == "RETRIEVE" }.count, 2)
+    }
+
+    func test_givenLookupFailureReachingMaxAttemptsForALaterEntry_whenReplayed_thenItIsParkedAndNothingIsWritten() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"], modified: older)
+        try rewriteQueueRow(for: "acc2") { $0["attempts"] = 1 }
+        RecordingQueueTarget.retrieveResponder = { call in call.objectId == "acc2" ? .failure(self.restError(503)) : .success(["LastModifiedDate": self.older]) }
+        let target = RecordingQueueTarget()
+        target.maxAttempts = 2
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C3"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PARKED", "PENDING"])
+    }
+
+    // MARK: 16, 38, 41 the queue changes while a batch is prepared
+
+    func test_givenEntryRemovedDuringTheLookup_whenReplayed_thenDroppedAndTheRestSent() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+        RecordingQueueTarget.onComposite = { [self] calls in
+            if calls.first?.method == "RETRIEVE" { try? removeQueueRow(for: "acc2") }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3", "C2"])
+        XCTAssertEqual(composite(1), ["PATCH Account/acc1", "PATCH Account/acc3"])
+    }
+
+    func test_givenMemberRemovedBetweenBuildAndDispatch_whenReplayed_thenDroppedAndTheRestSent() throws {
+        try createAccount("a")
+        let second = try createAccount("b")
+        try createAccount("c")
+        var fired = false
+        QueueSyncUpTask.beforeCreateRegistered = { [self] _ in
+            if !fired {
+                fired = true
+                try? removeQueueRow(for: second)
+            }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2"])
+        XCTAssertEqual(RecordingQueueTarget.composites[0].compactMap { $0.fields["Name"] as? String }, ["a", "c"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenMemberRewrittenBetweenBuildAndDispatch_whenReplayed_thenBatchAbandonedUnsentAndBuiltAgain() throws {
+        try createAccount("a")
+        let second = try createAccount("b")
+        var fired = false
+        QueueSyncUpTask.beforeCreateRegistered = { [self] _ in
+            if !fired {
+                fired = true
+                try? rewriteQueueRow(for: second) { row in
+                    var changes = row["changes"] as? [String: Any] ?? [:]
+                    changes["Name"] = "rewritten"
+                    row["changes"] = changes
+                }
+            }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2"], "the first batch was never sent")
+        XCTAssertEqual(RecordingQueueTarget.composites[0].compactMap { $0.fields["Name"] as? String }, ["a", "rewritten"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenMemberRewrittenAfterItsLookup_whenReplayed_thenDecisionsDiscardedAndCheckedAgain() throws {
+        try createAccount("lead")
+        try seedUpdates(["acc1"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+        var fired = false
+        QueueSyncUpTask.beforeCreateRegistered = { [self] _ in
+            if !fired {
+                fired = true
+                try? rewriteQueueRow(for: "acc1") { row in row["changes"] = ["Name": "rewritten"] }
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.filter { $0.method == "RETRIEVE" }.count, 2, "checked again: \(requests())")
+        XCTAssertEqual(RecordingQueueTarget.composites.last?.compactMap { $0.fields["Name"] as? String }.contains("rewritten"), true)
+    }
+
+    // MARK: 17 - 24 outcomes of the sub-responses
+
+    func test_givenPermanentFailureOfOneUpdateUnderPark_whenReplayed_thenParkedOthersCompletedAndDependantParked() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+        try syncManager.updateLocal(soupName: Self.accounts, id: "acc2", changes: ["Name": "again"])
+        RecordingQueueTarget.responder = { call in call.objectId == "acc2" ? .failure(self.restError(400)) : .success(nil) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }, ["acc2", "acc2"])
+        XCTAssertEqual(entries.map { status($0) }, ["PARKED", "PARKED"])
+        XCTAssertNotNil(entries[0]["lastError"])
+        XCTAssertEqual(flag(try record(Self.accounts, "acc1"), kSyncTargetLocal), false)
+    }
+
+    func test_givenPermanentFailureUnderStop_whenReplayed_thenAllPersistedBeforeTheFailedStatusAndLaterFailureUntouched() throws {
+        try seedUpdates(["acc1", "acc2", "acc3", "acc4"])
+        try syncManager.updateLocal(soupName: Self.accounts, id: "acc1", changes: ["Name": "again"])
+        RecordingQueueTarget.responder = { call in ["acc2", "acc3"].contains(call.objectId ?? "") ? .failure(self.restError(400)) : .success(nil) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+        let finished = expectation(description: "failed")
+        var queueAtFailure: [String]?
+        let options = SyncOptions.newSyncOptions(forSyncUp: [], mergeMode: .leaveIfChanged)
+        let started = try syncManager.syncUp(target: target, options: options, soupName: SyncQueue.soupName, syncName: nil) { [self] sync in
+            if sync.status == .failed && queueAtFailure == nil {
+                queueAtFailure = (try? queueEntries().map { "\($0["recordId"] ?? "")/\(self.status($0) ?? "")/\($0["attempts"] ?? "")" }) ?? []
+                finished.fulfill()
+            }
+        }
+        wait(for: [finished], timeout: 30)
+
+        XCTAssertNotNil(started)
+        XCTAssertEqual(requests(), ["C4"], "nothing is sent after the batch")
+        // acc4 completed, acc2 stopped the sync (attempt counted), acc3 failed after the stop and is left untouched, acc1 completed
+        XCTAssertEqual(queueAtFailure, ["acc2/PENDING/1", "acc3/PENDING/0", "acc1/PENDING/0"])
+    }
+
+    func test_givenTransportClassSubResponse_whenReplayed_thenSyncStopsAttemptCountedAndSuccessesPersisted() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+        RecordingQueueTarget.responder = { call in call.objectId == "acc2" ? .failure(self.restError(503)) : .success(nil) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }, ["acc2"])
+        XCTAssertEqual(entries[0]["attempts"] as? Int, 1)
+        XCTAssertEqual(status(entries[0]), "PENDING")
+    }
+
+    func test_givenWholeCompositeFails_whenReplayed_thenSyncStopsAndOnlyTheFirstEntryGetsTheAttempt() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+        for error in [restError(503), restError(400), NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)] {
+            RecordingQueueTarget.reset()
+            RecordingQueueTarget.defaultBatchSize = 25
+            RecordingQueueTarget.compositeOutcome = { _, _ in .whole(error) }
+
+            let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+            XCTAssertEqual(sync.status, .failed)
+            XCTAssertEqual(try queueEntries().count, 3)
+        }
+        XCTAssertEqual(try queueEntries().map { $0["attempts"] as? Int }, [3, 0, 0])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING", "PENDING", "PENDING"])
+    }
+
+    func test_givenAnswerWithoutTheSubResponseOfAnEntry_whenReplayed_thenTransportClassFailureOfThatEntry() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+        RecordingQueueTarget.compositeOutcome = { calls, subs in
+            var answered = subs
+            answered.removeValue(forKey: calls[1].refId ?? "")
+            return .subs(answered)
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }, ["acc2"])
+        XCTAssertEqual(entries[0]["attempts"] as? Int, 1)
+    }
+
+    func test_givenMalformedAnswer_whenReplayed_thenTransportClassFailureAndRegistrationsClearedAndNextSyncRuns() throws {
+        try createAccount("a")
+        try createAccount("b")
+        RecordingQueueTarget.compositeOutcome = { _, _ in .whole(NSError(domain: CompositeRequestHelper.malformedAnswerDomain, code: 0)) }
+
+        let failed = try runQueueSync()
+
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertTrue(inFlightIds.isEmpty)
+        XCTAssertEqual(try queueEntries().map { $0["attempts"] as? Int }, [1, 0])
+        RecordingQueueTarget.compositeOutcome = { _, subs in .subs(subs) }
+        let next = try runQueueSync()
+        XCTAssertEqual(next.status, .done)
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenMalformedAndWellFormedEnvelopes_whenParsed_thenOnlyWellFormedYieldsResults() throws {
+        let good: [String: Any] = ["compositeResponse": [["referenceId": "1", "httpStatusCode": 204, "body": NSNull()], ["referenceId": "2", "httpStatusCode": 404, "body": [["errorCode": "NOT_FOUND", "message": "m"]]]]]
+        let parsed = try XCTUnwrap(CompositeRequestHelper.parseSubResults(good))
+        XCTAssertEqual(parsed["1"]?.httpStatusCode, 204)
+        XCTAssertEqual(parsed["1"]?.isSuccess, true)
+        XCTAssertEqual(parsed["2"]?.httpStatusCode, 404)
+        XCTAssertEqual(parsed["2"]?.isSuccess, false)
+        XCTAssertNil(CompositeRequestHelper.parseSubResults(nil))
+        XCTAssertNil(CompositeRequestHelper.parseSubResults("text"))
+        XCTAssertNil(CompositeRequestHelper.parseSubResults([String: Any]()))
+        XCTAssertNil(CompositeRequestHelper.parseSubResults(["compositeResponse": "x"]))
+        XCTAssertNil(CompositeRequestHelper.parseSubResults(["compositeResponse": [["referenceId": "1"]]]))
+        XCTAssertNil(CompositeRequestHelper.parseSubResults(["compositeResponse": [["httpStatusCode": 200]]]))
+    }
+
+    func test_givenMaxAttemptsReachedAfterWholeFailure_whenReplayedUnderPark_thenFirstEntryParkedOthersPending() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+        try rewriteQueueRow(for: "acc1") { $0["attempts"] = 1 }
+        RecordingQueueTarget.compositeOutcome = { _, _ in .whole(self.restError(503)) }
+        let target = RecordingQueueTarget()
+        target.maxAttempts = 2
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PARKED", "PENDING", "PENDING"])
+    }
+
+    func test_givenUpdateSubResponseSaysRecordGone_whenReplayedUnderLeaveIfChanged_thenParkedLikeASingleWrite() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"])
+        RecordingQueueTarget.responder = { call in call.objectId == "acc2" ? .failure(self.notFound("ENTITY_IS_DELETED")) : .success(nil) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done, "a vanished record is parked even under STOP")
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }, ["acc2"])
+        XCTAssertEqual(status(entries[0]), "PARKED")
+        XCTAssertNotNil(entries[0]["lastError"])
+    }
+
+    func test_givenDeleteSubResponseIs404_whenReplayed_thenDeleteCompletes() throws {
+        for id in ["d1", "d2"] {
+            try seedAccount(id)
+            try syncManager.deleteLocal(soupName: Self.accounts, id: id)
+        }
+        RecordingQueueTarget.responder = { call in call.objectId == "d1" ? .failure(self.notFound()) : .success(nil) }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertNil(try record(Self.accounts, "d1"))
+    }
+
+    // MARK: 25 classification
+
+    func test_givenFailedSubResponses_whenClassified_thenSameAsTheSingleRequestFailure() {
+        let notFoundBody: [String: Any] = ["error": [["errorCode": "NOT_FOUND", "message": "m"]]]
+        let arrayBody: [[String: Any]] = [["errorCode": "NOT_FOUND", "message": "m"]]
+        let table: [(status: Int, body: [String: Any], array: [[String: Any]]?, kind: SyncQueue.Kind, expected: QueueSyncUpTarget.WriteFailure)] = [
+            (503, ["error": "x"], nil, .update, .transport),
+            (401, ["error": "x"], nil, .create, .transport),
+            (429, ["error": "x"], nil, .delete, .transport),
+            (400, ["error": "x"], nil, .update, .permanent),
+            (404, notFoundBody, arrayBody, .update, .recordGone),
+            (404, notFoundBody, arrayBody, .delete, .alreadyDeleted),
+            (404, notFoundBody, arrayBody, .create, .permanent),
+            (404, ["error": "x"], nil, .update, .permanent),
+            (404, ["error": "x"], nil, .delete, .alreadyDeleted),
+        ]
+        for row in table {
+            let single = NSError(domain: SFRestErrorDomain, code: row.status, userInfo: row.body)
+            let sub = CompositeSubResult(referenceId: "r", httpStatusCode: row.status, body: row.array ?? row.body)
+            XCTAssertEqual(QueueSyncUpTarget.classifyWriteFailure(single, kind: row.kind), row.expected, "single \(row)")
+            XCTAssertEqual(QueueSyncUpTarget.classifyWriteFailure(sub.asError, kind: row.kind), row.expected, "sub-response \(row)")
+        }
+        XCTAssertEqual(QueueSyncUpTarget.classifyWriteFailure(QueueSyncUpTarget.missingSubResponseError(), kind: .update), .transport)
+    }
+
+    // MARK: 26 - 35 in flight
+
+    func test_givenCreateInABatchInFlight_whenDeleteLocalOfItsRecord_thenQueuedDeleteRemappedToTheServerId() throws {
+        let first = try createAccount("first")
+        try createAccount("second")
+        let hold = DispatchSemaphore(value: 0)
+        let inFlight = expectation(description: "composite in flight")
+        RecordingQueueTarget.holdComposite = { _ in hold }
+        RecordingQueueTarget.onComposite = { _ in inFlight.fulfill() }
+        let finished = expectation(description: "sync finished")
+        let started = try startQueueSync(finished: finished)
+        wait(for: [inFlight], timeout: 30)
+
+        try syncManager.deleteLocal(soupName: Self.accounts, id: first)
+        hold.signal()
+        wait(for: [finished], timeout: 30)
+
+        XCTAssertEqual(try finalState(started).status, .done)
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["srv_1"], "the DELETE was queued and remapped")
+        XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["DELETE"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenStopWhileBatchInFlight_whenAnswered_thenResponsePersistedAndNothingFurtherSent() throws {
+        try seedUpdates(["acc1", "acc2"])
+        try syncManager.updateLocal(soupName: Self.accounts, id: "acc1", changes: ["Name": "again"])
+        RecordingQueueTarget.onComposite = { [self] _ in syncManager.stop() }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .stopped)
+        XCTAssertEqual(requests(), ["C2"])
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["acc1"], "the batch was persisted, the dependant entry was not sent")
+    }
+
+    func test_givenTwoSyncsOnTheSameStore_whenTheFirstIsInFlight_thenTheSecondWaits() throws {
+        try createAccount("a")
+        try createAccount("b")
+        let hold = DispatchSemaphore(value: 0)
+        let inFlight = expectation(description: "composite in flight")
+        RecordingQueueTarget.holdComposite = { _ in hold }
+        RecordingQueueTarget.onComposite = { _ in inFlight.fulfill() }
+        let firstDone = expectation(description: "first finished")
+        let secondDone = expectation(description: "second finished")
+        let first = try startQueueSync(finished: firstDone)
+        wait(for: [inFlight], timeout: 30)
+        let second = try startQueueSync(finished: secondDone)
+        XCTAssertEqual(RecordingQueueTarget.composites.count, 1)
+
+        hold.signal()
+        wait(for: [firstDone, secondDone], timeout: 30)
+
+        XCTAssertEqual(try finalState(first).status, .done)
+        XCTAssertEqual(try finalState(second).status, .done)
+        XCTAssertEqual(RecordingQueueTarget.composites.count, 1)
+    }
+
+    func test_givenTransportFailureOfAnUpdateAndSuccessfulCreateWithDeleteLocalQueued_whenSecondSyncWaits_thenCreatePersistedGateReleasedOnceAndNotResent() throws {
+        try seedUpdates(["y"])
+        let created = try createAccount("x")
+        let hold = DispatchSemaphore(value: 0)
+        let inFlight = expectation(description: "composite in flight")
+        var fired = false
+        RecordingQueueTarget.holdComposite = { _ in fired ? nil : hold }
+        RecordingQueueTarget.onComposite = { _ in
+            if !fired { fired = true; inFlight.fulfill() }
+        }
+        var yCalls = 0
+        RecordingQueueTarget.responder = { call in
+            guard call.objectId == "y" else { return .success(nil) }
+            yCalls += 1
+            return yCalls == 1 ? .failure(self.restError(503)) : .success(nil)
+        }
+        let firstDone = expectation(description: "first finished")
+        let secondDone = expectation(description: "second finished")
+        let first = try startQueueSync(mergeMode: .leaveIfChanged, finished: firstDone)
+        wait(for: [inFlight], timeout: 30)
+        let second = try startQueueSync(mergeMode: .leaveIfChanged, finished: secondDone)
+        try syncManager.deleteLocal(soupName: Self.accounts, id: created)
+
+        hold.signal()
+        wait(for: [firstDone, secondDone], timeout: 30)
+
+        XCTAssertEqual(try finalState(first).status, .failed)
+        XCTAssertEqual(try finalState(second).status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.filter { $0.method == "POST" }.count, 1, "the create is not sent again: \(requests())")
+        XCTAssertTrue(RecordingQueueTarget.calls.contains { $0.label == "DELETE Account/srv_1" }, "\(requests())")
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenCreatesAreInTheBatch_whenRereadFails_thenSyncFailsNothingSentRegistryEmpty() throws {
+        try createAccount("a")
+        try createAccount("b")
+        QueueSyncUpTask.createRereadFault = { NSError(domain: "test", code: 1) }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), [])
+        XCTAssertEqual(try queueEntries().map { status($0) }, ["PENDING", "PENDING"])
+        XCTAssertTrue(inFlightIds.isEmpty)
+    }
+
+    func test_givenSubclassWithBatchSizeOne_whenUpdatesReplayed_thenItsUpdateOnServerIsCalledForEveryUpdate() throws {
+        try seedUpdates(["u1", "u2", "u3"])
+        RecordingQueueTarget.defaultBatchSize = 1
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.filter { $0.method == "PATCH" }.count, 3)
+        XCTAssertTrue(RecordingQueueTarget.composites.isEmpty)
+    }
+}
