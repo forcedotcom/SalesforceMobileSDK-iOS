@@ -368,6 +368,19 @@ final class AppAttestationCoordinatorTests: XCTestCase {
 
         var acceptedKeyIdentifierWrites = 0
 
+        /// Number of reads of saved Salesforce acceptance details for an Apple
+        /// App Attest key. This is intended for testing purposes only.
+        var acceptedAppAttestKeyReads = 0
+
+        /// Read number that fails while retrieving saved Salesforce acceptance
+        /// details for an Apple App Attest key, or nil for no injected
+        /// failure. This is intended for testing purposes only.
+        var acceptedAppAttestKeyReadFailureAt: Int?
+
+        /// Injects one failure after saving the initial Apple key-generation
+        /// step. This is intended for testing purposes only.
+        var failInitialPendingWriteAfterSaving = false
+
         var enabled = true
 
         var enabledSource: (() -> Bool)?
@@ -466,8 +479,24 @@ final class AppAttestationCoordinatorTests: XCTestCase {
                         }
                         if let phase = self.droppedPendingPhase, item?.phase == phase { return }
                         self.pending = self.pendingTransform?(item) ?? item
+                        // This write failure is intended for testing only.
+                        if self.failInitialPendingWriteAfterSaving,
+                            item?.phase == .generatingAppleAppAttestKey
+                        {
+                            self.failInitialPendingWriteAfterSaving = false
+                            throw Failure.storage
+                        }
                     },
-                    readSalesforceAcceptedAppAttestKey: { self.registered }
+                    readSalesforceAcceptedAppAttestKey: {
+                        self.acceptedAppAttestKeyReads += 1
+                        // This read failure is intended for testing only.
+                        if self.acceptedAppAttestKeyReads == self.acceptedAppAttestKeyReadFailureAt {
+                            throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
+                                .readAcceptedAppAttestKeyIdentifier
+                            )
+                        }
+                        return self.registered
+                    }
                 ),
                 sdkServices: .init(
                     sdkDeviceIdentifier: { self.deviceId },
@@ -2355,6 +2384,133 @@ extension AppAttestationCoordinatorTests {
             XCTAssertNil(simulatedAppAttestationServices.pending?.keyId)
             XCTAssertNil(simulatedAppAttestationServices.pending?.clientDataHash)
             XCTAssertEqual(simulatedAppAttestationServices.challenges, 0)
+        }
+    }
+
+    /// Checks that a later read failure cannot erase an unknown Apple key-
+    /// generation outcome in the same App Attestation Coordinator.
+    @MainActor
+    func test_givenUnknownAppleKeyGenerationAndAcceptedKeyReadFailure_whenSamePublicMethodRepeats_thenPreservesSavedAttempt() async throws {
+        try await assertUnknownAppleKeyGenerationSurvivesAcceptedKeyReadFailure(
+            restoreSavedAttemptInNewCoordinator: false
+        )
+    }
+
+    /// Checks that restoring a saved attempt in another App Attestation
+    /// Coordinator preserves an unknown Apple key-generation outcome when a
+    /// later accepted-key read fails.
+    @MainActor
+    func test_givenRestoredUnknownAppleKeyGenerationAndAcceptedKeyReadFailure_whenPublicMethodRepeats_thenPreservesSavedAttempt() async throws {
+        try await assertUnknownAppleKeyGenerationSurvivesAcceptedKeyReadFailure(
+            restoreSavedAttemptInNewCoordinator: true
+        )
+    }
+
+    /// Checks public-method re-entry after an unknown Apple key-generation
+    /// outcome and a later failure to read saved Salesforce key acceptance.
+    ///
+    /// - Parameter restoreSavedAttemptInNewCoordinator: Whether to serialize
+    /// and restore the saved attempt in a fresh App Attestation Coordinator
+    /// before injecting the read failure.
+    ///
+    /// This is intended for testing purposes only.
+    @MainActor
+    private func assertUnknownAppleKeyGenerationSurvivesAcceptedKeyReadFailure(
+        restoreSavedAttemptInNewCoordinator: Bool
+    ) async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.keyOperation = {
+            throw URLError(.networkConnectionLost)
+        }
+
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            // Leave a saved attempt whose Apple key-generation outcome is
+            // unknown.
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("An unknown Apple key-generation outcome cannot succeed")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .failed)
+            }
+            let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            XCTAssertEqual(original.phase, .generatingAppleAppAttestKey)
+            XCTAssertNil(original.keyId)
+            let writesBeforeReadFailure =
+                simulatedAppAttestationServices.pendingKeyRegistrationWrites
+
+            // Fail the accepted-key read inside keyId after inspection.
+            // These service controls are intended for testing purposes only.
+            simulatedAppAttestationServices.acceptedAppAttestKeyReads = 0
+            simulatedAppAttestationServices.acceptedAppAttestKeyReadFailureAt = 2
+            simulatedAppAttestationServices.keyOperation = nil
+
+            let verifyLaterCalls: @MainActor () async throws -> Void = {
+                for _ in 0..<2 {
+                    do {
+                        try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                        XCTFail("A later storage failure cannot authorize another Apple key")
+                    } catch let error as AppAttestationOperationError {
+                        XCTAssertEqual(error, .failed)
+                    }
+                    XCTAssertEqual(simulatedAppAttestationServices.pending, original)
+                }
+            }
+
+            if restoreSavedAttemptInNewCoordinator {
+                let saved = try JSONEncoder().encode(original)
+                simulatedAppAttestationServices.pending = try JSONDecoder().decode(
+                    PendingAppleAppAttestKeyRegistration.self,
+                    from: saved
+                )
+                try await AppAttestation.$appAttestationCoordinatorOverride.withValue(
+                    simulatedAppAttestationServices.makeAppAttestationCoordinator()
+                ) {
+                    try await verifyLaterCalls()
+                }
+            } else {
+                try await verifyLaterCalls()
+            }
+
+            XCTAssertGreaterThanOrEqual(
+                simulatedAppAttestationServices.acceptedAppAttestKeyReads,
+                2
+            )
+            XCTAssertEqual(
+                simulatedAppAttestationServices.pendingKeyRegistrationWrites,
+                writesBeforeReadFailure
+            )
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.challenges, 0)
+            XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
+            XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
+            XCTAssertNil(simulatedAppAttestationServices.registered)
+        }
+    }
+
+    /// Checks that a partial initial save before any Apple request can still
+    /// be removed safely by the call that created it.
+    @MainActor
+    func test_givenInitialKeyGenerationIntentSavedBeforeWriteFails_whenPublicMethodRepeats_thenRemovesOnlyItsNewAttemptAndStartsOnce() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.failInitialPendingWriteAfterSaving = true
+
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Expected safe retry after verified cleanup before dispatch")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .retry)
+            }
+            XCTAssertNil(simulatedAppAttestationServices.pending)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+            XCTAssertEqual(simulatedAppAttestationServices.pendingKeyRegistrationWrites, 2)
+
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+            XCTAssertNotNil(simulatedAppAttestationServices.registered)
+            XCTAssertNil(simulatedAppAttestationServices.pending)
         }
     }
 

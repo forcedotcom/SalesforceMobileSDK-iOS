@@ -518,6 +518,7 @@ actor AppAttestationCoordinator {
     private func beginAppAttestationRequestTracking() {
         failedRequestStep = nil
         activeKeyRegistrationAttemptIdentifier = nil
+        keyRegistrationAttemptIdentifierCreatedByCurrentCall = nil
         appleAttestationServerUnavailableConfirmed = false
         savedAppAttestationRequestStarted = nil
     }
@@ -576,6 +577,11 @@ actor AppAttestationCoordinator {
     /// key with Salesforce associated with this call. Intended for use by
     /// AppAttestationCoordinator only.
     var activeKeyRegistrationAttemptIdentifier: UUID?
+
+    /// Identifier of the attempt to register an Apple App Attest key with
+    /// Salesforce created by the current call, or nil if this call has created
+    /// none. Intended for use by AppAttestationCoordinator only.
+    var keyRegistrationAttemptIdentifierCreatedByCurrentCall: UUID?
 
     /// Indicates whether Apple attestKey returned serverUnavailable for this
     /// call. Intended for use by AppAttestationCoordinator only.

@@ -142,6 +142,7 @@ extension AppAttestationCoordinator {
                 phase: .generatingAppleAppAttestKey
             )
             activeKeyRegistrationAttemptIdentifier = pending.attemptId
+            keyRegistrationAttemptIdentifierCreatedByCurrentCall = pending.attemptId
             try whileRequestIsValid(requestValidity) {
                 try savePendingSalesforceKeyRegistration(pending)
             }
@@ -431,9 +432,10 @@ extension AppAttestationCoordinator {
         return false
     }
 
-    /// After a Keychain failure, removes this call's saved attempt to register
-    /// an Apple App Attest key with Salesforce if no Apple or Salesforce
-    /// request has started. Throws retry when no saved attempt or accepted key
+    /// After a Keychain failure, removes an attempt to register an Apple App
+    /// Attest key with Salesforce only if this call created it and has started
+    /// no Apple or Salesforce request. Preserves attempts restored from
+    /// earlier calls. Throws retry when no saved attempt or accepted key
     /// remains, failed if cleanup cannot be confirmed, or cancellation.
     ///
     /// - Parameter savedKeyAndRegistrationData: Previously read details of the
@@ -462,6 +464,7 @@ extension AppAttestationCoordinator {
             if let pending = savedKeyAndRegistrationData.pending,
                 pending.requestIdentifiers == requestIdentifiers,
                 pending.attemptId == activeKeyRegistrationAttemptIdentifier,
+                pending.attemptId == keyRegistrationAttemptIdentifierCreatedByCurrentCall,
                 pending.phase == .generatingAppleAppAttestKey
             {
                 do {
