@@ -660,6 +660,15 @@ public class QueueSyncUpTask: SFSyncTask {
             lookupsAnswered(batch, lookups: lookups, timestamps: timestamps, results: results, decidedBefore: decidedBefore, target: target)
         }, onFail: { [self] error in
             if shouldStop() { return }
+            // The entry may have been rewritten or removed since the batch was built: the failure is then not its own
+            do {
+                guard let live = try load(entryId: firstLookup.entry.entryId)?.entry, sameEntry(live, firstLookup.entry) else {
+                    conflictDecided = decidedBefore
+                    return replay(from: batch.start)
+                }
+            } catch {
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
             transportFailure(firstLookup.entry, error: error, message: "Conflict check failed for queue entry \(firstLookup.entry.sequence)")
         })
     }
@@ -1320,6 +1329,15 @@ public class QueueSyncUpTask: SFSyncTask {
             return permanentFailure(entry, error: error)
         case .unexpected(let error):
             // The server accepted the create (2xx) but its answer has no usable id: the record may exist there
+            if collectingStops, pendingStop != nil, entry.kind == .create {
+                // The batch has stopped already: the acceptance is kept, without another attempt (and without parking at maxAttempts)
+                do {
+                    try writeFailure(entry, error: error, park: false, includeRecord: false, acceptedUnresolved: true, chargeAttempt: false, syncEnds: true)
+                } catch {
+                    MobileSyncLogger.default.e(QueueSyncUpTask.self, message: "Could not keep the acceptance of queue entry \(entry.sequence): \(error)")
+                }
+                return false
+            }
             transportFailure(entry, error: error, message: "Unexpected answer for queue entry \(entry.sequence)", acceptedUnresolved: entry.kind == .create)
             return false
         case .storeFailure(let error):
@@ -1878,20 +1896,20 @@ public class QueueSyncUpTask: SFSyncTask {
     /// `__last_error__` of its record), in one transaction.
     /// Returns false if the entry is gone (a sync down dropped it while the request was in flight): nothing is written then.
     @discardableResult
-    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false, syncEnds: Bool = false) throws -> Bool {
+    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false, chargeAttempt: Bool = true, syncEnds: Bool = false) throws -> Bool {
         do {
-            return try writeFailureOnce(entry, error: error, park: park, includeRecord: includeRecord, acceptedUnresolved: acceptedUnresolved, syncEnds: syncEnds)
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: includeRecord, acceptedUnresolved: acceptedUnresolved, chargeAttempt: chargeAttempt, syncEnds: syncEnds)
         } catch let writeError {
             // The record soup was removed while the request was in flight: the transaction (the queue write too) is rolled back. The failure is written
             // again without the record, which is gone with its soup
             guard includeRecord else { throw writeError }
             refreshSoupExists(entry.soupName)
             if soupExists(entry.soupName) { throw writeError }
-            return try writeFailureOnce(entry, error: error, park: park, includeRecord: false, acceptedUnresolved: acceptedUnresolved, syncEnds: syncEnds)
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: false, acceptedUnresolved: acceptedUnresolved, chargeAttempt: chargeAttempt, syncEnds: syncEnds)
         }
     }
 
-    private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool, syncEnds: Bool) throws -> Bool {
+    private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool, chargeAttempt: Bool, syncEnds: Bool) throws -> Bool {
         let lastError = QueueSyncUpTarget.lastError(error)
         // The entry may be gone already (a sync down saved its record while the request was in flight): it blocks nothing then
         var children: [QueueEntry] = []
@@ -1913,7 +1931,7 @@ public class QueueSyncUpTask: SFSyncTask {
             guard var raw = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] else { return }
             written = true
             raw[SyncQueue.lastErrorField] = lastError
-            raw[SyncQueue.attemptsField] = entry.attempts + 1
+            if chargeAttempt { raw[SyncQueue.attemptsField] = entry.attempts + 1 }
             if acceptedUnresolved { raw[SyncQueue.acceptedUnresolvedField] = true }
             if park { raw[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue }
             try upsert(transaction, raw, into: SyncQueue.soupName)
