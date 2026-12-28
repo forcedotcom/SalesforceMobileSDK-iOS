@@ -689,17 +689,28 @@ class QueueConflictTests: QueueStoreTestCase {
 class QueueBatchedReplayTests: QueueStoreTestCase {
     override class var storeName: String { return "QueueBatchedReplayTests" }
 
+    private var originalUser: UserAccount?
     private let older = "2024-01-01T00:00:00.000+0000"
     private let newer = "2024-02-01T00:00:00.000+0000"
 
     override func setUpWithError() throws {
         try super.setUpWithError()
         RecordingQueueTarget.defaultBatchSize = QueueSyncUpTarget.compositeLimit
+        // The request objects of the batches need a REST client, which only exists for a logged in user; nothing is sent
+        originalUser = UserAccountManager.shared.currentUserAccount
+        let credentials = try XCTUnwrap(OAuthCredentials(identifier: "queue-batched-replay-tests", clientId: "fakeClientId", encrypted: true))
+        credentials.setValue("queueBatchedReplayTestsUser", forKey: "userId")
+        credentials.setValue("queueBatchedReplayTestsOrg", forKey: "organizationId")
+        let user = UserAccount(credentials: credentials)
+        user.setValue(UserAccount.LoginState.loggedIn.rawValue, forKey: "loginState")
+        UserAccountManager.shared.currentUserAccount = user
     }
 
     override func tearDown() {
         QueueSyncUpTask.beforeCreateRegistered = nil
         QueueSyncUpTask.createRereadFault = nil
+        QueueSyncUpTask.beforeBatchDispatch = nil
+        UserAccountManager.shared.currentUserAccount = originalUser
         super.tearDown()
     }
 
@@ -1464,6 +1475,14 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["srv_1"], "the DELETE was queued and remapped")
         XCTAssertEqual(try queueEntries().map { $0["kind"] as? String }, ["DELETE"])
         XCTAssertTrue(inFlightIds.isEmpty)
+
+        RecordingQueueTarget.reset()
+        RecordingQueueTarget.defaultBatchSize = 25
+        let next = try runQueueSync()
+        XCTAssertEqual(next.status, .done)
+        XCTAssertEqual(requests(), ["DELETE Account/srv_1"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+        XCTAssertNil(try record(Self.accounts, "srv_1"))
     }
 
     func test_givenStopWhileBatchInFlight_whenAnswered_thenResponsePersistedAndNothingFurtherSent() throws {
@@ -1556,5 +1575,67 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(RecordingQueueTarget.calls.filter { $0.method == "PATCH" }.count, 3)
         XCTAssertTrue(RecordingQueueTarget.composites.isEmpty)
+    }
+
+    // MARK: review follow-ups
+
+    func test_givenMemberRewrittenToReferenceAnotherMembersCreateDuringTheLookup_whenReplayed_thenNeverSentTogether() throws {
+        let created = try createAccount("lead")
+        try seedUpdates(["acc1"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+        var fired = false
+        RecordingQueueTarget.onComposite = { [self] calls in
+            if calls.first?.method == "RETRIEVE" && !fired {
+                fired = true
+                try? rewriteQueueRow(for: "acc1") { $0["changes"] = ["Name": "x", "ParentId": created] }
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertFalse(composite(1).contains { $0.hasPrefix("POST") } && composite(1).contains { $0.hasPrefix("PATCH") }, "\(requests())")
+        let patch = try XCTUnwrap(RecordingQueueTarget.calls.last { $0.method == "PATCH" })
+        XCTAssertEqual(patch.fields["ParentId"] as? String, "srv_1", "the reference is remapped: the create was sent first")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenSoleSurvivorRewrittenBeforeItIsSent_whenReplayed_thenItsConflictIsCheckedAgain() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { call in .success(["LastModifiedDate": call.objectId == "acc2" ? self.newer : self.older]) }
+        var fired = false
+        QueueSyncUpTask.beforeBatchDispatch = { [self] in
+            if !fired {
+                fired = true
+                try? rewriteQueueRow(for: "acc1") { $0["changes"] = ["Name": "rewritten"] }
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(RecordingQueueTarget.calls.filter { $0.method == "RETRIEVE" && $0.objectId == "acc1" }.count, 2, "\(requests())")
+        let patch = try XCTUnwrap(RecordingQueueTarget.calls.last { $0.method == "PATCH" })
+        XCTAssertEqual(patch.fields["Name"] as? String, "rewritten")
+    }
+
+    func test_givenStoppingOutcomeBeforeAnAlreadyDeletedDelete_whenBatchAnswered_thenTheDeleteStillCompletesLocally() throws {
+        try seedUpdates(["acc1"])
+        try seedAccount("d1")
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d1")
+        RecordingQueueTarget.responder = { call in
+            switch call.objectId {
+            case "acc1": return .failure(self.restError(503))
+            case "d1": return .failure(self.notFound())
+            default: return .success(nil)
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C2"])
+        XCTAssertEqual(try queueEntries().map { $0["recordId"] as? String }, ["acc1"])
+        XCTAssertNil(try record(Self.accounts, "d1"))
     }
 }

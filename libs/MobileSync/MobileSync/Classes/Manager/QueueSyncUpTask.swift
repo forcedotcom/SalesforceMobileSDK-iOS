@@ -63,6 +63,8 @@ public class QueueSyncUpTask: SFSyncTask {
     static var beforeCreateRegistered: ((QueueEntry) -> Void)?
     /// Test hook: an error to throw from the read that follows the registration of a CREATE.
     static var createRereadFault: (() -> Error?)?
+    /// Test seam: called when a batch is about to be dispatched (after its lookups)
+    static var beforeBatchDispatch: (() -> Void)?
     private let queueSync: SyncState
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
@@ -667,7 +669,6 @@ public class QueueSyncUpTask: SFSyncTask {
                                  results: [String: CompositeSubResult], decidedBefore: Set<ConflictKey>, target: QueueSyncUpTarget) {
         let field = target.modificationDateFieldName
         var dropped = Set<NSNumber>()
-        var refreshed: [NSNumber: QueueEntry] = [:]
         // Returns the current entry, nil if it is gone (a sync down saved its record) or no longer pending; throws on a store error
         func current(_ entry: QueueEntry) throws -> QueueEntry? {
             return try load(entryId: entry.entryId)?.entry
@@ -692,6 +693,11 @@ public class QueueSyncUpTask: SFSyncTask {
                     dropped.insert(entry.entryId)
                     continue
                 }
+                if !sameEntry(live, entry) {
+                    // Rewritten since the batch was built: the batch is built and checked again
+                    conflictDecided = decidedBefore
+                    return replay(from: batch.start)
+                }
                 if let remote {
                     let local = RecordModDate(timestamp: timestamps[entry.entryId], isDeleted: live.kind == .delete)
                     if target.isNewerThanServer(local, remoteModDate: remote) {
@@ -700,8 +706,6 @@ public class QueueSyncUpTask: SFSyncTask {
                             // Already deleted on the server: the delete is done, nothing to send
                             dropped.insert(entry.entryId)
                             if !handle(complete(live, response: nil), entry: live) { return }
-                        } else {
-                            refreshed[entry.entryId] = live
                         }
                     } else {
                         dropped.insert(entry.entryId)
@@ -721,7 +725,7 @@ public class QueueSyncUpTask: SFSyncTask {
         }
         let survivors = batch.members.compactMap { member -> (index: Int, entry: QueueEntry)? in
             if dropped.contains(member.entry.entryId) { return nil }
-            return (member.index, refreshed[member.entry.entryId] ?? member.entry)
+            return (member.index, member.entry)
         }
         dispatchBatch(batch, members: survivors, decidedBefore: decidedBefore, target: target)
     }
@@ -747,9 +751,24 @@ public class QueueSyncUpTask: SFSyncTask {
     /// Sends `members` in one Composite request. Nothing is sent when the queue changed since the batch was built.
     private func dispatchBatch(_ batch: Batch, members: [(index: Int, entry: QueueEntry)], decidedBefore: Set<ConflictKey>, target: QueueSyncUpTarget) {
         if shouldStop() { return }
+        QueueSyncUpTask.beforeBatchDispatch?()
         if members.isEmpty { return replay(from: batch.end) }
-        // One entry is left: the single path, with the conflict decision that was made
-        if members.count == 1 { return send(members[0].entry, next: batch.end) }
+        // One entry is left: the single path, with the conflict decision that was made, if the entry is still the one that was checked
+        if members.count == 1 {
+            let only = members[0]
+            let fresh: [NSNumber: QueueEntry]
+            do {
+                fresh = try readMembers(members)
+            } catch {
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
+            guard let current = fresh[only.entry.entryId] else { return replay(from: batch.end) }
+            if !sameEntry(current, only.entry) {
+                conflictDecided = decidedBefore
+                return replay(from: batch.start)
+            }
+            return send(only.entry, next: batch.end)
+        }
         // The CREATEs are registered as in flight, then every member is read again: a `deleteLocal` that committed before the registration
         // removed its entry (it is dropped), one that starts after it sees the registration
         let creates = members.filter { $0.entry.kind == .create }
@@ -813,13 +832,14 @@ public class QueueSyncUpTask: SFSyncTask {
                 unregisterCreate(entry.entryId)
                 continue
             }
-            // After a failure that stops the sync: untouched (still pending, no attempt)
-            if pendingStop != nil {
+            let error = results[entryKey(entry)]?.asError ?? QueueSyncUpTarget.missingSubResponseError()
+            let failure = QueueSyncUpTarget.classifyWriteFailure(error, kind: entry.kind)
+            // After a failure that stops the sync: untouched (still pending, no attempt), except a DELETE the server says is already done
+            if pendingStop != nil, failure != .alreadyDeleted {
                 unregisterCreate(entry.entryId)
                 continue
             }
-            let error = results[entryKey(entry)]?.asError ?? QueueSyncUpTarget.missingSubResponseError()
-            switch QueueSyncUpTarget.classifyWriteFailure(error, kind: entry.kind) {
+            switch failure {
             case .transport:
                 transportFailure(entry, error: error, message: "Server call failed for queue entry \(entry.sequence)")
             case .alreadyDeleted:
