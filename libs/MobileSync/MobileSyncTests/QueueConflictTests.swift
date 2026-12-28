@@ -1017,8 +1017,9 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(sync.progress, 100)
     }
 
-    func test_givenFirstLookupEntryRewrittenWhileWholeLookupFails_whenReplayed_thenNoAttemptChargedNothingSentAndSyncFails() throws {
+    func test_givenFirstLookupEntryRewrittenWhileWholeLookupFails_whenReplayed_thenNoAttemptChargedNotParkedAndReplayRestartsAtIt() throws {
         try seedUpdates(["acc1", "acc2"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
         var fired = false
         RecordingQueueTarget.onComposite = { [self] calls in
             if !fired, calls.contains(where: { $0.method == "RETRIEVE" }) {
@@ -1027,16 +1028,40 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
             }
         }
         RecordingQueueTarget.compositeOutcome = { [self] calls, subs in
+            // only the first lookup request fails as a whole
+            fired && calls.contains(where: { $0.method == "RETRIEVE" }) && RecordingQueueTarget.composites.count == 1 ? .whole(restError(503)) : .subs(subs)
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done, "the replay restarted at the rewritten entry")
+        XCTAssertEqual(requests(), ["C2", "C2", "C2"], "failed lookup, lookup again, then the writes")
+        XCTAssertTrue(try queueEntries().isEmpty, "nothing was parked, no attempt stopped it")
+        let patch = try XCTUnwrap(RecordingQueueTarget.calls.first { $0.method == "PATCH" && $0.objectId == "acc1" })
+        XCTAssertEqual(patch.fields["Name"] as? String, "rewritten")
+    }
+
+    func test_givenEntryRewrittenWhileWholeLookupFails_whenReplayed_thenAttemptNotCountedAndEntryStillPendingAfterRestart() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        var fired = false
+        RecordingQueueTarget.onComposite = { [self] calls in
+            if !fired, calls.contains(where: { $0.method == "RETRIEVE" }) {
+                fired = true
+                try? rewriteQueueRow(for: "acc1") { $0["changes"] = ["Name": "rewritten"] }
+            }
+        }
+        // Every lookup request fails as a whole: the second one is blamed on the (now unchanged) first participant
+        RecordingQueueTarget.compositeOutcome = { [self] calls, subs in
             calls.contains(where: { $0.method == "RETRIEVE" }) ? .whole(restError(503)) : .subs(subs)
         }
 
         let sync = try runQueueSync(mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(sync.status, .failed)
-        XCTAssertEqual(requests(), ["C2"], "only the lookup was sent")
+        XCTAssertEqual(requests(), ["C2", "C2"], "restarted once, then stopped on the unchanged entry")
         let entries = try queueEntries()
         XCTAssertEqual(entries.map { status($0) }, ["PENDING", "PENDING"])
-        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 0])
+        XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [1, 0], "only the second failure is charged")
     }
 
     /// Runs a queue sync and records the progress of each update it publishes
@@ -1771,5 +1796,57 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertNotNil(first["lastError"], "the stop rule applies to the first entry")
         XCTAssertEqual(status(first), "PENDING")
         XCTAssertEqual(status(try XCTUnwrap(try entry(for: "acc2"))), "PARKED", "the conflict decision was persisted before the writes (a single replay would have left it PENDING)")
+    }
+
+    func test_givenLaterEntryIsTheParentRefOfAnEarlierMember_whenReplayed_thenNotInTheSameBatch() throws {
+        try seedUpdates(["acc1", "acc2"])
+        try rewriteQueueRow(for: "acc1") { $0["parentRef"] = "acc2" }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["PATCH Account/acc1", "PATCH Account/acc2"], "sent one after the other, in sequence order")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenLaterEntryIsAValueInTheChangesOfAnEarlierMember_whenReplayed_thenNotInTheSameBatch() throws {
+        try seedUpdates(["acc1", "acc2"])
+        try rewriteQueueRow(for: "acc1") { $0["changes"] = ["Name": "x", "ParentId": "acc2"] }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["PATCH Account/acc1", "PATCH Account/acc2"])
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenIndependentEntries_whenReplayed_thenTheyShareABatch() throws {
+        try seedUpdates(["acc1", "acc2"])
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2"])
+    }
+
+    func test_givenWriteAndLookupBatches_whenCompositeRequestsBuilt_thenBodyNeverCollatesSubrequests() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        let target = QueueSyncUpTarget()
+        let entries = try queueEntries().map { try XCTUnwrap(QueueEntry($0)) }
+        let writes = try entries.map { try XCTUnwrap(target.batchRestRequest(for: $0)) }
+        let lookups = entries.map { target.modificationDateRequest($0.sobjectType ?? "", objectId: $0.recordId) }
+        let user = try XCTUnwrap(UserAccountManager.shared.currentUserAccount)
+        user.credentials.setValue(URL(string: "https://example.invalid"), forKey: "instanceUrl")
+        user.credentials.setValue("token", forKey: "accessToken")
+
+        for requests in [writes, lookups] {
+            let request = CompositeRequestHelper.compositeRequest(allOrNone: false, restRequests: requests, refIds: ["e1", "e2"])
+            _ = request.prepare(forSend: user)
+            let body = try XCTUnwrap(request.value(forKey: "requestBodyAsDictionary") as? [String: Any])
+            XCTAssertEqual((body["compositeRequest"] as? [[String: Any]])?.count, 2)
+            XCTAssertEqual(body["allOrNone"] as? Bool, false)
+            XCTAssertNil(body["collateSubrequests"], "the order of the sub-requests is the order listed")
+            XCTAssertNotEqual(body["collateSubrequests"] as? Bool, true)
+        }
     }
 }

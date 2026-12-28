@@ -58,11 +58,17 @@ public class CompositeRequestHelper:NSObject {
     /// Domain of the error of a composite answer that cannot be read (a transport-class failure)
     static let malformedAnswerDomain = "com.salesforce.mobilesync.composite.malformedAnswer"
 
+    /// The composite request of the sub-requests. It never collates (`collateSubrequests` is not set, so the server runs the
+    /// sub-requests in the order listed): the order of a batch of queue entries relies on it.
+    static func compositeRequest(allOrNone: Bool, restRequests: [RestRequest], refIds: [String]) -> RestRequest {
+        return RestClient.shared.compositeRequest(restRequests, refIds: refIds, allOrNone: allOrNone, apiVersion: nil)
+    }
+
     /// Sends REST requests (any method) as one composite request and keeps each sub-response as it came (status and body).
     /// Exactly one of the two callbacks is called, once: `onFail` for a failure of the request (transport error, non-2xx) and
     /// for an answer that is not the expected envelope.
     static func sendAsCompositeRequest(allOrNone: Bool, restRequests: [RestRequest], refIds: [String], onComplete: @escaping ([String: CompositeSubResult]) -> Void, onFail: @escaping (NSError) -> Void) {
-        let request = RestClient.shared.compositeRequest(restRequests, refIds: refIds, allOrNone: allOrNone, apiVersion: nil)
+        let request = compositeRequest(allOrNone: allOrNone, restRequests: restRequests, refIds: refIds)
         NetworkUtils.sendRequest(withMobileSyncUserAgent: request) { _, error, _ in
             onFail((error ?? NSError(domain: malformedAnswerDomain, code: 0, userInfo: [NSLocalizedDescriptionKey: "The composite request failed"])) as NSError)
         } successBlock: { response, _ in
