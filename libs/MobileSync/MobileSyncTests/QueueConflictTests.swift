@@ -1039,26 +1039,47 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(entries.map { $0["attempts"] as? Int }, [0, 0])
     }
 
+    /// Runs a queue sync and records the progress of each update it publishes
+    private func runRecordingProgress(mergeMode: SyncMergeMode) throws -> (sync: SyncState, progress: [Int]) {
+        let finished = expectation(description: "queue sync finished")
+        let options = SyncOptions.newSyncOptions(forSyncUp: [], mergeMode: mergeMode)
+        var done = false
+        var progress: [Int] = []
+        let started = try XCTUnwrap(try syncManager.syncUp(target: RecordingQueueTarget(), options: options, soupName: SyncQueue.soupName, syncName: nil) { sync in
+            progress.append(Int(sync.progress))
+            if (sync.status == .done || sync.status == .failed || sync.status == .stopped) && !done {
+                done = true
+                finished.fulfill()
+            }
+        })
+        wait(for: [finished], timeout: 30)
+        return (try finalState(started), progress)
+    }
+
     func test_givenEntryRemovedAfterTheSnapshotInsideTheSpan_whenReplayed_thenSkippedAndProgressCoversTheSpan() throws {
         try seedUpdates(["u1", "u2", "u3"])
         QueueSyncUpTask.afterStartupSnapshot = { [self] in try? removeQueueRow(for: "u2") }
 
-        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+        let (sync, progress) = try runRecordingProgress(mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(composite(0), ["PATCH Account/u1", "PATCH Account/u3"])
         XCTAssertEqual(sync.progress, 100)
+        XCTAssertEqual(progress.last, 100)
+        XCTAssertFalse(progress.contains(33), "no update for the skipped entry: \(progress)")
     }
 
     func test_givenEntryRemovedAfterTheSnapshotTrailingTheBatch_whenReplayed_thenProgressReaches100() throws {
         try seedUpdates(["u1", "u2", "u3"])
         QueueSyncUpTask.afterStartupSnapshot = { [self] in try? removeQueueRow(for: "u3") }
 
-        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+        let (sync, progress) = try runRecordingProgress(mergeMode: .leaveIfChanged)
 
         XCTAssertEqual(sync.status, .done)
         XCTAssertEqual(composite(0), ["PATCH Account/u1", "PATCH Account/u2"])
         XCTAssertEqual(sync.progress, 100)
+        XCTAssertEqual(progress.last, 100)
+        XCTAssertFalse(progress.contains(66), "no update for the skipped entry: \(progress)")
     }
 
     func test_givenOverwrite_whenUpdatesReplayed_thenNotBatched() throws {
