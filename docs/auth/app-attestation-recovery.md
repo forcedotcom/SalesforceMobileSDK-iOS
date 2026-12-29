@@ -68,10 +68,15 @@ After a temporary Keychain failure, a later eligible call can resume once the
 original saved Salesforce registration data can be verified. Changed or
 unverifiable saved data remains preserved and cannot authorize a resend.
 
-An interruption while generating an Apple App Attest key or requesting an Apple
-attestation object can leave the Apple outcome unknown. These methods preserve
+When Apple key generation has no saved result, a later eligible call verifies
+that no accepted key exists and replaces the unfinished attempt with a fresh
+key-generation attempt. It makes at most one new Apple key-generation call; a
+failure leaves progress for another eligible invocation.
+
+An interruption while requesting an Apple attestation object can leave the
+Apple outcome unknown. These methods preserve
 the saved progress and return `failed` when no supported continuation exists.
-They offer no reset or replacement-key action. This differs from Apple's
+They expose no general reset operation. This differs from Apple's
 confirmed `serverUnavailable` result: a later eligible call with matching device,
 Salesforce host and OAuth client ID can reuse its exact saved key identifier and
 challenge hash. Confirmed Salesforce acceptance can be completed locally without

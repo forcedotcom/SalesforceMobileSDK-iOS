@@ -154,8 +154,8 @@ extension AppAttestationCoordinator {
             return key
         }
 
-        // Continue matching saved work, or save key-generation progress before
-        // calling Apple.
+        // Continue a compatible attempt, or retire key generation whose
+        // result was never saved. Each call generates at most one fresh key.
         var pending: AppAttestation.PendingAppleAppAttestKeyRegistration
         if let restored = retained {
             guard restored.requestIdentifiers.matchesAppAttestKeyRegistration(
@@ -164,19 +164,28 @@ extension AppAttestationCoordinator {
                 throw AppAttestation.InternalAppAttestationError
                     .savedAppAttestDataDoesNotMatchRequest
             }
-            pending = restored
-        } else {
-            pending = AppAttestation.PendingAppleAppAttestKeyRegistration(
-                requestIdentifiers: requestIdentifiers,
-                attemptId: UUID(),
-                keyId: nil,
-                clientDataHash: nil,
-                phase: .generatingAppleAppAttestKey
-            )
-            currentCallState?.keyRegistrationAttempt = .createdByCurrentCall(pending.attemptId)
-            try whileRequestIsValid(requestValidity) {
-                try savePendingSalesforceKeyRegistration(pending)
+            if restored.phase == .generatingAppleAppAttestKey {
+                try await validateOriginalAppAttestationRequest(
+                    restored,
+                    isOriginalRequestValid: isOriginalRequestValid
+                )
+                pending = try beginAppAttestKeyRegistration(
+                    replacing: restored,
+                    for: requestIdentifiers,
+                    requestValidity: requestValidity
+                )
+            } else {
+                pending = restored
             }
+        } else {
+            pending = try beginAppAttestKeyRegistration(
+                replacing: nil,
+                for: requestIdentifiers,
+                requestValidity: requestValidity
+            )
+        }
+
+        if pending.phase == .generatingAppleAppAttestKey {
             currentCallState?.requestStep = .generatingAppleAppAttestKey
             let key = try await appleAppAttestServices.generateAppleAppAttestKey()
             try validateUnchangedSavedKeyRegistration(pending)
@@ -187,8 +196,7 @@ extension AppAttestationCoordinator {
             pending.keyId = key
             try pending.advance(to: .appleAppAttestKeyIdentifierSaved)
             // Save the returned Apple key identifier before request validation
-            // or the Salesforce challenge can fail. Keep it with its original
-            // attempt.
+            // or the Salesforce challenge can fail.
             try savePendingSalesforceKeyRegistration(pending)
         }
 
@@ -222,6 +230,66 @@ extension AppAttestationCoordinator {
             isOriginalRequestValid: isOriginalRequestValid,
             requestValidity: requestValidity
         )
+    }
+
+
+    /// Saves a fresh key-generation attempt before calling Apple, replacing
+    /// only the expected unfinished attempt when no accepted key exists.
+    ///
+    /// - Parameter original: Expected saved attempt to retire, or nil when no
+    /// pending registration should exist.
+    /// - Parameter requestIdentifiers: Current Mobile SDK device, Salesforce
+    /// authentication host, OAuth client ID and credential-set identifier.
+    /// - Parameter requestValidity: Validity check for the current SDK account
+    /// or authentication attempt.
+    ///
+    /// - Returns: The verified fresh attempt with a new UUID and no Apple key.
+    ///
+    /// Passing nil for requestValidity is intended for testing purposes only.
+    private func beginAppAttestKeyRegistration(
+        replacing original: AppAttestation.PendingAppleAppAttestKeyRegistration?,
+        for requestIdentifiers: AppAttestation.AppAttestationRequestIdentifiers,
+        requestValidity: AppAttestation.AppAttestationRequestValidity?
+    ) throws -> AppAttestation.PendingAppleAppAttestKeyRegistration {
+        try whileRequestIsValid(requestValidity) {
+            try Task.checkCancellation()
+
+            // Do not retire pending work if Salesforce acceptance appeared or
+            // cannot be read. Recheck the pending snapshot immediately before
+            // replacing it, without an intervening asynchronous operation.
+            if let read = keychainServices.readSalesforceAcceptedAppAttestKey {
+                guard try read() == nil else {
+                    throw AppAttestation.InternalAppAttestationError
+                        .savedAppAttestDataDoesNotMatchRequest
+                }
+            } else {
+                guard try keychainServices.readSalesforceAcceptedAppAttestKeyIdentifier(
+                    requestIdentifiers.attestationId
+                ) == nil else {
+                    throw AppAttestation.InternalAppAttestationError
+                        .savedAppAttestDataDoesNotMatchRequest
+                }
+            }
+            if let original {
+                try validateUnchangedSavedKeyRegistration(original)
+            } else {
+                guard try keychainServices.readPendingSalesforceKeyRegistration() == nil else {
+                    throw AppAttestation.InternalAppAttestationError
+                        .originalRequestInvalidatedOrSavedAppAttestDataChanged
+                }
+            }
+
+            let pending = AppAttestation.PendingAppleAppAttestKeyRegistration(
+                requestIdentifiers: requestIdentifiers,
+                attemptId: UUID(),
+                keyId: nil,
+                clientDataHash: nil,
+                phase: .generatingAppleAppAttestKey
+            )
+            currentCallState?.keyRegistrationAttempt = .createdByCurrentCall(pending.attemptId)
+            try savePendingSalesforceKeyRegistration(pending)
+            return pending
+        }
     }
 
 
@@ -602,8 +670,9 @@ extension AppAttestationCoordinator {
             {
                 return AppAttestationOperationError.retry
             }
-        case .generatingAppleAppAttestKey, .requestingAppleAttestationObject,
-            .appleAppAttestKeyRejected,
+        case .generatingAppleAppAttestKey:
+            return AppAttestationOperationError.retry
+        case .requestingAppleAttestationObject, .appleAppAttestKeyRejected,
             .appAttestKeyRequestToSalesforceInvalid:
             break
         }

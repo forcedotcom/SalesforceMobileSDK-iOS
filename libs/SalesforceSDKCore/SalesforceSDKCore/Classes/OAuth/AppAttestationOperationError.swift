@@ -44,8 +44,8 @@ public enum AppAttestationOperationError: Error, Equatable, Sendable, CustomNSEr
     case actionRequired(AppAttestationRequiredAction)
 
     /// No supported safe retry or concrete prerequisite is known for this
-    /// call. This result does not authorize deleting saved Apple-key data or
-    /// generating a replacement key.
+    /// call. This result alone does not direct apps to erase saved Apple-key
+    /// data or manage replacement keys themselves.
     case failed
 
     /// NSError.domain for failures thrown directly by the explicit methods.
