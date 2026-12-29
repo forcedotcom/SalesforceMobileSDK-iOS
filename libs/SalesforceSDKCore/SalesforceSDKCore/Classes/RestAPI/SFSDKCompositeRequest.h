@@ -35,12 +35,24 @@ NS_SWIFT_NAME(CompositeSubRequest)
 NS_SWIFT_NAME(CompositeRequest)
 @interface SFSDKCompositeRequest : SFRestRequest
 @property (nonatomic, readonly) BOOL allOrNone;
+/**
+ * The value of `collateSubrequests` the request body states, or nil if the body does not state it (the API default then applies).
+ * Set it through `CompositeRequestBuilder.setCollateSubrequests`.
+ */
+@property (nonatomic, strong, readonly, nullable) NSNumber *collateSubrequests;
 @property (nonatomic, strong, readonly) NSArray<SFSDKCompositeSubRequest *> *allSubRequests;
 @end
 
 NS_SWIFT_NAME(CompositeRequestBuilder)
 @interface SFSDKCompositeRequestBuilder : NSObject
 -(SFSDKCompositeRequestBuilder *)setAllOrNone:(BOOL)allOrNone;
+/**
+ * States `collateSubrequests` in the body of the composite request. When true the server may run the sub-requests in any order
+ * or in parallel; when false it runs them in the order listed. Not calling this method leaves the key out of the body, so the
+ * default of the API version applies (existing behavior).
+ * @param collateSubrequests Whether the server may collate the sub-requests.
+ */
+-(SFSDKCompositeRequestBuilder *)setCollateSubrequests:(BOOL)collateSubrequests;
 -(SFSDKCompositeRequestBuilder *)addRequest:(SFRestRequest *)request referenceId:(NSString *)referenceId;
 -(SFSDKCompositeRequestBuilder *)addRequest:(SFSDKCompositeSubRequest *)subRequest;
 -(SFSDKCompositeRequest *)buildCompositeRequest:(NSString *)apiVersion;

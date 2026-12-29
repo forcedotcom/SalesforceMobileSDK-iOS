@@ -61,6 +61,7 @@ WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
     NSMutableArray *_requests;
 }
 @property (assign, nonatomic, readwrite) BOOL allOrNone;
+@property (nonatomic, strong, readwrite, nullable) NSNumber *collateSubrequests;
 @property (assign, nonatomic, readwrite) NSString *apiVersion;
 @end
 
@@ -108,6 +109,9 @@ WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
     NSMutableDictionary<NSString *, id> *compositeRequestJson = [NSMutableDictionary new];
     compositeRequestJson[@"compositeRequest"] = requestsArrayJson;
     compositeRequestJson[@"allOrNone"] = [NSNumber numberWithBool:self.allOrNone];
+    if (self.collateSubrequests != nil) {
+        compositeRequestJson[@"collateSubrequests"] = self.collateSubrequests;
+    }
     self.path = [NSString stringWithFormat:@"/%@/composite", self.apiVersion ?: kSFRestDefaultAPIVersion];
     [super setCustomRequestBodyDictionary:compositeRequestJson contentType:@"application/json"];
     super.serviceHostType = SFSDKRestServiceHostTypeInstance;
@@ -144,6 +148,7 @@ WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
 
 @interface SFSDKCompositeRequestBuilder() {
     BOOL _allOrNone;
+    NSNumber *_collateSubrequests;
 }
 @property (nonatomic, strong) NSMutableArray<SFSDKCompositeSubRequest *> *allSubRequests;
 @end
@@ -163,6 +168,11 @@ WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
     return self;
 }
 
+-(SFSDKCompositeRequestBuilder *)setCollateSubrequests:(BOOL)collateSubrequests {
+    _collateSubrequests = [NSNumber numberWithBool:collateSubrequests];
+    return self;
+}
+
 -(SFSDKCompositeRequestBuilder *)addRequest:(SFRestRequest *)request referenceId:(NSString *)referenceId {
     SFSDKCompositeSubRequest *subRequest = [[SFSDKCompositeSubRequest alloc] initWithRequest:request referenceId:referenceId];
     [self.allSubRequests addObject:subRequest];
@@ -178,6 +188,7 @@ WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH 
     SFSDKCompositeRequest *compRequest = [[SFSDKCompositeRequest alloc] init];
     compRequest.apiVersion = apiVersion;
     compRequest.allOrNone = _allOrNone;
+    compRequest.collateSubrequests = _collateSubrequests;
     compRequest.requiresAuthentication = YES;
     [self.allSubRequests enumerateObjectsUsingBlock:^(SFSDKCompositeSubRequest *obj, NSUInteger idx, BOOL *stop) {
         [compRequest addRequest:obj];

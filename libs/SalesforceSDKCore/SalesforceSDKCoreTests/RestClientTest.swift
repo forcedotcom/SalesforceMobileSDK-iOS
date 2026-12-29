@@ -888,3 +888,46 @@ final class RestClientWebSocketTests: XCTestCase {
         XCTAssertNotNil(socket, "WebSocket should not be nil")
     }
 }
+
+final class CompositeRequestCollateSubrequestsTests: XCTestCase {
+
+    private func sentBody(of builder: CompositeRequestBuilder) throws -> [String: Any] {
+        let creds = try XCTUnwrap(OAuthCredentials(identifier: "collate-test", clientId: "client", encrypted: false))
+        creds.accessToken = "access-token"
+        creds.instanceUrl = URL(string: "https://example.salesforce.com")
+        creds.userId = "USERID"
+        creds.organizationId = "ORGID"
+        let account = UserAccount(credentials: creds)
+        let sub = RestRequest(method: .GET, path: "/services/data/v60.0/limits", queryParams: nil)
+        builder.add(sub, referenceId: "ref1")
+        let prepared = try XCTUnwrap(builder.buildCompositeRequest("v60.0").prepare(forSend: account))
+        let stream = try XCTUnwrap(prepared.httpBodyStream)
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        XCTAssertEqual(prepared.value(forHTTPHeaderField: "Content-Length"), String(data.count))
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    func test_givenBuilderWithoutCollateSetting_whenRequestPrepared_thenBodyOmitsKey() throws {
+        let body = try sentBody(of: CompositeRequestBuilder().setAllOrNone(true))
+        XCTAssertNil(body["collateSubrequests"])
+        XCTAssertEqual(body["allOrNone"] as? Bool, true)
+    }
+
+    func test_givenCollateSetToFalse_whenRequestPrepared_thenBodyStatesFalse() throws {
+        let body = try sentBody(of: CompositeRequestBuilder().setCollateSubrequests(false))
+        XCTAssertEqual(body["collateSubrequests"] as? Bool, false)
+    }
+
+    func test_givenCollateSetToTrue_whenRequestPrepared_thenBodyStatesTrue() throws {
+        let body = try sentBody(of: CompositeRequestBuilder().setCollateSubrequests(true))
+        XCTAssertEqual(body["collateSubrequests"] as? Bool, true)
+    }
+}
