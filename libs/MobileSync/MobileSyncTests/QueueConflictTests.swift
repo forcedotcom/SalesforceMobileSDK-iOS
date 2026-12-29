@@ -1083,6 +1083,52 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertTrue(try queueEntries().isEmpty, "acc2 is completed, not parked")
     }
 
+    /// Today's behavior, specified: when the local completion of an accepted CREATE fails (a store error), the entry stays pending
+    /// with nothing recorded, so the next run sends the CREATE again and can duplicate the server record. Same exposure as a single send.
+    func test_givenStoreFailureCompletingFirstCreateOfABatch_whenReplayed_thenOthersPersistedSyncFailsAndNextRunSendsTheCreateAgain() throws {
+        let accountId = try createAccount("a")
+        let contactId = try syncManager.createLocal(soupName: Self.contacts, record: ["attributes": ["type": "Contact"], "LastName": "c"])["Id"] as? String
+        let contact = try XCTUnwrap(contactId)
+        let accountRow = try XCTUnwrap(try record(Self.accounts, accountId))
+        var fired = false
+        RecordingQueueTarget.onComposite = { [self] _ in
+            // The server has answered; the completion of the first CREATE fails in the store: its record soup is gone
+            if !fired {
+                fired = true
+                store.removeSoup(Self.accounts)
+            }
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C2"])
+        let entries = try queueEntries()
+        XCTAssertEqual(entries.map { $0["recordId"] as? String }, [accountId], "the second CREATE was completed, the first one is still queued")
+        XCTAssertEqual(status(entries[0]), "PENDING")
+        XCTAssertEqual(entries[0]["attempts"] as? Int ?? 0, 0, "no attempt is charged")
+        XCTAssertNil(entries[0]["lastError"] as? String)
+        XCTAssertNotEqual(entries[0][SyncQueue.acceptedUnresolvedField] as? Bool, true, "nothing records that the server accepted it")
+        XCTAssertNil(try record(Self.contacts, contact), "the second CREATE got its server id")
+        XCTAssertEqual(try allRecords(Self.contacts).count, 1)
+        XCTAssertTrue(inFlightIds.isEmpty)
+
+        // The gate is released: the next run starts. The record soup is back (as the app would have it) and the CREATE is sent again
+        try registerRecordSoup(Self.accounts)
+        var restored = accountRow
+        restored[SmartStore.soupEntryId] = nil
+        restored["_soupLastModifiedDate"] = nil
+        _ = store.upsert(entries: [restored], forSoupNamed: Self.accounts)
+        RecordingQueueTarget.onComposite = { _ in }
+        let next = try runQueueSync()
+        let remaining = try queueEntries()
+
+        XCTAssertEqual(next.status, .done, "\(String(describing: next.error))")
+        let accountPosts = RecordingQueueTarget.calls.filter { $0.fields["Name"] as? String == "a" }
+        XCTAssertEqual(accountPosts.count, 2, "the accepted CREATE is sent a second time: \(labels())")
+        XCTAssertTrue(remaining.isEmpty, "\(remaining)")
+    }
+
     func test_givenEntryRewrittenWhileWholeLookupFails_whenReplayed_thenAttemptNotCountedAndEntryStillPendingAfterRestart() throws {
         try seedUpdates(["acc1", "acc2"], modified: older)
         var fired = false
