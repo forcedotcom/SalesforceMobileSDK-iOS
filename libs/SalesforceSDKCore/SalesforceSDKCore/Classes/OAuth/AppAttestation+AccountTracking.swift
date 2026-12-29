@@ -51,12 +51,16 @@ extension AppAttestation {
         -> AppAttestationCredentialIdentifiersAndValidity
     {
         let candidate: UserAccount?
+#if DEBUG
         if let source = appAttestationTestAccountsOverride {
             // This replacement account list is intended for testing only.
             candidate = source.accounts.first { $0.credentials === credentials }
         } else {
             candidate = UserAccountManager.shared.userAccount(for: credentials)
         }
+#else
+        candidate = UserAccountManager.shared.userAccount(for: credentials)
+#endif
 
         // Require the same SDK account object and OAuthCredentials object.
         let account = candidate?.credentials === credentials ? candidate : nil

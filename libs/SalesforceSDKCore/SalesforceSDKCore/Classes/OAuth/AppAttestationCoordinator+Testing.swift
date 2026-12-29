@@ -28,6 +28,8 @@
 import DeviceCheck
 import Foundation
 
+#if DEBUG
+
 extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
 
     // MARK: - Saved-Data Inspection
@@ -360,3 +362,4 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         savedDataComparison = nil
     }
 }
+#endif

@@ -27,6 +27,8 @@
 
 import Foundation
 
+#if DEBUG
+
 extension AppAttestation {
 
     // MARK: - Saved-Data Inspection
@@ -225,3 +227,4 @@ extension AppAttestation {
     /// in controlled tests. This is intended for testing purposes only.
     @TaskLocal static var savedAppAttestationActionsOverride: (any SavedAppAttestationActionHandling)? = nil
 }
+#endif

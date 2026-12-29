@@ -195,6 +195,7 @@ extension AppAttestation {
             // Only name an existing supported credential object for the same
             // account.
             let candidate: UserAccount?
+#if DEBUG
             if let source = appAttestationTestAccountsOverride {
                 // This replacement account list is intended for testing only.
                 candidate = source.accounts.first {
@@ -203,6 +204,9 @@ extension AppAttestation {
             } else {
                 candidate = UserAccountManager.shared.userAccount(for: credentials)
             }
+#else
+            candidate = UserAccountManager.shared.userAccount(for: credentials)
+#endif
             if let candidate, candidate.credentials !== credentials,
                 appAttestationCredentialIdentifiers(candidate.credentials) == credentialIdentifiers,
                 appAttestationAccountAndLoginAttemptTracker.requestValidityForAccountCredentials(

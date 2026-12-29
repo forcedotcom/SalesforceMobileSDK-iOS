@@ -132,8 +132,10 @@ extension AppAttestationCoordinator {
     func savePendingSalesforceKeyRegistration(
         _ pending: AppAttestation.PendingAppleAppAttestKeyRegistration?
     ) throws {
+#if DEBUG
         // This comparison bookkeeping is intended for testing only.
         invalidateSavedDataComparisons()
+#endif
 
         // Write the entire pending attempt and read it back before trusting
         // the result.
@@ -169,8 +171,10 @@ extension AppAttestationCoordinator {
     ///
     /// Intended for use by AppAttestationCoordinator only.
     func saveAcceptedAppAttestKeyIdentifier(_ item: AppAttestation.AttestationKeychainItem) throws {
+#if DEBUG
         // This comparison bookkeeping is intended for testing only.
         invalidateSavedDataComparisons()
+#endif
         do {
             try keychainServices.writeSalesforceAcceptedAppAttestKey(item)
         } catch is CancellationError { throw CancellationError() } catch {

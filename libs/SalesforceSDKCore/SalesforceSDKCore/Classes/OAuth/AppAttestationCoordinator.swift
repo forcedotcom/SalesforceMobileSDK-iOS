@@ -605,6 +605,7 @@ actor AppAttestationCoordinator {
         }
     }
 
+#if DEBUG
     // MARK: - Testing State
 
     /// Most recently inspected saved Apple App Attest key and unfinished
@@ -635,4 +636,5 @@ actor AppAttestationCoordinator {
         /// only.
         let identifier = UUID()
     }
+#endif
 }

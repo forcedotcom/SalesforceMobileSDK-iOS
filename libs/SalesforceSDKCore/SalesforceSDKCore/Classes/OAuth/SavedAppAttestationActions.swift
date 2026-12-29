@@ -27,6 +27,8 @@
 
 import Foundation
 
+#if DEBUG
+
 // MARK: - Saved-Action Interface
 
 /// Internal interface for inspecting saved App Attest data and performing
@@ -137,3 +139,4 @@ extension AppAttestation {
     }
 
 }
+#endif

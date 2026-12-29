@@ -381,8 +381,12 @@ public class AppAttestation: NSObject {
     /// Intended for use by AppAttestation only. Supplying a replacement is
     /// intended for testing purposes only.
     static var selectedAppAttestationCoordinator: AppAttestationCoordinator {
-        // Task-local replacements are intended for testing purposes only.
+#if DEBUG
+        // Debug task-local replacements are intended for testing only.
         return appAttestationCoordinatorOverride ?? appAttestationCoordinator
+#else
+        return appAttestationCoordinator
+#endif
     }
 
     /// Shared coordinator for registering Apple App Attest keys with
