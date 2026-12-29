@@ -63,7 +63,16 @@ public class QueueSyncUpTask: SFSyncTask {
     static var beforeCreateRegistered: ((QueueEntry) -> Void)?
     /// Test hook: an error to throw from the read that follows the registration of a CREATE.
     static var createRereadFault: (() -> Error?)?
+    /// Test seam: called when a batch is about to be dispatched (after its lookups)
+    static var beforeBatchDispatch: (() -> Void)?
+    /// Test seam: called with the entry whose lookup outcome (conflict park, gone DELETE, record-level error) is about to be saved,
+    /// after it was found unchanged and before the transaction that saves the outcome.
+    static var beforeLookupOutcomeSaved: ((QueueEntry) -> Void)?
     private let queueSync: SyncState
+    /// While a lookup outcome is saved (see `saveLookupOutcome`): the entry that the outcome was decided for, and whether the saving
+    /// transaction found the row rewritten (nothing was written then)
+    private var lookupOutcomeExpected: QueueEntry?
+    private var lookupOutcomeRewritten = false
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
     /// `(soupName, localId) -> serverId` of the records created during this run.
@@ -96,6 +105,10 @@ public class QueueSyncUpTask: SFSyncTask {
     private var parkedUpserts = Set<NSNumber>()
     /// Entry ids of `deferredUpserts` that were rejected (their attempt is already counted) rather than deferred
     private var rejectedUpserts = Set<NSNumber>()
+
+    /// While a batch persists its outcomes: the first failure that ends the sync is kept here, and published after the last outcome
+    private var collectingStops = false
+    private var pendingStop: (message: String, error: NSError)?
 
     struct UpsertKey: Hashable {
         let sobjectType: String
@@ -333,6 +346,11 @@ public class QueueSyncUpTask: SFSyncTask {
                 continue
             }
 
+            // Consecutive entries that do not depend on each other are sent in one Composite request
+            if let batch = buildBatch(from: index, first: entry, recordExists: recordExists, target: target) {
+                return runBatch(batch, target: target)
+            }
+
             // LEAVE_IF_CHANGED: the server record must not have changed since the last sync down
             if needsConflictCheck(entry) {
                 return checkConflict(entry, next: index + 1)
@@ -532,6 +550,368 @@ public class QueueSyncUpTask: SFSyncTask {
         staleUpserts.formUnion(deferredUpserts.map { $0.entryId })
     }
 
+    // MARK: Batched replay
+
+    /// Consecutive entries that are sent in one Composite request: `index` is the position in `entryIds`, `end` the position after the
+    /// last member or removed entry of the span (the entry that ended the batch is left to the loop).
+    private struct Batch {
+        var members: [(index: Int, entry: QueueEntry)]
+        let start: Int
+        let end: Int
+    }
+
+    /// The run holds upsert state (blocked, deferred, rejected, parked or retried upserts): no batch is built for the rest of the run
+    private var holdsUpsertState: Bool {
+        return !blocks.isEmpty || !retriedBlocks.isEmpty || !deferredUpserts.isEmpty || !parkedUpserts.isEmpty
+            || !rejectedUpserts.isEmpty || !retriedUpserts.isEmpty || !staleUpserts.isEmpty
+    }
+
+    /// Whether `entry` (pending, read by the loop) can be sent in a batch, apart from its independence of the other members.
+    private func isBatchable(_ entry: QueueEntry, recordExists: Bool, target: QueueSyncUpTarget) -> Bool {
+        guard entry.status == SyncQueue.Status.pending.rawValue, let kind = entry.kind else { return false }
+        if seedIndex < parkedSeeds.count && parkedSeeds[seedIndex].sequence < entry.sequence { return false }
+        if isDeferred(entry) || retriedBlocks.isDeferred(entry) { return false }
+        if problem(with: entry, recordExists: recordExists) != nil { return false }
+        if upsertKey(of: entry) != nil { return false }
+        if kind == .delete && SyncTarget.isLocalId(entry.recordId) { return false }
+        if kind != .create && SyncTarget.isLocalId(entry.recordId) { return false }
+        if kind == .update && queueSync.mergeMode == .overwrite { return false }
+        return target.batchRestRequest(for: entry) != nil
+    }
+
+    /// Builds the batch that starts at `first` (read by the loop at `index`), or nil if the entry is sent alone.
+    private func buildBatch(from index: Int, first: QueueEntry, recordExists: Bool, target: QueueSyncUpTarget) -> Batch? {
+        guard target.maxBatchSize > 1, index + 1 < entryIds.count, !holdsUpsertState,
+              isBatchable(first, recordExists: recordExists, target: target) else { return nil }
+        var members: [(index: Int, entry: QueueEntry)] = [(index, first)]
+        // The records of the members, and what the members refer to
+        var records = Set<String>()
+        var referenced = Set<String>()
+        func add(_ entry: QueueEntry) {
+            records.insert(QueueSyncUpTask.orderKey(entry.recordId))
+            if let parent = entry.parentRef { referenced.insert(QueueSyncUpTask.orderKey(parent)) }
+            for case let value as String in entry.changes.values { referenced.insert(QueueSyncUpTask.orderKey(value)) }
+        }
+        func depends(_ entry: QueueEntry) -> Bool {
+            let own = QueueSyncUpTask.orderKey(entry.recordId)
+            if records.contains(own) || referenced.contains(own) { return true }
+            if let parent = entry.parentRef, records.contains(QueueSyncUpTask.orderKey(parent)) { return true }
+            for case let value as String in entry.changes.values where records.contains(QueueSyncUpTask.orderKey(value)) { return true }
+            return false
+        }
+        add(first)
+        var position = index + 1
+        var end = index + 1
+        while position < entryIds.count && members.count < target.maxBatchSize {
+            let loaded: (entry: QueueEntry, recordExists: Bool)?
+            do {
+                loaded = try load(entryId: entryIds[position], anyStatus: true)
+            } catch {
+                // The loop reads the entry again and fails the sync if that fails too
+                break
+            }
+            // Removed since the start of the run: skipped, like the loop does
+            guard let (candidate, exists) = loaded else {
+                position += 1
+                end = position
+                continue
+            }
+            guard isBatchable(candidate, recordExists: exists, target: target), !depends(candidate) else { break }
+            members.append((position, candidate))
+            add(candidate)
+            position += 1
+            end = position
+        }
+        guard members.count >= 2 else { return nil }
+        return Batch(members: members, start: index, end: end)
+    }
+
+    /// Composite reference ids start with a letter
+    private func entryKey(_ entry: QueueEntry) -> String { return "e\(entry.entryId.stringValue)" }
+
+    /// Conflict checks of the batch (one Composite request for all of them), then the send of what is left.
+    private func runBatch(_ batch: Batch, target: QueueSyncUpTarget) {
+        let decidedBefore = conflictDecided
+        let field = target.modificationDateFieldName
+        let needing = batch.members.filter { needsConflictCheck($0.entry) }
+        // The record soup is read here, outside of the callbacks
+        var timestamps: [NSNumber: String] = [:]
+        if !needing.isEmpty {
+            do {
+                try transact { transaction in
+                    for member in needing {
+                        if let timestamp = try record(transaction, member.entry.soupName, member.entry.recordId)?[field] as? String, !timestamp.isEmpty {
+                            timestamps[member.entry.entryId] = timestamp
+                        }
+                    }
+                }
+            } catch {
+                return failSync(queueSync, failureMessage: "Could not read the record of queue entry \(needing[0].entry.sequence)", error: error as NSError)
+            }
+        }
+        // No local date (the field was not synced down): nothing to compare, as in the flag-based sync up
+        var lookups: [(index: Int, entry: QueueEntry)] = []
+        for member in needing {
+            if timestamps[member.entry.entryId] == nil {
+                conflictDecided.insert(conflictKey(member.entry))
+            } else {
+                lookups.append(member)
+            }
+        }
+        guard let firstLookup = lookups.first else {
+            return dispatchBatch(batch, members: batch.members, decidedBefore: decidedBefore, target: target)
+        }
+        let requests = lookups.map { target.modificationDateRequest($0.entry.sobjectType ?? "", objectId: $0.entry.recordId) }
+        target.sendComposite(syncManager, requests: requests, refIds: lookups.map { entryKey($0.entry) }, onComplete: { [self] results in
+            // The answer came after a stop or a cancellation: no new request
+            if shouldStop() { return }
+            lookupsAnswered(batch, lookups: lookups, timestamps: timestamps, results: results, decidedBefore: decidedBefore, target: target)
+        }, onFail: { [self] error in
+            if shouldStop() { return }
+            // The entry may have been rewritten or removed since the batch was built: the failure is then not its own, so no
+            // attempt is charged to it and it is not parked. Nothing is sent: the replay restarts at the start of the batch (a leading CREATE has no lookup and must go first).
+            do {
+                guard let live = try load(entryId: firstLookup.entry.entryId)?.entry, sameEntry(live, firstLookup.entry) else {
+                    conflictDecided = decidedBefore
+                    return replay(from: batch.start)
+                }
+            } catch {
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
+            transportFailure(firstLookup.entry, error: error, message: "Conflict check failed for queue entry \(firstLookup.entry.sequence)")
+        })
+    }
+
+    /// Compares the dates of the batch with the answer of the lookup request, one entry at a time, and sends what is left.
+    private func lookupsAnswered(_ batch: Batch, lookups: [(index: Int, entry: QueueEntry)], timestamps: [NSNumber: String],
+                                 results: [String: CompositeSubResult], decidedBefore: Set<ConflictKey>, target: QueueSyncUpTarget) {
+        let field = target.modificationDateFieldName
+        var dropped = Set<NSNumber>()
+        // Returns the current entry, nil if it is gone (a sync down saved its record) or no longer pending; throws on a store error
+        func current(_ entry: QueueEntry) throws -> QueueEntry? {
+            return try load(entryId: entry.entryId)?.entry
+        }
+        for member in lookups {
+            let entry = member.entry
+            do {
+                let result = results[entryKey(entry)]
+                var remote: RecordModDate?
+                var failure: NSError?
+                if let result, result.isSuccess {
+                    remote = RecordModDate(timestamp: (result.body as? [String: Any])?[field] as? String, isDeleted: false)
+                } else {
+                    let error = result?.asError ?? QueueSyncUpTarget.missingSubResponseError()
+                    if QueueSyncUpTarget.isRecordGone(error) {
+                        remote = RecordModDate(timestamp: nil, isDeleted: true)
+                    } else {
+                        failure = error
+                    }
+                }
+                guard let live = try current(entry) else {
+                    dropped.insert(entry.entryId)
+                    continue
+                }
+                if !sameEntry(live, entry) {
+                    // Rewritten since the batch was built: the batch is built and checked again
+                    conflictDecided = decidedBefore
+                    return replay(from: batch.start)
+                }
+                if let remote {
+                    let local = RecordModDate(timestamp: timestamps[entry.entryId], isDeleted: live.kind == .delete)
+                    if target.isNewerThanServer(local, remoteModDate: remote) {
+                        conflictDecided.insert(conflictKey(live))
+                        if live.kind == .delete && remote.isDeleted {
+                            // Already deleted on the server: the delete is done, nothing to send
+                            dropped.insert(entry.entryId)
+                            guard let proceed = saveLookupOutcome(for: live, { handle(complete(live, response: nil), entry: live) }) else {
+                                conflictDecided = decidedBefore
+                                return replay(from: batch.start)
+                            }
+                            if !proceed { return }
+                        }
+                    } else {
+                        dropped.insert(entry.entryId)
+                        let message = remote.isDeleted ? "Server record was deleted" : "Server record changed since the last sync down"
+                        guard let proceed = saveLookupOutcome(for: live, { permanentFailure(live, error: QueueSyncUpTarget.recordError(message), forcePark: true) }) else {
+                            conflictDecided = decidedBefore
+                            return replay(from: batch.start)
+                        }
+                        if !proceed { return }
+                    }
+                } else if let failure {
+                    if QueueSyncUpTarget.isTransportError(failure) {
+                        return transportFailure(live, error: failure, message: "Conflict check failed for queue entry \(live.sequence)")
+                    }
+                    dropped.insert(entry.entryId)
+                    guard let proceed = saveLookupOutcome(for: live, { permanentFailure(live, error: failure) }) else {
+                        conflictDecided = decidedBefore
+                        return replay(from: batch.start)
+                    }
+                    if !proceed { return }
+                }
+            } catch {
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
+        }
+        let survivors = batch.members.compactMap { member -> (index: Int, entry: QueueEntry)? in
+            if dropped.contains(member.entry.entryId) { return nil }
+            return (member.index, member.entry)
+        }
+        dispatchBatch(batch, members: survivors, decidedBefore: decidedBefore, target: target)
+    }
+
+    /// Saves the terminal outcome of the conflict check of `entry` (a conflict park, a DELETE completed locally, a record-level error).
+    /// The saving transaction compares the row with `entry` (`sameEntry`) after it reads it: a row that was rewritten since the
+    /// outcome was decided is left as it is, and nil is returned (the caller builds and checks the batch again). A row that was
+    /// removed is not an error: nothing is written and `save`'s own answer is returned (the entry is dropped by the caller).
+    private func saveLookupOutcome(for entry: QueueEntry, _ save: () -> Bool) -> Bool? {
+        QueueSyncUpTask.beforeLookupOutcomeSaved?(entry)
+        lookupOutcomeExpected = entry
+        lookupOutcomeRewritten = false
+        defer { lookupOutcomeExpected = nil; lookupOutcomeRewritten = false }
+        let proceed = save()
+        return lookupOutcomeRewritten ? nil : proceed
+    }
+
+    /// Whether the row read in a saving transaction is no longer the entry that a lookup outcome was decided for (see `saveLookupOutcome`)
+    private func rewrittenSinceLookup(_ raw: [String: Any]) -> Bool {
+        guard let expected = lookupOutcomeExpected else { return false }
+        guard let current = QueueEntry(raw), sameEntry(mapped(current), expected) else {
+            lookupOutcomeRewritten = true
+            return true
+        }
+        return false
+    }
+
+    /// The entries as they are in the queue now, by entry id (an entry that was removed is absent)
+    private func readMembers(_ members: [(index: Int, entry: QueueEntry)]) throws -> [NSNumber: QueueEntry] {
+        if members.contains(where: { $0.entry.kind == .create }), let fault = QueueSyncUpTask.createRereadFault?() { throw fault }
+        var found: [NSNumber: QueueEntry] = [:]
+        try transact { transaction in
+            let rows = try transaction.retrieve(usingSoupEntryIds: members.map { $0.entry.entryId }, fromSoupNamed: SyncQueue.soupName)
+            for case let raw as [String: Any] in rows {
+                if let entry = QueueEntry(raw) { found[entry.entryId] = entry }
+            }
+        }
+        return found.mapValues { mapped($0) }
+    }
+
+    private func sameEntry(_ a: QueueEntry, _ b: QueueEntry) -> Bool {
+        return a.status == SyncQueue.Status.pending.rawValue && a.kind == b.kind && a.recordId == b.recordId && a.parentRef == b.parentRef
+            && NSDictionary(dictionary: a.changes).isEqual(to: b.changes)
+    }
+
+    /// Sends `members` in one Composite request. Nothing is sent when the queue changed since the batch was built.
+    private func dispatchBatch(_ batch: Batch, members: [(index: Int, entry: QueueEntry)], decidedBefore: Set<ConflictKey>, target: QueueSyncUpTarget) {
+        if shouldStop() { return }
+        QueueSyncUpTask.beforeBatchDispatch?()
+        if members.isEmpty { return replay(from: batch.end) }
+        // One entry is left: the single path, with the conflict decision that was made, if the entry is still the one that was checked
+        if members.count == 1 {
+            let only = members[0]
+            let fresh: [NSNumber: QueueEntry]
+            do {
+                fresh = try readMembers(members)
+            } catch {
+                return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+            }
+            guard let current = fresh[only.entry.entryId] else { return replay(from: batch.end) }
+            if !sameEntry(current, only.entry) {
+                conflictDecided = decidedBefore
+                return replay(from: batch.start)
+            }
+            return send(only.entry, next: batch.end)
+        }
+        // The CREATEs are registered as in flight, then every member is read again: a `deleteLocal` that committed before the registration
+        // removed its entry (it is dropped), one that starts after it sees the registration
+        let creates = members.filter { $0.entry.kind == .create }
+        for member in creates {
+            QueueSyncUpTask.beforeCreateRegistered?(member.entry)
+            registerCreate(member.entry.entryId)
+        }
+        let unregisterCreates = { [self] in for member in creates { unregisterCreate(member.entry.entryId) } }
+        let fresh: [NSNumber: QueueEntry]
+        do {
+            fresh = try readMembers(members)
+        } catch {
+            unregisterCreates()
+            return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
+        }
+        var sendable: [(index: Int, entry: QueueEntry)] = []
+        for member in members {
+            guard let current = fresh[member.entry.entryId] else {
+                // Removed meanwhile
+                unregisterCreate(member.entry.entryId)
+                continue
+            }
+            if !sameEntry(current, member.entry) {
+                // Rewritten, parked or retried meanwhile: the decisions of this batch no longer hold. It is built and checked again.
+                unregisterCreates()
+                conflictDecided = decidedBefore
+                return replay(from: batch.start)
+            }
+            sendable.append(member)
+        }
+        if sendable.count < 2 {
+            unregisterCreates()
+            if let only = sendable.first { return send(only.entry, next: batch.end) }
+            return replay(from: batch.end)
+        }
+        let requests = sendable.compactMap { target.batchRestRequest(for: $0.entry) }
+        guard requests.count == sendable.count else {
+            unregisterCreates()
+            return failSync(queueSync, failureMessage: "Could not build the request of queue entry \(sendable[0].entry.sequence)", error: QueueSyncUpTarget.recordError("No request for the entry"))
+        }
+        let ordered = sendable
+        target.sendComposite(syncManager, requests: requests, refIds: ordered.map { entryKey($0.entry) }, onComplete: { [self] results in
+            batchAnswered(batch, members: ordered, results: results)
+        }, onFail: { [self] error in
+            // The whole request failed: the sync stops, and only the first entry gets the attempt
+            transportFailure(ordered[0].entry, error: error, message: "Server call failed for queue entry \(ordered[0].entry.sequence)")
+        })
+    }
+
+    /// Persists the sub-responses in sequence order, each in its own transaction. A failure that stops the sync is remembered (the first
+    /// one): the outcomes that follow are persisted, the failed ones are left untouched, and the failed status is published, and the
+    /// replay gate released, after the last one.
+    private func batchAnswered(_ batch: Batch, members: [(index: Int, entry: QueueEntry)], results: [String: CompositeSubResult]) {
+        collectingStops = true
+        pendingStop = nil
+        for member in members {
+            let entry = member.entry
+            if let result = results[entryKey(entry)], result.isSuccess {
+                serverWritten()
+                _ = handle(complete(entry, response: result.body as? [String: Any]), entry: entry)
+                unregisterCreate(entry.entryId)
+                continue
+            }
+            let error = results[entryKey(entry)]?.asError ?? QueueSyncUpTarget.missingSubResponseError()
+            let failure = QueueSyncUpTarget.classifyWriteFailure(error, kind: entry.kind)
+            // After a failure that stops the sync: untouched (still pending, no attempt), except a DELETE the server says is already done
+            if pendingStop != nil, failure != .alreadyDeleted {
+                unregisterCreate(entry.entryId)
+                continue
+            }
+            switch failure {
+            case .transport:
+                transportFailure(entry, error: error, message: "Server call failed for queue entry \(entry.sequence)")
+            case .alreadyDeleted:
+                _ = handle(complete(entry, response: nil), entry: entry)
+            case .recordGone:
+                _ = permanentFailure(entry, error: error, forcePark: true)
+            case .permanent:
+                _ = permanentFailure(entry, error: error)
+            }
+            unregisterCreate(entry.entryId)
+        }
+        collectingStops = false
+        if let stop = pendingStop {
+            pendingStop = nil
+            return failSync(queueSync, failureMessage: stop.message, error: stop.error)
+        }
+        replay(from: batch.end)
+    }
+
     // MARK: Conflict check
 
     /// Whether `entry` is compared with the server record before it is sent: an `UPDATE` or `DELETE` of a server record under
@@ -660,18 +1040,19 @@ public class QueueSyncUpTask: SFSyncTask {
                 replay(from: next)
             }
         }, onFail: { [self] error in
-            if QueueSyncUpTarget.isTransportError(error) {
+            switch QueueSyncUpTarget.classifyWriteFailure(error, kind: entry.kind) {
+            case .transport:
                 transportFailure(entry, error: error, message: "Server call failed for queue entry \(entry.sequence)",
                                  acceptedUnresolved: error.domain == QueueSyncUpTarget.unresolvedUpsertDomain)
                 finished()
-            } else if entry.kind == .delete && QueueSyncUpTarget.isNotFound(error) {
+            case .alreadyDeleted:
                 // Already deleted on the server
                 if handle(complete(entry, response: nil), entry: entry) {
                     replay(from: next)
                 }
-            } else if entry.kind == .update && QueueSyncUpTarget.isRecordGone(error) {
+            case .recordGone:
                 recordGone(entry, error: error, next: next)
-            } else {
+            case .permanent:
                 let proceed = permanentFailure(entry, error: error)
                 finished()
                 if proceed { resolveRejectedUpsert(entry, next: next) }
@@ -992,10 +1373,19 @@ public class QueueSyncUpTask: SFSyncTask {
             return permanentFailure(entry, error: error)
         case .unexpected(let error):
             // The server accepted the create (2xx) but its answer has no usable id: the record may exist there
+            if collectingStops, pendingStop != nil, entry.kind == .create {
+                // The batch has stopped already: the acceptance is kept, without another attempt (and without parking at maxAttempts)
+                do {
+                    try writeFailure(entry, error: error, park: false, includeRecord: false, acceptedUnresolved: true, chargeAttempt: false, syncEnds: true)
+                } catch {
+                    MobileSyncLogger.default.e(QueueSyncUpTask.self, message: "Could not keep the acceptance of queue entry \(entry.sequence): \(error)")
+                }
+                return false
+            }
             transportFailure(entry, error: error, message: "Unexpected answer for queue entry \(entry.sequence)", acceptedUnresolved: entry.kind == .create)
             return false
         case .storeFailure(let error):
-            failSync(queueSync, failureMessage: "Could not update the store after queue entry \(entry.sequence)", error: error)
+            stopSync("Could not update the store after queue entry \(entry.sequence)", error)
             return false
         }
     }
@@ -1013,15 +1403,7 @@ public class QueueSyncUpTask: SFSyncTask {
                   anyStatus || entry.status == SyncQueue.Status.pending.rawValue else {
                 return
             }
-            // Safety net: map the local ids that this run has already replaced
-            // The external id of a create that is not a local id (the old server id of a re-created record, a literal value) stays as it is
-            var keepField: String?
-            if entry.kind == .create, let field = queueTarget?.externalIdFieldName(), let value = entry.changes[field] as? String, !SyncTarget.isLocalId(value) {
-                keepField = field
-            }
-            if let mapped = QueueSyncUpTarget.remapped(raw, own: ownMap(inSoup: entry.soupName), refs: refMap, keepField: keepField), let mappedEntry = QueueEntry(mapped) {
-                entry = mappedEntry
-            }
+            entry = mapped(entry)
             loaded = entry
         }
         guard let entry = loaded else { return nil }
@@ -1034,6 +1416,19 @@ public class QueueSyncUpTask: SFSyncTask {
             }
         }
         return (entry, exists)
+    }
+
+    /// Safety net: maps the local ids that this run has already replaced
+    private func mapped(_ entry: QueueEntry) -> QueueEntry {
+        // The external id of a create that is not a local id (the old server id of a re-created record, a literal value) stays as it is
+        var keepField: String?
+        if entry.kind == .create, let field = queueTarget?.externalIdFieldName(), let value = entry.changes[field] as? String, !SyncTarget.isLocalId(value) {
+            keepField = field
+        }
+        if let remapped = QueueSyncUpTarget.remapped(entry.raw, own: ownMap(inSoup: entry.soupName), refs: refMap, keepField: keepField), let remappedEntry = QueueEntry(remapped) {
+            return remappedEntry
+        }
+        return entry
     }
 
     /// Local ids replaced in this run in `soupName` (for the `recordId` of an entry of that soup).
@@ -1421,7 +1816,8 @@ public class QueueSyncUpTask: SFSyncTask {
         // The record is gone: every other entry for it goes too (earlier entries of a record that never reached the
         // server, or leftovers of one that did)
         // The entry may have been dropped while the delete was in flight (a sync down saved the record): what is queued now is newer than the delete
-        guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return }
+        guard let raw = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] else { return }
+        if rewrittenSinceLookup(raw) { return }
         var ids = try entryIds(transaction, entry.soupName, entry.recordId)
         if !ids.contains(entry.entryId) { ids.append(entry.entryId) }
         try transaction.remove(entryIds: ids, forSoupNamed: SyncQueue.soupName)
@@ -1545,29 +1941,38 @@ public class QueueSyncUpTask: SFSyncTask {
     /// `__last_error__` of its record), in one transaction.
     /// Returns false if the entry is gone (a sync down dropped it while the request was in flight): nothing is written then.
     @discardableResult
-    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false, syncEnds: Bool = false) throws -> Bool {
+    private func writeFailure(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool = false, chargeAttempt: Bool = true, syncEnds: Bool = false) throws -> Bool {
         do {
-            return try writeFailureOnce(entry, error: error, park: park, includeRecord: includeRecord, acceptedUnresolved: acceptedUnresolved, syncEnds: syncEnds)
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: includeRecord, acceptedUnresolved: acceptedUnresolved, chargeAttempt: chargeAttempt, syncEnds: syncEnds)
         } catch let writeError {
             // The record soup was removed while the request was in flight: the transaction (the queue write too) is rolled back. The failure is written
             // again without the record, which is gone with its soup
             guard includeRecord else { throw writeError }
             refreshSoupExists(entry.soupName)
             if soupExists(entry.soupName) { throw writeError }
-            return try writeFailureOnce(entry, error: error, park: park, includeRecord: false, acceptedUnresolved: acceptedUnresolved, syncEnds: syncEnds)
+            return try writeFailureOnce(entry, error: error, park: park, includeRecord: false, acceptedUnresolved: acceptedUnresolved, chargeAttempt: chargeAttempt, syncEnds: syncEnds)
         }
     }
 
-    private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool, syncEnds: Bool) throws -> Bool {
+    private func writeFailureOnce(_ entry: QueueEntry, error: NSError, park: Bool, includeRecord: Bool, acceptedUnresolved: Bool, chargeAttempt: Bool, syncEnds: Bool) throws -> Bool {
         let lastError = QueueSyncUpTarget.lastError(error)
         // The entry may be gone already (a sync down saved its record while the request was in flight): it blocks nothing then
         var children: [QueueEntry] = []
         if acceptedUnresolved { acceptedAtThisFailure.insert(entry.entryId) }
         defer { acceptedAtThisFailure.remove(entry.entryId) }
+        // What the replay holds back is changed by the search for the dependants: put back if the row turns out to be rewritten (see `saveLookupOutcome`)
+        let held = (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries, blockers, parkedSeeds)
+        defer {
+            if lookupOutcomeRewritten {
+                (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries, blockers, parkedSeeds) = held
+            }
+        }
         if park {
             var exists = false
             try transact { transaction in
-                exists = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first != nil
+                if let row = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] {
+                    exists = !rewrittenSinceLookup(row)
+                }
             }
             if exists { children = try dependants(of: entry, sameDestination: syncEnds) }
         }
@@ -1578,9 +1983,10 @@ public class QueueSyncUpTask: SFSyncTask {
             // Re-read in the transaction: the entry may be gone, or rewritten (its references remapped) since it was read for the replay.
             // Only the failure fields are updated, on the current row.
             guard var raw = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] else { return }
+            if rewrittenSinceLookup(raw) { return }
             written = true
             raw[SyncQueue.lastErrorField] = lastError
-            raw[SyncQueue.attemptsField] = entry.attempts + 1
+            if chargeAttempt { raw[SyncQueue.attemptsField] = entry.attempts + 1 }
             if acceptedUnresolved { raw[SyncQueue.acceptedUnresolvedField] = true }
             if park { raw[SyncQueue.statusField] = SyncQueue.Status.parked.rawValue }
             try upsert(transaction, raw, into: SyncQueue.soupName)
@@ -1691,12 +2097,12 @@ public class QueueSyncUpTask: SFSyncTask {
         do {
             recorded = try writeFailure(entry, error: error, park: park, includeRecord: park, syncEnds: stop)
         } catch {
-            failSync(queueSync, failureMessage: "Could not record the error of queue entry \(entry.sequence)", error: error as NSError)
+            stopSync("Could not record the error of queue entry \(entry.sequence)", error as NSError)
             return false
         }
         // The entry was dropped meanwhile (a sync down saved its record): there is nothing to stop on, the replay goes on
         if stop && recorded {
-            failSync(queueSync, failureMessage: "Queue entry \(entry.sequence) was rejected", error: error)
+            stopSync("Queue entry \(entry.sequence) was rejected", error)
             return false
         }
         return true
@@ -1709,6 +2115,16 @@ public class QueueSyncUpTask: SFSyncTask {
             try writeFailure(entry, error: error, park: reachesMaxAttempts(entry), includeRecord: reachesMaxAttempts(entry), acceptedUnresolved: acceptedUnresolved, syncEnds: true)
         } catch {
             MobileSyncLogger.default.e(QueueSyncUpTask.self, message: "Could not update the attempts of queue entry \(entry.sequence): \(error)")
+        }
+        stopSync(message, error)
+    }
+
+    /// Ends the sync with a failure. While a batch persists its outcomes (`collectingStops`) the first failure is only remembered:
+    /// the failed status is published, and the replay gate released, after the last outcome is persisted.
+    private func stopSync(_ message: String, _ error: NSError) {
+        if collectingStops {
+            if pendingStop == nil { pendingStop = (message, error) }
+            return
         }
         failSync(queueSync, failureMessage: message, error: error)
     }
@@ -1778,6 +2194,10 @@ final class QueueBlocks {
             return false
         }
         return upserts.contains(QueueSyncUpTask.UpsertKey(sobjectType: type, field: field, value: value).caseFolded)
+    }
+
+    var isEmpty: Bool {
+        return records.isEmpty && ids.isEmpty && serverIds.isEmpty && conservativeTypes.isEmpty && upserts.isEmpty
     }
 
     func reset() {

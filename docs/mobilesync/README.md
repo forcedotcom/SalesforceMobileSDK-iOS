@@ -738,9 +738,23 @@ When a `CREATE` of local id `L` returns server id `S`, one transaction (together
 
 The 15- and 18-character forms of a server id are one record. The `(soupName, localId) -> serverId` map of the run is applied to later requests of the same run; it is not persisted, because the rewrite above already persisted every completed `CREATE`. Local ids are unique store-wide, because references are rewritten across soups: `createLocal` rejects a caller-supplied id already used by a record or an entry of another soup.
 
+### Batched replay
+
+Consecutive entries that do not depend on each other are sent in one Composite request (`allOrNone=false`, up to `maxBatchSize` sub-requests, in sequence order) instead of one request each. Each entry gets the outcome and the error policy of a single request, with two exceptions that come from deciding several entries before the first failure is known: (1) under `STOP`, a later `CREATE` already sent in the same Composite request can succeed and complete after an earlier entry fails, where a single replay would have left it unsent; (2) the conflict lookups run before any write, so a later entry can be parked by a conflict, or a DELETE of a record already deleted on the server completed locally, before an earlier write stops the run. After a failure, entries after the failing one are therefore not guaranteed to still be pending.
+
+```swift
+target.maxBatchSize = 10             // JSON "maxBatchSize": default 25, clamped to 1...25, 1 turns batching off
+```
+
+- An entry joins a batch only if it is `PENDING`, has no record-level problem, is not an upsert, is not the DELETE of a local id, is not an UPDATE under `OVERWRITE` (its 404 can trigger the re-create, which runs alone), and does not depend on a member, in either direction: its record id, its `parentRef` and the ids in its `changes` differ from the record ids of the members, and its record id is not the `parentRef` or a `changes` value of a member. The Composite request states `"collateSubrequests": false` explicitly (some API versions default to collating when the key is absent), so the server runs the sub-requests in the order listed. While the run holds blocks or upsert state (for example a parked entry), no new batch is built and entries are sent alone; a batch that was already built is not split (if one of its entries is parked by the conflict lookup, the others are still sent in one Composite request). A batch of one entry is a single request.
+- Under `LEAVE_IF_CHANGED`, the modification dates of the entries that need a conflict check are read in one Composite request of GETs before anything of the batch is written, so the checks see the server as it was before the batch's own writes. Each answer is handled as the answer of a single check, with the second exception above: the lookups are decided before any write of the batch. A failure of the whole lookup stops the sync before any write, and only the first entry that took part in it gets the attempt, and only if it is still unchanged when re-read (a rewritten or removed one is not charged or parked: the replay restarts at the start of the batch, so a leading `CREATE` still goes first). The outcomes of the lookups before the one that stops the sync are already persisted (a conflict is parked, a delete of a record already deleted on the server is completed locally); the stopping entry is charged as a failure of its own check, and the entries after it are untouched, their lookup answers are not evaluated.
+- The answer of each sub-request is persisted in sequence order through the code of a single response. The first stopping outcome (a transport failure, or a rejection under `STOP`) is remembered, the other answers are still persisted (failed ones after it are left alone), then the sync fails. A failure of the whole request stops the sync and only the first entry of the batch gets the attempt.
+- Before a batch is sent every member is read again: a removed one is dropped, a changed or parked one abandons the batch (nothing is sent, the replay resumes at its first entry, with fresh conflict checks).
+- A `QueueSyncUpTarget` subclass that overrides `createOnServer`, `updateOnServer` or `deleteOnServer` is not called for batched entries: set `maxBatchSize` to `1`.
+
 ### Error policy and parked entries
 
-Two options on `QueueSyncUpTarget`. They are properties of the target, persisted in its JSON, so `reSync` and named syncs keep them. Missing keys mean the defaults.
+Three options on `QueueSyncUpTarget` (the third, `maxBatchSize`, is described under [Batched replay](#batched-replay)). They are properties of the target, persisted in its JSON, so `reSync` and named syncs keep them. Missing keys mean the defaults.
 
 ```swift
 let target = try QueueSyncUpTarget(onPermanentError: .park, maxAttempts: 5)   // or set the properties
@@ -856,7 +870,7 @@ iOS details:
 - Field names containing `.` are treated as JSON paths by the request builder.
 - A plain `CREATE` or a 404 re-create is a `POST`: if the server commits it but the answer or the local commit is lost, a retry creates a second record. Set `externalIdFieldName` to a **Unique** External Id field with a stable value to make the CREATE an upsert.
 - Ghost cleanup removes only clean records, so it can leave an entry for a record it deleted. That entry is parked later as "record missing".
-- Not covered yet: reparenting, per-field conflict resolution (the conflict check compares the record's modification date), batching, coalescing, and Cordova / React Native bridges.
+- Not covered yet: reparenting, per-field conflict resolution (the conflict check compares the record's modification date), coalescing, batching of upserts and of `OVERWRITE` updates, and Cordova / React Native bridges.
 
 - **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
 - **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run, unless a sync down with a custom `idFieldName` replaced the local row by that key: the replaced row's entries are then dropped, and the entries that referred to the local id are rewritten to the server id. A queued `CREATE` whose external id field held the replaced local id stays a plain create (the fields that held the local id are recorded in the entry, so a create that only referenced the local id in a lookup field is still sent as an upsert if it has an external id).

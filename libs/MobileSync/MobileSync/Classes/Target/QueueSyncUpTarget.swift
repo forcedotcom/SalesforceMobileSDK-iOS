@@ -97,6 +97,9 @@ public class QueueSyncUpTarget: SyncUpTarget {
     /// JSON keys of the options.
     private static let onPermanentErrorKey = "onPermanentError"
     private static let maxAttemptsKey = "maxAttempts"
+    private static let maxBatchSizeKey = "maxBatchSize"
+    /// The Composite limit: the most sub-requests of one request
+    static let compositeLimit = 25
 
     /// What to do with a permanently rejected entry (default `.park`). Persisted with the target.
     public var onPermanentError: QueuePermanentErrorPolicy = .park
@@ -104,6 +107,18 @@ public class QueueSyncUpTarget: SyncUpTarget {
     /// An entry whose `attempts` reaches this value is parked (after a transport or a permanent error).
     /// `0` (default) means never. Persisted with the target.
     public var maxAttempts: Int = 0
+
+    /// The most entries that the replay sends in one Composite request (default 25, the Composite limit). Consecutive entries that do
+    /// not depend on each other are sent together, and the conflict checks of `LEAVE_IF_CHANGED` are fetched in one request as well.
+    /// Values are clamped to `1...25`; `1` sends one request per entry. A subclass that overrides `createOnServer`, `updateOnServer` or
+    /// `deleteOnServer` is not called for batched entries: it must set this to `1`. Persisted with the target.
+    public var maxBatchSize: Int = QueueSyncUpTarget.compositeLimit {
+        didSet { maxBatchSize = QueueSyncUpTarget.clampedBatchSize(maxBatchSize) }
+    }
+
+    static func clampedBatchSize(_ value: Int) -> Int {
+        return min(max(value, 1), compositeLimit)
+    }
 
     override public class func build(dict: [AnyHashable: Any]?) -> Self {
         return self.init(dict: dict ?? Dictionary())
@@ -144,6 +159,13 @@ public class QueueSyncUpTarget: SyncUpTarget {
                 MobileSyncLogger.default.w(QueueSyncUpTarget.self, message: "Invalid maxAttempts in the persisted target: using 0")
             }
         }
+        if let raw = dict[QueueSyncUpTarget.maxBatchSizeKey] {
+            if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue == Double(number.intValue) {
+                maxBatchSize = QueueSyncUpTarget.clampedBatchSize(number.intValue)
+            } else {
+                MobileSyncLogger.default.w(QueueSyncUpTarget.self, message: "Invalid maxBatchSize in the persisted target: using \(QueueSyncUpTarget.compositeLimit)")
+            }
+        }
         // The inherited lists would replace the fieldlist of every request (and cut the changes of an entry): the queue
         // never keeps them, whatever the dict says. The properties are read-only, hence KVC.
         setValue(nil, forKey: "createFieldlist")
@@ -159,6 +181,7 @@ public class QueueSyncUpTarget: SyncUpTarget {
         dict.removeObject(forKey: "updateFieldlist")
         dict[QueueSyncUpTarget.onPermanentErrorKey] = onPermanentError.rawValue
         dict[QueueSyncUpTarget.maxAttemptsKey] = maxAttempts
+        dict[QueueSyncUpTarget.maxBatchSizeKey] = maxBatchSize
         return dict
     }
 
@@ -185,27 +208,10 @@ public class QueueSyncUpTarget: SyncUpTarget {
         }
         let fail: (Error) -> Void = { onFail($0 as NSError) }
 
-        // Record-shaped map for the request helpers: the object type, the id and the changed fields
-        var record = entry.changes
         // One validated external id value decides the request, the body and the lookup
         let externalId = upsertExternalId(of: entry)
         let externalField = upsertField(of: entry)
-        var fieldlist = Array(entry.changes.keys)
-        if let field = externalField {
-            if let key = externalId {
-                // The server refuses an upsert body that contains the external id field (it is in the path).
-                // The request code takes the value of the field as the key, so a number reaches it as its canonical string
-                fieldlist.removeAll { $0 == field }
-                record[field] = key
-            } else {
-                // null, blank or local id: no upsert key. The field is left out of the plain POST, and the
-                // request code must not see it (it takes any non-nil value for an external id)
-                record.removeValue(forKey: field)
-                fieldlist.removeAll { $0 == field }
-            }
-        }
-        record["attributes"] = ["type": sobjectType]
-        record[idFieldName] = entry.recordId
+        let (record, fieldlist) = requestInput(for: entry, sobjectType: sobjectType)
         switch kind {
         case .create:
             // An upsert on an existing record answers 204 without a body (a 201 has the id in its body): the id is looked up
@@ -235,6 +241,61 @@ public class QueueSyncUpTarget: SyncUpTarget {
         case .delete:
             deleteOnServer(syncManager: syncManager, record: record, onComplete: onComplete, onFail: fail)
         }
+    }
+
+    /// The record-shaped map (the object type, the id and the changed fields) and the field list that the request helpers take for
+    /// `entry`: the one source of the body of a single send and of a batched sub-request.
+    func requestInput(for entry: QueueEntry, sobjectType: String) -> (record: [String: Any], fieldlist: [String]) {
+        var record = entry.changes
+        let externalId = upsertExternalId(of: entry)
+        let externalField = upsertField(of: entry)
+        var fieldlist = Array(entry.changes.keys)
+        if let field = externalField {
+            if let key = externalId {
+                // The server refuses an upsert body that contains the external id field (it is in the path).
+                // The request code takes the value of the field as the key, so a number reaches it as its canonical string
+                fieldlist.removeAll { $0 == field }
+                record[field] = key
+            } else {
+                // null, blank or local id: no upsert key. The field is left out of the plain POST, and the
+                // request code must not see it (it takes any non-nil value for an external id)
+                record.removeValue(forKey: field)
+                fieldlist.removeAll { $0 == field }
+            }
+        }
+        record["attributes"] = ["type": sobjectType]
+        record[idFieldName] = entry.recordId
+        return (record, entry.kind == .create ? fieldlist : Array(entry.changes.keys))
+    }
+
+    /// The request of `entry` as a sub-request of a Composite request: `POST` for a plain create, `PATCH` for an update, `DELETE`.
+    /// Built from the same input as a single send. Nil for an entry that cannot be sent in a batch (no kind or object type, an upsert).
+    func batchRestRequest(for entry: QueueEntry) -> RestRequest? {
+        guard let kind = entry.kind, let sobjectType = entry.sobjectType, !sobjectType.isEmpty, upsertExternalId(of: entry) == nil else { return nil }
+        let (record, fieldlist) = requestInput(for: entry, sobjectType: sobjectType)
+        // The fields that the request helpers of `SyncUpTarget` take from the record: the id and the modification date are not sent
+        var fields: [String: Any] = [:]
+        for name in fieldlist where name != idFieldName && name != modificationDateFieldName {
+            let value: Any? = SFJsonUtils.project(intoJson: record, path: name)
+            if let value { fields[name] = value }
+        }
+        switch kind {
+        case .create:
+            return RecordRequest.requestForCreate(objectType: sobjectType, fields: fields).asRestRequest()
+        case .update:
+            return RecordRequest.requestForUpdate(objectType: sobjectType, objectId: entry.recordId, fields: fields).asRestRequest()
+        case .delete:
+            return RecordRequest.requestForDelete(objectType: sobjectType, objectId: entry.recordId).asRestRequest()
+        }
+    }
+
+    /// Sends sub-requests as one Composite request (`allOrNone` false). Exactly one callback is called.
+    func sendComposite(_ syncManager: SyncManager,
+                       requests: [RestRequest],
+                       refIds: [String],
+                       onComplete: @escaping ([String: CompositeSubResult]) -> Void,
+                       onFail: @escaping (NSError) -> Void) {
+        CompositeRequestHelper.sendAsCompositeRequest(allOrNone: false, restRequests: requests, refIds: refIds, onComplete: onComplete, onFail: onFail)
     }
 
     /// Plain `POST /sobjects/<type>` with the given fields (no upsert whatever the external id field is): used to re-create
@@ -447,6 +508,32 @@ public class QueueSyncUpTarget: SyncUpTarget {
             return true
         }
         return error.code >= 500 || error.code == 401 || error.code == 408 || error.code == 429 || describeJson(error.userInfo).contains("REQUEST_LIMIT_EXCEEDED")
+    }
+
+    /// What the replay does with a failed write (a failed request, or a failed sub-response of a batch): the one classification of both.
+    enum WriteFailure {
+        /// Stops the sync: the entry's attempt is counted
+        case transport
+        /// A DELETE of a record that is gone: the delete is done
+        case alreadyDeleted
+        /// An UPDATE whose record is gone (`404` with `NOT_FOUND` / `ENTITY_IS_DELETED`)
+        case recordGone
+        /// A record-level rejection: the error policy decides
+        case permanent
+    }
+
+    static func classifyWriteFailure(_ error: NSError, kind: SyncQueue.Kind?) -> WriteFailure {
+        if isTransportError(error) { return .transport }
+        if kind == .delete && isNotFound(error) { return .alreadyDeleted }
+        if kind == .update && isRecordGone(error) { return .recordGone }
+        return .permanent
+    }
+
+    /// Domain of the error of a Composite answer that has no sub-response for a request (a transport-class failure: see `isTransportError`)
+    static let missingSubResponseDomain = "com.salesforce.mobilesync.queue.missingSubResponse"
+
+    static func missingSubResponseError() -> NSError {
+        return NSError(domain: missingSubResponseDomain, code: 0, userInfo: [NSLocalizedDescriptionKey: "The Composite answer has no sub-response for the request"])
     }
 
     /// Whether the server answered that the record does not exist.
