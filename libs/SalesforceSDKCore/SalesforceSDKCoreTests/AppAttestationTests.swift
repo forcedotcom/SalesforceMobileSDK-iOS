@@ -30,6 +30,7 @@ import DeviceCheck
 import CryptoKit
 import WebKit
 import AuthenticationServices
+@testable import SalesforceSDKCommon
 @testable import SalesforceSDKCore
 
 class AppAttestationTests: XCTestCase {
@@ -307,6 +308,84 @@ class AppAttestationTests: XCTestCase {
         // Verify the stale entry was removed
         let readResult = KeychainHelper.read(service: AppAttestation.appAttestKeyName, account: nil)
         XCTAssertNil(readResult.data, "Stale keychain entry should have been removed")
+    }
+
+    /// Checks that the production Keychain reader returns nil for a missing
+    /// accepted App Attest key association.
+    func test_givenNoAcceptedKey_whenProductionKeychainReaderRuns_thenReturnsNil() throws {
+        let services = AppAttestationKeychainServices()
+        XCTAssertNil(try services.readSalesforceAcceptedAppAttestKeyIdentifier("new-device"))
+    }
+
+    /// Checks that a matching saved App Attest key association is retained.
+    func test_givenMatchingAcceptedKey_whenProductionKeychainReaderRuns_thenReturnsKeyWithoutRemoval() throws {
+        let services = AppAttestationKeychainServices()
+        let item = AppAttestation.AttestationKeychainItem(
+            attestationId: "current-device",
+            keyId: "synthetic-accepted-key"
+        )
+        try services.writeSalesforceAcceptedAppAttestKey(item)
+
+        XCTAssertEqual(
+            try services.readSalesforceAcceptedAppAttestKeyIdentifier("current-device"),
+            item.keyId
+        )
+        XCTAssertEqual(try services.readSalesforceAcceptedAppAttestKey?(), item)
+    }
+
+    /// Checks that the production reader removes an accepted App Attest key
+    /// association for a different Mobile SDK device identifier.
+    func test_givenStaleAcceptedKey_whenProductionKeychainReaderRuns_thenRemovesAssociation() throws {
+        let services = AppAttestationKeychainServices()
+        try services.writeSalesforceAcceptedAppAttestKey(.init(
+            attestationId: "previous-device",
+            keyId: "synthetic-accepted-key"
+        ))
+
+        XCTAssertNil(try services.readSalesforceAcceptedAppAttestKeyIdentifier("current-device"))
+        let result = KeychainHelper.read(
+            service: AppAttestation.appAttestKeyName,
+            account: nil,
+            cacheMode: .disabled
+        )
+        XCTAssertEqual(result.status, errSecItemNotFound)
+    }
+
+    /// Checks that failed removal leaves the saved association intact and
+    /// cannot appear to be a successful empty Keychain read.
+    func test_givenStaleAcceptedKey_whenProductionKeychainRemovalFails_thenThrowsAndRetainsAssociation() throws {
+        let services = AppAttestationKeychainServices()
+        let item = AppAttestation.AttestationKeychainItem(
+            attestationId: "previous-device",
+            keyId: "synthetic-accepted-key"
+        )
+        try services.writeSalesforceAcceptedAppAttestKey(item)
+
+        // Replace only stale-association removal; the shared production
+        // reader still reads and decodes the actual simulator Keychain item.
+        var removalAttempts = 0
+        XCTAssertThrowsError(
+            try AppAttestationKeychainServices.readSalesforceAcceptedAppAttestKeyIdentifier(
+                for: "current-device",
+                removingStaleAssociation: {
+                    removalAttempts += 1
+                    return KeychainResult(
+                        error: NSError(
+                            domain: NSOSStatusErrorDomain,
+                            code: Int(errSecInteractionNotAllowed)
+                        ),
+                        status: errSecInteractionNotAllowed
+                    )
+                }
+            )
+        ) {
+            XCTAssertEqual(
+                $0 as? AppAttestation.InternalAppAttestationError,
+                .keychainAccessOrVerificationFailed
+            )
+        }
+        XCTAssertEqual(removalAttempts, 1)
+        XCTAssertEqual(try services.readSalesforceAcceptedAppAttestKey?(), item)
     }
 
     func test_givenCorruptedKeychainData_whenCallingExistingKeyId_thenReturnsNil() throws {
