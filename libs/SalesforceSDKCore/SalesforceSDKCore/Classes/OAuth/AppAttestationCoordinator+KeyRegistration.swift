@@ -91,10 +91,15 @@ extension AppAttestationCoordinator {
                 retained.phase == .appleAttestationServerUnavailable
                 && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
                 && hasMatchingLaterSavedAppAttestationInputs
+            let hasMatchingSavedAppleRejection =
+                retained.phase == .appleAppAttestKeyRejected
+                && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
+                && hasMatchingLaterSavedAppAttestationInputs
             guard canResendUnchangedSalesforceRegistration
                 || canRetireUnknownAppleAttestation
                 || hasMatchingSavedSalesforceAcceptance
                 || hasMatchingSavedAppleUnavailability
+                || hasMatchingSavedAppleRejection
             else {
                 throw AppAttestation.InternalAppAttestationError
                     .appAttestKeyRegistrationWithSalesforceCannotContinue
@@ -167,9 +172,8 @@ extension AppAttestationCoordinator {
             return key
         }
 
-        // Continue a compatible attempt, or retire key generation whose
-        // or Apple attestation result was never saved. Each call generates
-        // at most one fresh key.
+        // Retire unknown Apple outcomes and rejected pending keys before
+        // continuing registration. Generate at most one fresh key per call.
         var pending: AppAttestation.PendingAppleAppAttestKeyRegistration
         if let restored = retained {
             guard restored.requestIdentifiers.matchesAppAttestKeyRegistration(
@@ -180,6 +184,7 @@ extension AppAttestationCoordinator {
             }
             if restored.phase == .generatingAppleAppAttestKey
                 || restored.phase == .requestingAppleAttestationObject
+                || restored.phase == .appleAppAttestKeyRejected
             {
                 try await validateOriginalAppAttestationRequest(
                     restored,
@@ -686,10 +691,10 @@ extension AppAttestationCoordinator {
             {
                 return AppAttestationOperationError.retry
             }
-        case .generatingAppleAppAttestKey, .requestingAppleAttestationObject:
+        case .generatingAppleAppAttestKey, .requestingAppleAttestationObject,
+            .appleAppAttestKeyRejected:
             return AppAttestationOperationError.retry
-        case .appleAppAttestKeyRejected,
-            .appAttestKeyRequestToSalesforceInvalid:
+        case .appAttestKeyRequestToSalesforceInvalid:
             break
         }
         return AppAttestationOperationError.failed

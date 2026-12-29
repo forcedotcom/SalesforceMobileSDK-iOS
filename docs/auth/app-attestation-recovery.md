@@ -82,6 +82,12 @@ saved key identifier and challenge hash, including after temporary verification
 read failures. Confirmed Salesforce acceptance finishes locally without another
 registration request. No general reset operation is exposed.
 
+If Apple returns `invalidKey` while attesting a pending key, a later eligible
+registration or optional-preparation call retires that pending key and creates
+one fresh attempt. Repeated rejection returns control to the caller rather than
+starting an internal retry loop. Confirmed `serverUnavailable` remains a same-
+key, same-hash retry.
+
 ## Registering an App Attest key with Salesforce and generating assertions
 
 `AppAttestation.registerAppAttestKeyWithSalesforce(for:)` registers an Apple App Attest key with
