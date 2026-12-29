@@ -32,6 +32,12 @@
 - (void)exchangeApprovalCodeWithAttestation:(nullable NSString *)attestation;
 @end
 
+@interface SFOAuthCoordinator (AppAttestationPreparationTesting)
+/// Begins the current OAuth token operation, including App Attestation
+/// preparation. This is intended for testing purposes only.
+- (void)beginTokenEndpointFlow;
+@end
+
 @interface SFLoginViewController (LoginForAdminTesting)
 /// Predicate that controls visibility of the "Login for Admin" entry in the
 /// settings menu. Returns NO during phase 1 of Welcome Discovery (a discovery

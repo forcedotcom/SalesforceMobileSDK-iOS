@@ -85,6 +85,26 @@ extension AppAttestation {
         /// to OAuthCredentials.identifier, or nil for an account-less request.
         let credentialsIdentifier: String?
 
+        // MARK: - App Attest Key Registration Matching
+
+        /// Indicates whether the Mobile SDK device identifier, Salesforce
+        /// authentication host and Salesforce OAuth client ID match. The
+        /// credential identifier belongs to an SDK request and does not bind
+        /// saved app registration data to that request's lifetime.
+        ///
+        /// - Parameter requestIdentifiers: Identifiers of the current App
+        /// Attestation request to compare with these saved identifiers.
+        ///
+        /// - Returns: `true` for the same device, host and OAuth client ID,
+        /// regardless of the requests' Mobile SDK credential identifiers.
+        func matchesAppAttestKeyRegistration(
+            for requestIdentifiers: Self
+        ) -> Bool {
+            attestationId == requestIdentifiers.attestationId
+                && domain == requestIdentifiers.domain
+                && consumerKey == requestIdentifiers.consumerKey
+        }
+
         // MARK: - Initialization
 
         /// Creates Salesforce App Attestation request identifiers with a
@@ -200,9 +220,10 @@ extension AppAttestation {
         /// register an Apple App Attest key with Salesforce.
         var revision = 0
 
-        /// SDK device, Salesforce authentication host, Salesforce OAuth client
-        /// ID and optional Mobile SDK credential identifier belonging to this
-        /// attempt.
+        /// SDK device, Salesforce authentication host and OAuth client ID for
+        /// this app registration, with the originating request's optional
+        /// Mobile SDK credential identifier retained as provenance. A later
+        /// valid request may continue compatible saved registration steps.
         let requestIdentifiers: AppAttestationRequestIdentifiers
 
         /// UUID identifying this attempt to generate and attest an App Attest

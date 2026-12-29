@@ -76,15 +76,17 @@ extension AppAttestationCoordinator {
             }
             // Keep the attempt's origin when local completion reads the same
             // saved attempt again.
-            if retained.requestIdentifiers == requestIdentifiers,
+            if retained.requestIdentifiers.matchesAppAttestKeyRegistration(
+                for: requestIdentifiers
+            ),
                 currentCallState?.keyRegistrationAttempt?.identifier != retained.attemptId
             {
                 currentCallState?.keyRegistrationAttempt = .continuedFromSavedData(retained.attemptId)
             }
         }
 
-        // Reuse an accepted key without removing another account's unfinished
-        // attempt.
+        // Reuse an accepted key without clearing pending completion data
+        // recorded for a different SDK request.
         if let key = try whileRequestIsValid(
             requestValidity,
             {
@@ -116,9 +118,9 @@ extension AppAttestationCoordinator {
                                 .savedAppAttestDataDoesNotMatchRequest
                         }
                     }
-                    // The Apple key is shared by this app/device. Only the
-                    // matching account may remove its saved Salesforce
-                    // acceptance.
+                    // The Apple key is shared by this app/device. Preserve
+                    // cleanup recorded for a different initiating request
+                    // when the accepted key is already usable.
                     if pending.requestIdentifiers == requestIdentifiers {
                         try validateUnchangedSavedKeyRegistration(pending)
                         try savePendingSalesforceKeyRegistration(nil)
@@ -132,7 +134,9 @@ extension AppAttestationCoordinator {
         // calling Apple.
         var pending: AppAttestation.PendingAppleAppAttestKeyRegistration
         if let restored = retained {
-            guard restored.requestIdentifiers == requestIdentifiers else {
+            guard restored.requestIdentifiers.matchesAppAttestKeyRegistration(
+                for: requestIdentifiers
+            ) else {
                 throw AppAttestation.InternalAppAttestationError
                     .savedAppAttestDataDoesNotMatchRequest
             }
@@ -415,7 +419,9 @@ extension AppAttestationCoordinator {
             for: requestIdentifiers
         ),
             let pending = savedKeyAndRegistrationData.pending,
-            pending.requestIdentifiers == requestIdentifiers,
+            pending.requestIdentifiers.matchesAppAttestKeyRegistration(
+                for: requestIdentifiers
+            ),
             pending.attemptId == currentCallState?.keyRegistrationAttempt?.identifier,
             pending.phase == .salesforceAppAttestKeyAcceptanceSaved
         {
@@ -515,7 +521,9 @@ extension AppAttestationCoordinator {
         requestIdentifiers: AppAttestation.AppAttestationRequestIdentifiers
     ) -> AppAttestationOperationError {
         guard let pending = savedKeyAndRegistrationData.pending,
-            pending.requestIdentifiers == requestIdentifiers,
+            pending.requestIdentifiers.matchesAppAttestKeyRegistration(
+                for: requestIdentifiers
+            ),
             pending.attemptId == currentCallState?.keyRegistrationAttempt?.identifier
         else {
             return AppAttestationOperationError.failed

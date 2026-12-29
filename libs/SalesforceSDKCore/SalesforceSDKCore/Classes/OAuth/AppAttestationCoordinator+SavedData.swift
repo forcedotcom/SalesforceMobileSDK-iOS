@@ -98,7 +98,9 @@ extension AppAttestationCoordinator {
                 )
             }
             guard
-                pending.requestIdentifiers == requestIdentifiers
+                pending.requestIdentifiers.matchesAppAttestKeyRegistration(
+                    for: requestIdentifiers
+                )
                     || (registered != nil
                         && pending.phase == .salesforceAppAttestKeyAcceptanceSaved)
             else {

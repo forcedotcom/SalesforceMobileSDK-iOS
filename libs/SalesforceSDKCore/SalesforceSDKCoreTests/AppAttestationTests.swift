@@ -784,14 +784,14 @@ final class AppAttestationCoordinatorTests: XCTestCase {
         XCTAssertEqual(original.1, restored.1)
     }
 
-    func test_givenPendingOwner_whenIncompatibleContextInvokes_thenPreservesOriginalAttempt() async throws {
+    func test_givenPendingRegistration_whenDeviceHostOrClientDiffers_thenPreservesOriginalAttempt() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
         simulatedAppAttestationServices.unavailableCount = 1
         let appAttestationCoordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
         await expectFailure { try await appAttestationCoordinator.attestationObject(for: self.requestIdentifiers()) }
         let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
         for other in [requestIdentifiers(sdkDeviceIdentifier: "other-device"), requestIdentifiers(domain: "other.invalid"),
-                      requestIdentifiers(client: "other-client"), requestIdentifiers(account: "other-account"), requestIdentifiers(account: nil)] {
+                      requestIdentifiers(client: "other-client")] {
             await expectFailure(.savedAppAttestDataDoesNotMatchRequest) { try await appAttestationCoordinator.attestationObject(for: other) }
             XCTAssertEqual(simulatedAppAttestationServices.pending?.attemptId, original.attemptId)
         }
@@ -1799,13 +1799,13 @@ extension AppAttestationCoordinatorTests {
         XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
     }
 
-    func test_givenUnrelatedPendingOwner_whenCapabilities_thenNoMutationOrProviderAccess() async throws {
+    func test_givenDifferentSalesforceHost_whenCapabilitiesRun_thenNoMutationOrProviderAccess() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
         simulatedAppAttestationServices.pending = pending(.appleAttestationServerUnavailable)
         let original = simulatedAppAttestationServices.pending
         let other = AppAttestationCredentialIdentifiersAndValidity(
             credentialIdentifiers: .init(
-                domain: "example.invalid",
+                domain: "other.invalid",
                 consumerKey: "synthetic-client",
                 credentialsIdentifier: "other-synthetic-account"
             ),
@@ -2078,6 +2078,8 @@ private final class OAuthTokenResultCollector: NSObject, SFOAuthCoordinatorDeleg
 
     var onFailure: (() -> Void)?
 
+    var onSuccess: (() -> Void)?
+
     func oauthCoordinator(_ coordinator: SFOAuthCoordinator, didBeginAuthenticationWith view: WKWebView) {}
 
     func oauthCoordinator(_ coordinator: SFOAuthCoordinator, didBeginAuthenticationWith session: ASWebAuthenticationSession) {}
@@ -2088,6 +2090,7 @@ private final class OAuthTokenResultCollector: NSObject, SFOAuthCoordinatorDeleg
 
     func oauthCoordinatorDidAuthenticate(_ coordinator: SFOAuthCoordinator, authInfo: AuthInfo) {
         successes += 1
+        onSuccess?()
     }
 
     func oauthCoordinator(_ coordinator: SFOAuthCoordinator, didFailWithError error: Error,
@@ -2373,18 +2376,452 @@ extension AppAttestationCoordinatorTests {
         }
     }
 
-    /// Checks that a new login cannot adopt an account's pending Apple App
-    /// Attest inputs after logout.
+    /// Checks that a fresh login can continue compatible app registration
+    /// after the preceding login's credential identifier has changed.
     @MainActor
-    func test_givenPendingAppleAttestation_whenAccountLogsOutAndNewLoginStarts_thenPreservesOriginalAttempt() async throws {
-        try await assertNewLoginPreservesPendingAppleAttestation(afterLogout: true)
+    func test_givenPendingAppleAttestation_whenNewLoginPreparesOptionalParameter_thenReusesKeyAndHash() async throws {
+        try await assertOptionalPreparationResumesPendingKeyRegistration(
+            fromCredentialIdentifier: "synthetic-previous-login",
+            useAccountlessAPI: false
+        )
     }
 
-    /// Checks that a new login cannot adopt a cancelled login's pending Apple
-    /// App Attest inputs.
+    /// Checks compatible continuation from an account-less App Attestation
+    /// call into normal SDK credential-bound preparation.
     @MainActor
-    func test_givenPendingAppleAttestation_whenLoginCancelledAndNewLoginStarts_thenPreservesOriginalAttempt() async throws {
-        try await assertNewLoginPreservesPendingAppleAttestation(afterLogout: false)
+    func test_givenAccountlessPendingAppleAttestation_whenSDKCredentialsPrepareParameter_thenReusesKeyAndHash() async throws {
+        try await assertOptionalPreparationResumesPendingKeyRegistration(
+            fromCredentialIdentifier: nil,
+            useAccountlessAPI: false
+        )
+    }
+
+    /// Checks compatible continuation from a credential-bound call into the
+    /// public account-less App Attestation method.
+    @MainActor
+    func test_givenCredentialBoundPendingAppleAttestation_whenAccountlessMethodPreparesParameter_thenReusesKeyAndHash() async throws {
+        try await assertOptionalPreparationResumesPendingKeyRegistration(
+            fromCredentialIdentifier: "synthetic-previous-login",
+            useAccountlessAPI: true
+        )
+    }
+
+    /// Checks optional preparation against restored app registration data
+    /// whose original SDK credential identifier differs from the new call.
+    ///
+    /// - Parameter fromCredentialIdentifier: Original Mobile SDK credential
+    /// identifier, or nil for a saved account-less call.
+    /// - Parameter useAccountlessAPI: Whether the new call uses the public
+    /// host/client-ID method instead of normal SDK credential preparation.
+    ///
+    /// This is intended for testing purposes only.
+    @MainActor
+    private func assertOptionalPreparationResumesPendingKeyRegistration(
+        fromCredentialIdentifier: String?,
+        useAccountlessAPI: Bool
+    ) async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        let original = PendingAppleAppAttestKeyRegistration(
+            requestIdentifiers: requestIdentifiers(account: fromCredentialIdentifier),
+            attemptId: UUID(),
+            keyId: "retained-synthetic-key",
+            clientDataHash: Data(repeating: 7, count: 32),
+            phase: .appleAttestationServerUnavailable
+        )
+        simulatedAppAttestationServices.pending = try JSONDecoder().decode(
+            PendingAppleAppAttestKeyRegistration.self,
+            from: JSONEncoder().encode(original)
+        )
+        let wasEnabled = UserAccountManager.shared.appAttestationEnabled
+        UserAccountManager.shared.appAttestationEnabled = true
+        defer { UserAccountManager.shared.appAttestationEnabled = wasEnabled }
+
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            let parameter: String?
+            if useAccountlessAPI {
+                parameter = await AppAttestation.attestationIfEnabled(
+                    for: credentials.domain,
+                    consumerKey: credentials.clientId
+                )
+            } else {
+                parameter = await AppAttestation.attestationIfEnabled(
+                    for: credentials,
+                    isOriginalRequestValid: { true }
+                )
+            }
+            XCTAssertNotNil(parameter)
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+        if let input = simulatedAppAttestationServices.appleAttestationInputs.first {
+            XCTAssertEqual(input.0, original.keyId)
+            XCTAssertEqual(input.1, original.clientDataHash)
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.challenges, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, original.keyId)
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+    }
+
+    /// Checks that normal OAuth code exchange includes the parameter obtained
+    /// by continuing a preceding login's compatible registration.
+    @MainActor
+    func test_givenPreviousLoginPendingAppleAttestation_whenCodeExchangeBegins_thenIncludesRecoveredParameterAndUsableCredentials() async throws {
+        let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration()
+        let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+        let manager = UserAccountManager.shared
+        let wasEnabled = manager.appAttestationEnabled
+        let sdk = SalesforceManager.shared
+        let usedDPoP = sdk.usesDPoP
+        manager.appAttestationEnabled = true
+        sdk.usesDPoP = false
+        defer {
+            manager.appAttestationEnabled = wasEnabled
+            sdk.usesDPoP = usedDPoP
+        }
+
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            credentials.redirectUri = "synthetic://callback"
+            let coordinator = SFOAuthCoordinator(credentials: credentials)
+            coordinator.setValue(AuthAttempt(), forKey: "authAttempt")
+            coordinator.setValue("synthetic-single-use-code", forKey: "approvalCode")
+            coordinator.setValue("synthetic-verifier", forKey: "codeVerifier")
+            defer { coordinator.setValue(nil, forKey: "authAttempt") }
+            let transport = SimulatedOAuthTokenTransport()
+            let delegate = OAuthTokenResultCollector()
+            let delivered = expectation(description: "Normal code-exchange result")
+            delegate.onSuccess = { delivered.fulfill() }
+            delegate.onFailure = {
+                XCTFail("Expected the controlled successful token response")
+                delivered.fulfill()
+            }
+            coordinator.delegate = delegate
+            coordinator.authClient = transport
+
+            coordinator.beginTokenEndpointFlow()
+            await fulfillment(of: [delivered], timeout: 3)
+
+            XCTAssertEqual(transport.requests.count, 1)
+            try assertRecoveredParameter(in: XCTUnwrap(transport.requests.first))
+            XCTAssertEqual(delegate.successes, 1)
+            XCTAssertEqual(delegate.failures, 0)
+            XCTAssertEqual(credentials.accessToken, "repaired-synthetic-access")
+
+            // Use the resulting credentials through the actual authenticated
+            // REST request path; its transport is fully intercepted.
+            let account = UserAccount(credentials: credentials)
+            let client = ResourcesTestClient(appAttestationTestUser: account)
+            defer { client.removeTestNetworkSessions() }
+            let resources = client.request(forResources: nil)
+            XCTAssertTrue(resources.requiresAuthentication)
+            let response = try await client.send(request: resources)
+            XCTAssertEqual((response.urlResponse as? HTTPURLResponse)?.statusCode, 200)
+            XCTAssertNotNil(try response.asJson() as? [String: String])
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.first?.0, original.keyId)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.first?.1, original.clientDataHash)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+            XCTAssertNil(simulatedAppAttestationServices.pending)
+        }
+    }
+
+    /// Checks the shared production refresh implementation prepares and sends
+    /// a parameter from a preceding login's compatible registration.
+    @available(*, deprecated, message: "Exercises the shared SFOAuthSessionRefresher implementation used by the central refresh coordinator.")
+    @MainActor
+    func test_givenPreviousLoginPendingAppleAttestation_whenRefreshBegins_thenIncludesRecoveredParameter() async throws {
+        let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration()
+        let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+        let manager = UserAccountManager.shared
+        let originalFactory = manager.authClient
+        let wasEnabled = manager.appAttestationEnabled
+        let sdk = SalesforceManager.shared
+        let usedDPoP = sdk.usesDPoP
+        let transport = SimulatedOAuthTokenTransport()
+        transport.statusCode = 400
+        transport.responseProvider = { _ in
+            Data("{\"error\":\"invalid_grant\",\"error_description\":\"synthetic rejection\"}".utf8)
+        }
+        manager.authClient = { transport }
+        manager.appAttestationEnabled = true
+        sdk.usesDPoP = false
+        defer {
+            manager.authClient = originalFactory
+            manager.appAttestationEnabled = wasEnabled
+            sdk.usesDPoP = usedDPoP
+        }
+
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            credentials.refreshToken = "synthetic-original-refresh"
+            credentials.redirectUri = "synthetic://callback"
+            credentials.instanceUrl = URL(string: "https://example.invalid")
+            let account = UserAccount(credentials: credentials)
+            let authentication = AuthAttempt()
+            AppAttestation.trackAppAttestationAccountAfterAuthentication(account, attempt: authentication)
+            defer {
+                authentication.invalidate()
+                AppAttestation.invalidateAppAttestationAccountAndRememberLogout(account)
+            }
+            let refresher = SFOAuthSessionRefresher(credentials: credentials)
+            let delivered = expectation(description: "Normal refresh result")
+            await AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
+                refresher.refreshSession(completion: { _ in
+                    XCTFail("Expected the controlled OAuth rejection")
+                    delivered.fulfill()
+                }, error: { error in
+                    XCTAssertEqual((error as NSError).domain, kSFOAuthErrorDomain)
+                    XCTAssertEqual((error as NSError).code, Int(kSFOAuthErrorInvalidGrant))
+                    XCTAssertNil(AppAttestationOperationError(classifying: error))
+                    delivered.fulfill()
+                })
+                await fulfillment(of: [delivered], timeout: 3)
+            }
+
+            XCTAssertEqual(transport.requests.count, 1)
+            try assertRecoveredParameter(in: XCTUnwrap(transport.requests.first))
+            XCTAssertEqual(credentials.refreshToken, "synthetic-original-refresh")
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.first?.0, original.keyId)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.first?.1, original.clientDataHash)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+            XCTAssertNil(simulatedAppAttestationServices.pending)
+        }
+    }
+
+    /// Checks each supported saved step can finish registration under fresh
+    /// SDK credentials without replacing the saved Apple App Attest key.
+    @MainActor
+    func test_givenCompatibleSavedRegistrationSteps_whenNewCredentialsRegister_thenContinuesOnlyRequiredWork() async throws {
+        let phases: [PendingAppleAppAttestKeyRegistration.SavedStep] = [
+            .appleAppAttestKeyIdentifierSaved,
+            .appleAppAttestKeyAndSalesforceChallengeHashSaved,
+            .appleAttestationServerUnavailable,
+            .appleAttestationObjectSaved,
+            .salesforceAppAttestKeyAcceptanceSaved
+        ]
+        for phase in phases {
+            let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration(at: phase)
+            let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            XCTAssertTrue(original.hasValidShape)
+            try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
+                let parameter = try await AppAttestation.generateSalesforceAttestationParameter(
+                    for: credentials
+                )
+                XCTAssertFalse(parameter.isEmpty)
+            }
+
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+            XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, original.keyId)
+            XCTAssertEqual(
+                simulatedAppAttestationServices.registered?.registrationRequestIdentifiers,
+                original.requestIdentifiers
+            )
+            XCTAssertNil(simulatedAppAttestationServices.pending)
+            let asksApple = phase == .appleAppAttestKeyIdentifierSaved
+                || phase == .appleAppAttestKeyAndSalesforceChallengeHashSaved
+                || phase == .appleAttestationServerUnavailable
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, asksApple ? 1 : 0)
+            if let input = simulatedAppAttestationServices.appleAttestationInputs.first {
+                XCTAssertEqual(input.0, original.keyId)
+                if let hash = original.clientDataHash {
+                    XCTAssertEqual(input.1, hash)
+                } else {
+                    XCTAssertEqual(input.1, Data(SHA256.hash(data: Data("synthetic-challenge-1".utf8))))
+                }
+            }
+            XCTAssertEqual(
+                simulatedAppAttestationServices.salesforceAppAttestKeyRequests,
+                phase == .salesforceAppAttestKeyAcceptanceSaved ? 0 : 1
+            )
+            XCTAssertEqual(
+                simulatedAppAttestationServices.challenges,
+                phase == .appleAppAttestKeyIdentifierSaved ? 2 : 1
+            )
+            XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
+        }
+    }
+
+    /// Checks a new credential identifier cannot authorize replay or erase an
+    /// unknown Apple/Salesforce outcome or a known unusable key.
+    @MainActor
+    func test_givenUnknownOrUnusableSavedRegistration_whenNewCredentialsRepeat_thenPreservesFailureWithoutReplay() async throws {
+        let phases: [PendingAppleAppAttestKeyRegistration.SavedStep] = [
+            .generatingAppleAppAttestKey,
+            .requestingAppleAttestationObject,
+            .registeringAppAttestKeyWithSalesforce,
+            .appleAppAttestKeyRejected,
+            .appAttestKeyRequestToSalesforceInvalid
+        ]
+        let wasEnabled = UserAccountManager.shared.appAttestationEnabled
+        UserAccountManager.shared.appAttestationEnabled = true
+        defer { UserAccountManager.shared.appAttestationEnabled = wasEnabled }
+        for phase in phases {
+            let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration(at: phase)
+            let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            XCTAssertTrue(original.hasValidShape)
+            try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+                for _ in 0..<2 {
+                    do {
+                        try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                        XCTFail("New credentials cannot establish an unknown remote result")
+                    } catch let error as AppAttestationOperationError {
+                        XCTAssertEqual(error, .failed)
+                    }
+                    let parameter = await AppAttestation.attestationIfEnabled(
+                        for: credentials,
+                        isOriginalRequestValid: { true }
+                    )
+                    XCTAssertNil(parameter)
+                }
+            }
+            XCTAssertEqual(simulatedAppAttestationServices.pending, original)
+            XCTAssertNil(simulatedAppAttestationServices.registered)
+            XCTAssertEqual(simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts, [0, 0, 0, 0, 0, 0, 0])
+        }
+    }
+
+    /// Checks a new request cannot change another call's in-flight Apple App
+    /// Attest operation, even when their durable registration inputs match.
+    @MainActor
+    func test_givenLiveAppleAttestationCall_whenNewCredentialsRequestRegistration_thenLeavesLiveWorkUntouched() async throws {
+        let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration()
+        let controlledResponse = ControlledAppleAppAttestResponse()
+        let entered = expectation(description: "Original Apple App Attest call is in flight")
+        simulatedAppAttestationServices.appleOperation = {
+            entered.fulfill()
+            await controlledResponse.wait()
+            return Data([1, 2, 3])
+        }
+        let coordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        let originalRequest = requestIdentifiers(account: "synthetic-previous-login")
+        let active = Task { try await coordinator.attestationObject(for: originalRequest) }
+        await fulfillment(of: [entered], timeout: 3)
+        let savedDuringCall = simulatedAppAttestationServices.pending
+        let countsDuringCall = simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts
+
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            await AppAttestation.$appAttestationCoordinatorOverride.withValue(coordinator) {
+                do {
+                    try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                    XCTFail("A second request cannot take over an in-flight operation")
+                } catch let error as AppAttestationOperationError {
+                    XCTAssertEqual(error, .retry)
+                } catch {
+                    XCTFail("Unexpected concurrent-call error: \(type(of: error))")
+                }
+            }
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.pending, savedDuringCall)
+        XCTAssertEqual(simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts, countsDuringCall)
+        await controlledResponse.release()
+        _ = try await active.value
+        XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+    }
+
+    /// Checks the shared enablement flag bypasses saved registration without
+    /// mutation, then permits compatible continuation after enabling.
+    @MainActor
+    func test_givenCompatiblePendingRegistration_whenDisabledEnabledDisabled_thenPreservesInputsAndResumesOnce() async throws {
+        let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration()
+        let original = simulatedAppAttestationServices.pending
+        simulatedAppAttestationServices.enabledSource = {
+            UserAccountManager.shared.appAttestationEnabled
+        }
+        let manager = UserAccountManager.shared
+        let wasEnabled = manager.appAttestationEnabled
+        defer { manager.appAttestationEnabled = wasEnabled }
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            manager.appAttestationEnabled = false
+            let disabled = await AppAttestation.attestationIfEnabled(
+                for: credentials,
+                isOriginalRequestValid: { true }
+            )
+            XCTAssertNil(disabled)
+            XCTAssertEqual(simulatedAppAttestationServices.pending, original)
+            XCTAssertEqual(simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts, [0, 0, 0, 0, 0, 0, 0])
+
+            manager.appAttestationEnabled = true
+            let enabled = await AppAttestation.attestationIfEnabled(
+                for: credentials,
+                isOriginalRequestValid: { true }
+            )
+            XCTAssertNotNil(enabled)
+            let registered = simulatedAppAttestationServices.registered
+            let countsAfterSuccess = simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts
+
+            manager.appAttestationEnabled = false
+            let disabledAgain = await AppAttestation.attestationIfEnabled(
+                for: credentials,
+                isOriginalRequestValid: { true }
+            )
+            XCTAssertNil(disabledAgain)
+            XCTAssertEqual(simulatedAppAttestationServices.registered, registered)
+            XCTAssertEqual(simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts, countsAfterSuccess)
+        }
+    }
+
+    /// Checks the real token-request form body contains the recovered
+    /// Salesforce attestation parameter and the fresh controlled assertion.
+    ///
+    /// - Parameter request: Token request built by the production OAuth path.
+    ///
+    /// This is intended for testing purposes only.
+    private func assertRecoveredParameter(in request: URLRequest) throws {
+        let body = try XCTUnwrap(String(data: request.httpBody ?? Data(), encoding: .utf8))
+        var form = URLComponents()
+        form.percentEncodedQuery = body
+        let parameter = try XCTUnwrap(form.queryItems?.first { $0.name == "attestation" }?.value)
+        let data = try XCTUnwrap(Data(base64Encoded: parameter))
+        let wrapper = try JSONDecoder().decode(AppAttestation.AttestationObject.self, from: data)
+        XCTAssertEqual(wrapper.attestationId, "synthetic-device")
+        XCTAssertEqual(wrapper.attestationData, Data([4, 5, 6]).base64EncodedString())
+    }
+
+    /// Creates independently restored registration data for a preceding login
+    /// with controlled Apple, Salesforce and storage functions.
+    ///
+    /// - Parameter phase: Saved step at which the new request begins.
+    ///
+    /// - Returns: Simulated services containing the decoded saved attempt.
+    ///
+    /// This is intended for testing purposes only.
+    private func servicesWithRestoredPendingKeyRegistration(
+        at phase: PendingAppleAppAttestKeyRegistration.SavedStep = .appleAttestationServerUnavailable
+    ) throws -> SimulatedAppAttestationServices {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        let keyIsKnown = phase != .generatingAppleAppAttestKey
+        let hashIsKnown = keyIsKnown && phase != .appleAppAttestKeyIdentifierSaved
+        let objectIsSaved = phase == .appleAttestationObjectSaved
+            || phase == .registeringAppAttestKeyWithSalesforce
+        let original = PendingAppleAppAttestKeyRegistration(
+            requestIdentifiers: requestIdentifiers(account: "synthetic-previous-login"),
+            attemptId: UUID(),
+            keyId: keyIsKnown ? "retained-synthetic-key" : nil,
+            clientDataHash: hashIsKnown ? Data(repeating: 7, count: 32) : nil,
+            phase: phase,
+            attestation: objectIsSaved ? Data([1, 2, 3]) : nil
+        )
+        simulatedAppAttestationServices.pending = try JSONDecoder().decode(
+            PendingAppleAppAttestKeyRegistration.self,
+            from: JSONEncoder().encode(original)
+        )
+        return simulatedAppAttestationServices
+    }
+
+    /// Checks that a new login continues compatible Apple App Attest inputs
+    /// without reviving the SDK account request invalidated by logout.
+    @MainActor
+    func test_givenPendingAppleAttestation_whenAccountLogsOutAndNewLoginStarts_thenContinuesWithoutRevivingOriginalRequest() async throws {
+        try await assertNewLoginContinuesPendingAppleAttestation(afterLogout: true)
+    }
+
+    /// Checks that a new login continues compatible Apple App Attest inputs
+    /// without reviving the cancelled SDK login request.
+    @MainActor
+    func test_givenPendingAppleAttestation_whenLoginCancelledAndNewLoginStarts_thenContinuesWithoutRevivingOriginalRequest() async throws {
+        try await assertNewLoginContinuesPendingAppleAttestation(afterLogout: false)
     }
 
     /// Checks saved Apple App Attest inputs across SDK request invalidation
@@ -2395,7 +2832,7 @@ extension AppAttestationCoordinatorTests {
     ///
     /// This is intended for testing purposes only.
     @MainActor
-    private func assertNewLoginPreservesPendingAppleAttestation(
+    private func assertNewLoginContinuesPendingAppleAttestation(
         afterLogout: Bool
     ) async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
@@ -2450,7 +2887,6 @@ extension AppAttestationCoordinatorTests {
             )
             XCTAssertNotNil(originalPending.keyId)
             XCTAssertNotNil(originalPending.clientDataHash)
-            let originalCallCounts = simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts
 
             // End the original SDK account or login request without removing
             // its saved Apple App Attest inputs.
@@ -2486,32 +2922,27 @@ extension AppAttestationCoordinatorTests {
                 for: newCredentials
             ).requestValidity.isOriginalRequestValid)
 
-            // Neither explicit method may adopt the earlier attempt, create
-            // another Apple key or promise a supported retry.
+            // Continue this app's saved registration under the new request's
+            // validity checks; do not revive the previous SDK request.
             try await AppAttestation.$appAttestationCoordinatorOverride.withValue(
                 simulatedAppAttestationServices.makeAppAttestationCoordinator()
             ) {
-                do {
-                    try await AppAttestation.registerAppAttestKeyWithSalesforce(for: newCredentials)
-                    XCTFail("A new login cannot adopt the earlier pending attempt")
-                } catch let error as AppAttestationOperationError {
-                    XCTAssertEqual(error, .failed)
-                }
-                do {
-                    _ = try await AppAttestation.generateSalesforceAttestationParameter(
-                        for: newCredentials
-                    )
-                    XCTFail("Pending Apple attestation cannot supply an accepted key")
-                } catch let error as AppAttestationOperationError {
-                    XCTAssertEqual(error, .failed)
-                }
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: newCredentials)
+                let parameter = try await AppAttestation.generateSalesforceAttestationParameter(
+                    for: newCredentials
+                )
+                XCTAssertFalse(parameter.isEmpty)
             }
-            XCTAssertEqual(simulatedAppAttestationServices.pending, originalPending)
-            XCTAssertNil(simulatedAppAttestationServices.registered)
-            XCTAssertEqual(
-                simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts,
-                originalCallCounts
-            )
+            XCTAssertNil(simulatedAppAttestationServices.pending)
+            XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, originalPending.keyId)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 2)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.last?.0, originalPending.keyId)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.last?.1, originalPending.clientDataHash)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
+            XCTAssertFalse(originalValidity.isOriginalRequestValid)
+            XCTAssertThrowsError(try AppAttestation.credentialIdentifiersAndValidity(for: originalCredentials))
         }
     }
 
@@ -2999,7 +3430,7 @@ extension AppAttestationCoordinatorTests {
     }
 
     @MainActor
-    func test_givenAccountOwnedPending_whenLegacyOptionalPublicMethodRuns_thenCannotAdoptAccountWork() async throws {
+    func test_givenPendingForAnotherSalesforceHost_whenLegacyOptionalMethodRuns_thenPreservesRegistration() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
         simulatedAppAttestationServices.pending = pending(.appleAttestationServerUnavailable)
         let original = simulatedAppAttestationServices.pending
@@ -3007,7 +3438,7 @@ extension AppAttestationCoordinatorTests {
         UserAccountManager.shared.appAttestationEnabled = true
         defer { UserAccountManager.shared.appAttestationEnabled = enabled }
         let salesforceAttestationParameter = await AppAttestation.$appAttestationCoordinatorOverride.withValue(simulatedAppAttestationServices.makeAppAttestationCoordinator()) {
-            await AppAttestation.attestationIfEnabled(for: "example.invalid", consumerKey: "synthetic-client")
+            await AppAttestation.attestationIfEnabled(for: "other.invalid", consumerKey: "synthetic-client")
         }
         XCTAssertNil(salesforceAttestationParameter)
         XCTAssertEqual(simulatedAppAttestationServices.pending, original)

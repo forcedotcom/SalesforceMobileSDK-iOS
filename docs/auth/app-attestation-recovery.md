@@ -23,26 +23,40 @@ another current account does not redirect the original App Attestation call.
 | Salesforce OAuth client ID (consumer key) | `OAuthCredentials.clientId` | Identifies the configured Salesforce External Client App or legacy Connected App. It is sent as `consumerKey` to Salesforce App Attestation endpoints. |
 | Mobile SDK credential identifier | `OAuthCredentials.identifier` | Identifies this set of OAuth credentials and its Keychain entries when stored. Exact text is retained; repeating it on a copied object does not make that object SDK-recognized credentials. |
 
-The account-less host/client-ID API stores no credential identifier. These three
+The account-less host/client-ID API requires no credential identifier. A
+credential identifier retained with saved registration data describes its
+original SDK request; it does not own the app's Apple App Attest key. These
 values are distinct from the Mobile SDK device identifier, Apple App Attest key
 identifier and UUID for an attempt to register that key with Salesforce.
 
 ## Account changes and interrupted key registration
 
 Logout and cancellation end the original SDK request without deleting its saved
-Apple App Attest inputs. A new login has a new Mobile SDK credential identifier,
-even when it uses the same Salesforce authentication host and OAuth client ID.
-It cannot adopt, resume or remove the earlier credential-bound attempt. The
-explicit methods return `failed` and preserve that attempt when it prevents the
-new request from proceeding. Signing in again is not a repair for this state.
+Apple App Attest inputs. A later eligible SDK request for the same Mobile SDK
+device, Salesforce authentication host and OAuth client ID can continue supported
+saved registration steps. Its credential identifier may differ, including when
+switching between credential-bound and account-less calls. Mobile SDK checks the
+new request's account or login validity independently; continuing this app's
+registration does not revive the earlier OAuth request or its credentials.
+
+Only one App Attestation operation runs at a time. A new call cannot take over a
+live operation. A signed-in account existing in memory does not by itself reserve
+the app's registration data, and missing in-memory account data does not authorize
+discarding it. Pending registration inputs for a different device identifier,
+Salesforce host or OAuth client ID cannot be continued. Encountering them does
+not cause saved data to be erased or keys replaced.
 
 An interruption while generating an Apple App Attest key, requesting an Apple
 attestation object or registering that key with Salesforce can leave the remote
 outcome unknown. These methods preserve the saved progress and return `failed`
 when no supported reconciliation exists. They offer no reset or replacement-key
 action. This differs from Apple's confirmed `serverUnavailable` result: a later
-eligible call with the original request identifiers can reuse its exact saved
-key identifier and challenge hash.
+eligible call with matching device, Salesforce host and OAuth client ID can reuse
+its exact saved key identifier and challenge hash. A saved Apple attestation
+object that has not been sent to Salesforce can be submitted once, and confirmed
+Salesforce acceptance can be completed locally without another registration
+request. Neither behavior assumes that a Salesforce challenge remains valid
+indefinitely or that an unknown Salesforce registration result can be replayed.
 
 ## Registering an App Attest key with Salesforce and generating assertions
 
@@ -63,17 +77,17 @@ Both explicit methods are asynchronous main-actor APIs. Their Objective-C
 completion handlers expose the same result/error contract. The optional
 `attestationIfEnabled(for:consumerKey:)` method remains available before login.
 It accepts a Salesforce authentication host and OAuth client ID without an SDK
-account. It tracks the original call's validity and does not continue a saved
-attempt to register an Apple App Attest key with Salesforce when that attempt
-is associated with an account's Mobile SDK credential identifier. Optional
-preparation returns `nil` when unavailable; Mobile SDK's OAuth flow then handles
-Salesforce's token response.
+account. It tracks that independent call's validity and may continue compatible
+saved registration data whose original request had an SDK credential identifier.
+Credential-bound SDK preparation uses its own current account or login-attempt
+validity checks. Optional preparation returns `nil` when unavailable; Mobile
+SDK's OAuth flow then handles Salesforce's token response.
 
 An App Attest key accepted by Salesforce remains shared by this app on this
-device. If one SDK account's saved registration attempt confirms Salesforce
-acceptance but awaits local cleanup, another SDK account can use a compatible
-accepted key. It cannot resume or remove the first account's saved attempt to
-register that key with Salesforce.
+device. If Salesforce's acceptance is saved but the accepted key identifier still
+needs to be saved locally, a later eligible request can complete that local step.
+When the accepted key identifier is already saved, another current SDK request
+can use it without clearing the earlier request's pending cleanup.
 
 ## Three failure categories
 

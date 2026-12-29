@@ -71,8 +71,10 @@ public class AppAttestation: NSObject {
     /// ineligible, the Salesforce OAuth client ID is empty, or preparation
     /// fails.
     ///
-    /// Does not resume saved attempts associated with a Mobile SDK credential
-    /// identifier.
+    /// Continues supported saved key-registration steps for the same Mobile
+    /// SDK device, Salesforce authentication host and OAuth client ID. This
+    /// account-less method does not restore a previous account or login
+    /// request.
     ///
     /// - Parameter domain: Salesforce authentication host outside shared login
     /// pools, normally from OAuthCredentials.domain. Supply a host such as
