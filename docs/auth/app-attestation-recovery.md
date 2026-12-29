@@ -40,11 +40,31 @@ new request's account or login validity independently; continuing this app's
 registration does not revive the earlier OAuth request or its credentials.
 
 Only one App Attestation operation runs at a time. A new call cannot take over a
-live operation. A signed-in account existing in memory does not by itself reserve
-the app's registration data, and missing in-memory account data does not authorize
-discarding it. Pending registration inputs for a different device identifier,
-Salesforce host or OAuth client ID cannot be continued. Encountering them does
-not cause saved data to be erased or keys replaced.
+running operation. A signed-in account or another login merely being present in
+memory does not reserve the app's Apple App Attest key or pending registration
+data. Each App Attestation call still validates its own SDK request.
+
+When no other App Attestation operation is running, a valid call removes a saved
+pending attempt whose Mobile SDK device identifier, Salesforce authentication
+host or Salesforce OAuth client ID differs from its current request. Mobile SDK
+rechecks the exact saved data and verifies Keychain removal before proceeding.
+Normal optional preparation and explicit registration can then start a fresh
+attempt using current identifiers; compatible attempts retain their key and hash.
+This policy can abandon an unknown result for the incompatible request. Mobile
+SDK does not resend that request under the new identifiers or delete Apple's
+private key. A usable Salesforce-accepted key for the current device is preserved;
+an accepted-key association for a stale device follows the SDK's removal rule.
+
+The assertion-only method also removes incompatible pending progress, but never
+registers a key. If no usable Salesforce-accepted key remains, it returns
+failed. A temporary cleanup or verification failure starts no fresh Apple or
+Salesforce request. A later eligible call can proceed once removal is verified.
+If removal succeeded before verification failed, returning to the original host
+and client restores any in-memory started-request details before continuing
+that request; it does not generate a replacement merely because those saved
+details are absent. If Apple is unavailable during fresh preparation, OAuth
+still continues without the optional attestation parameter and Salesforce
+decides whether to accept the token request.
 
 If the response to a Salesforce key-registration request is lost, a later
 eligible SDK call resends the saved request identifiers, Apple App Attest key
@@ -62,8 +82,11 @@ Salesforce HTTP 4xx responses other than 408, 425 and 429 are reported as
 responses (425) and throttling (429) remain retryable, along with unknown
 Salesforce outcomes and server errors. A failure category does not erase the
 saved key-registration request values or permanently prevent a later eligible
-call from resending them. A retry does not guarantee that Salesforce will
-accept the request.
+call from resending them. These failed results carry no requiredAction: an
+arbitrary 4xx response does not establish a supported prerequisite Mobile SDK
+can name. Failure ends that invocation; it neither triggers an automatic retry
+nor declares the key permanently unusable. A retry does not guarantee that
+Salesforce will accept the request.
 
 After a temporary Keychain failure, a later eligible call can resume once the
 original saved Salesforce registration data can be verified. Changed or
@@ -159,11 +182,12 @@ can use it without clearing the earlier request's pending cleanup.
   prerequisite. This does not mean every later authenticated workflow is unusable.
 
 Cancellation retains its native error and is not an instruction to retry. Key
-retirement is limited to the verified recovery cases described above. Conflicting
-request identifiers, changed saved data and Keychain results that cannot be
-verified remain preserved failures. Apps receive no general key-erasure,
-reinstall or private-key export instruction; Mobile SDK manages supported
-retirement and fresh registration internally.
+retirement is limited to the verified recovery cases described above.
+Incompatible pending attempts follow the cleanup rule above. Malformed or
+changed saved data and Keychain results that cannot be verified remain
+preserved failures. Apps receive no general key-erasure, reinstall or
+private-key export instruction; Mobile SDK manages supported retirement and
+fresh registration internally.
 
 ```swift
 @MainActor

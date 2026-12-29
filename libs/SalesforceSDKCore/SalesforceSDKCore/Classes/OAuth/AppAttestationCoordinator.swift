@@ -100,6 +100,12 @@ actor AppAttestationCoordinator {
         currentCallState = .init()
         defer { currentCallState = nil }
 
+        try await removeIncompatiblePendingSalesforceKeyRegistration(
+            for: requestIdentifiers,
+            isOriginalRequestValid: isOriginalRequestValid,
+            requestValidity: requestValidity
+        )
+
         // Use an accepted key or complete supported saved steps to register it
         // with Salesforce.
         let key = try await keyId(
@@ -153,6 +159,11 @@ actor AppAttestationCoordinator {
         // Finish supported saved steps without generating an unnecessary
         // replacement key.
         do {
+            try await removeIncompatiblePendingSalesforceKeyRegistration(
+                for: requestIdentifiers,
+                isOriginalRequestValid: isOriginalRequestValid,
+                requestValidity: credentialIdentifiersAndValidity.requestValidity
+            )
             _ = try savedAppAttestationData(for: requestIdentifiers)
             _ = try await keyId(
                 for: requestIdentifiers,
@@ -241,6 +252,11 @@ actor AppAttestationCoordinator {
         // register one here.
         let initial: SavedAppAttestationData
         do {
+            try await removeIncompatiblePendingSalesforceKeyRegistration(
+                for: requestIdentifiers,
+                isOriginalRequestValid: isOriginalRequestValid,
+                requestValidity: credentialIdentifiersAndValidity.requestValidity
+            )
             initial = try savedAppAttestationData(for: requestIdentifiers)
         } catch {
             try AppAttestation.preserveCancellation(error)

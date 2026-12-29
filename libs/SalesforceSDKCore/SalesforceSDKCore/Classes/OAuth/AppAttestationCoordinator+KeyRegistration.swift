@@ -55,7 +55,27 @@ extension AppAttestationCoordinator {
         requestValidity: AppAttestation.AppAttestationRequestValidity?
     ) async throws -> String {
         // Read the unfinished attempt before considering an accepted key.
-        let retained = try keychainServices.readPendingSalesforceKeyRegistration()
+        var retained = try keychainServices.readPendingSalesforceKeyRegistration()
+        if retained == nil,
+            let unverifiedStartedAppAttestationRequest,
+            unverifiedStartedAppAttestationRequest.hasValidShape,
+            unverifiedStartedAppAttestationRequest.requestIdentifiers
+                .matchesAppAttestKeyRegistrationWithSalesforce(for: requestIdentifiers)
+        {
+            // Cleanup may have removed the pending entry before its
+            // verification read failed. If this call returns to the original
+            // Salesforce host and client, restore the exact started request
+            // before continuing.
+            try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
+            try whileRequestIsValid(requestValidity) {
+                guard try keychainServices.readPendingSalesforceKeyRegistration() == nil else {
+                    throw AppAttestation.InternalAppAttestationError
+                        .originalRequestInvalidatedOrSavedAppAttestDataChanged
+                }
+                try savePendingSalesforceKeyRegistration(unverifiedStartedAppAttestationRequest)
+            }
+            retained = unverifiedStartedAppAttestationRequest
+        }
         if let unverifiedStartedAppAttestationRequest,
             (retained == nil
                 || retained?.attemptId == unverifiedStartedAppAttestationRequest.attemptId)
