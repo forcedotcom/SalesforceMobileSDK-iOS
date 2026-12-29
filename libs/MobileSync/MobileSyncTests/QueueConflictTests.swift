@@ -1129,6 +1129,60 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertTrue(remaining.isEmpty, "\(remaining)")
     }
 
+    func test_givenCreateSubResponsesInReverseOrder_whenReplayed_thenEachRecordGetsItsOwnServerIdAndLaterEditsFollow() throws {
+        let first = try createAccount("a")
+        let second = try createAccount("b")
+        try syncManager.updateLocal(soupName: Self.accounts, id: first, changes: ["Name": "a2"])
+        try syncManager.updateLocal(soupName: Self.accounts, id: second, changes: ["Name": "b2"])
+        var serverIds: [String: String] = [:]
+        RecordingQueueTarget.compositeOutcome = { calls, subs in
+            guard calls.contains(where: { $0.method == "POST" }) else { return .subs(subs) }
+            // The answer lists the sub-responses in reverse order, as an envelope, and goes through the parser of the request helper
+            var entries: [[String: Any]] = []
+            for call in calls.reversed() {
+                let sub = subs[call.refId ?? ""]
+                if let name = call.fields["Name"] as? String, let id = (sub?.body as? [String: Any])?["id"] as? String { serverIds[name] = id }
+                entries.append(["referenceId": call.refId ?? "", "httpStatusCode": sub?.httpStatusCode ?? 0, "body": sub?.body ?? NSNull()])
+            }
+            return .subs(CompositeRequestHelper.parseSubResults(["compositeResponse": entries]) ?? [:])
+        }
+
+        let sync = try runQueueSync()
+
+        XCTAssertEqual(sync.status, .done)
+        let idA = try XCTUnwrap(serverIds["a"])
+        let idB = try XCTUnwrap(serverIds["b"])
+        XCTAssertNotEqual(idA, idB)
+        let rows = try allRecords(Self.accounts)
+        XCTAssertEqual(rows.first { $0["Name"] as? String == "a2" }?["Id"] as? String, idA, "the row of a got the id that the server gave to a")
+        XCTAssertEqual(rows.first { $0["Name"] as? String == "b2" }?["Id"] as? String, idB)
+        let patches = RecordingQueueTarget.calls.filter { $0.method == "PATCH" }
+        XCTAssertEqual(patches.first { $0.fields["Name"] as? String == "a2" }?.objectId, idA, "the later edit of a targets the server id of a")
+        XCTAssertEqual(patches.first { $0.fields["Name"] as? String == "b2" }?.objectId, idB)
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenDeleteAlreadyGoneOnTheServerAndUpdateRejectedUnderStop_whenReplayed_thenDeleteIsCompletedBeforeTheWritesAndUpdateStaysPending() throws {
+        try seedUpdates(["acc1"], modified: older)
+        try seedAccount("d1", modified: older)
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d1")
+        RecordingQueueTarget.retrieveResponder = { [self] call in call.objectId == "d1" ? .failure(notFound()) : .success(["LastModifiedDate": older]) }
+        RecordingQueueTarget.responder = { [self] call in call.objectId == "acc1" ? .failure(restError(400)) : .success(nil) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C2", "PATCH Account/acc1"], "one lookup, no DELETE request")
+        XCTAssertNil(try entry(for: "d1"), "the DELETE entry was completed locally")
+        XCTAssertNil(try record(Self.accounts, "d1"), "and its local row is gone")
+        let update = try XCTUnwrap(try entry(for: "acc1"))
+        XCTAssertEqual(status(update), "PENDING")
+        XCTAssertEqual(update["attempts"] as? Int, 1)
+        XCTAssertNotNil(update["lastError"])
+    }
+
     func test_givenEntryRewrittenWhileWholeLookupFails_whenReplayed_thenAttemptNotCountedAndEntryStillPendingAfterRestart() throws {
         try seedUpdates(["acc1", "acc2"], modified: older)
         var fired = false
