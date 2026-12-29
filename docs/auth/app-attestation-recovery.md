@@ -46,17 +46,25 @@ discarding it. Pending registration inputs for a different device identifier,
 Salesforce host or OAuth client ID cannot be continued. Encountering them does
 not cause saved data to be erased or keys replaced.
 
-An interruption while generating an Apple App Attest key, requesting an Apple
-attestation object or registering that key with Salesforce can leave the remote
-outcome unknown. These methods preserve the saved progress and return `failed`
-when no supported reconciliation exists. They offer no reset or replacement-key
-action. This differs from Apple's confirmed `serverUnavailable` result: a later
-eligible call with matching device, Salesforce host and OAuth client ID can reuse
-its exact saved key identifier and challenge hash. A saved Apple attestation
-object that has not been sent to Salesforce can be submitted once, and confirmed
-Salesforce acceptance can be completed locally without another registration
-request. Neither behavior assumes that a Salesforce challenge remains valid
-indefinitely or that an unknown Salesforce registration result can be replayed.
+If the response to a Salesforce key-registration request is lost, a later
+eligible SDK call resends the saved request identifiers, Apple App Attest key
+identifier and Apple attestation object. Mobile SDK optimistically assumes
+Salesforce will accept a duplicate request with the same result; this is a client
+policy, not a verified Salesforce service guarantee. Each call sends at most one
+registration request. It retains the payload after a failed send and confirms
+acceptance only after a successful Salesforce response. No Apple key or
+attestation object is regenerated for this resend, and no OAuth request is
+automatically repeated. Salesforce can still reject the request; no indefinite
+challenge lifetime is assumed.
+
+An interruption while generating an Apple App Attest key or requesting an Apple
+attestation object can leave the Apple outcome unknown. These methods preserve
+the saved progress and return `failed` when no supported continuation exists.
+They offer no reset or replacement-key action. This differs from Apple's
+confirmed `serverUnavailable` result: a later eligible call with matching device,
+Salesforce host and OAuth client ID can reuse its exact saved key identifier and
+challenge hash. Confirmed Salesforce acceptance can be completed locally without
+another registration request.
 
 ## Registering an App Attest key with Salesforce and generating assertions
 

@@ -234,8 +234,9 @@ extension AppAttestationCoordinator {
             }
 
             // Restore the indication that an Apple or Salesforce request may
-            // have started, so an unknown result cannot appear safe to repeat.
-            // Use a revision newer than either observed revision.
+            // have started, preserving the inputs and unknown result. Apple
+            // attestation remains blocked; Salesforce registration may resend
+            // the saved payload. Use a newer revision than either observed.
             var unknown = intent
             unknown.revision = max(stored.revision, intent.revision)
             try unknown.advance(to: intent.phase)

@@ -281,18 +281,22 @@ extension AppAttestationCoordinator {
             try pending.advance(to: .appleAttestationObjectSaved)
             try savePendingSalesforceKeyRegistration(pending)
             currentCallState?.savedAppAttestationRequestStarted = nil
-        case .appleAttestationObjectSaved, .salesforceAppAttestKeyAcceptanceSaved:
+        case .appleAttestationObjectSaved, .registeringAppAttestKeyWithSalesforce,
+            .salesforceAppAttestKeyAcceptanceSaved:
             break
-        case .requestingAppleAttestationObject, .registeringAppAttestKeyWithSalesforce,
-            .generatingAppleAppAttestKey, .appleAppAttestKeyIdentifierSaved,
+        case .requestingAppleAttestationObject, .generatingAppleAppAttestKey,
+            .appleAppAttestKeyIdentifierSaved,
             .appleAppAttestKeyRejected, .appAttestKeyRequestToSalesforceInvalid:
             throw AppAttestation.InternalAppAttestationError
                 .appAttestKeyRegistrationWithSalesforceCannotContinue
         }
 
-        // Register the saved Apple App Attest key and attestation object with
-        // Salesforce.
-        if pending.phase == .appleAttestationObjectSaved {
+        // Send the saved registration payload, including when an earlier
+        // Salesforce response was lost. Optimistically assume Salesforce
+        // accepts the same payload again; do not obtain another Apple object.
+        if pending.phase == .appleAttestationObjectSaved
+            || pending.phase == .registeringAppAttestKeyWithSalesforce
+        {
             guard let attestation = pending.attestation else {
                 throw AppAttestation.InternalAppAttestationError
                     .appAttestKeyRegistrationWithSalesforceCannotContinue
@@ -321,9 +325,9 @@ extension AppAttestationCoordinator {
                     try savePendingSalesforceKeyRegistration(pending)
                     currentCallState?.savedAppAttestationRequestStarted = nil
                 }
-                // An HTTP rejection does not establish that repeating this
-                // request to register the App Attest key with Salesforce, or
-                // an OAuth token request, is safe. Keep unknown outcomes.
+                // Keep the original payload for a later eligible call. A
+                // failed send does not confirm Salesforce acceptance and
+                // does not repeat this request or an OAuth request now.
                 throw error
             }
             try validateUnchangedSavedKeyRegistration(pending)
@@ -510,9 +514,9 @@ extension AppAttestationCoordinator {
     /// Salesforce authentication host, OAuth client ID and optional SDK
     /// credential-set identifier for this request.
     ///
-    /// - Returns: `retry` when saved progress and the original failure
-    /// establish safe repetition of registering the App Attest key with
-    /// Salesforce; otherwise `failed`.
+    /// - Returns: `retry` when saved progress permits another call, including
+    /// an optimistic resend of the same Salesforce registration payload;
+    /// otherwise `failed`. A retry does not guarantee Salesforce acceptance.
     ///
     /// Intended for use by AppAttestationCoordinator only.
     func appAttestKeyRegistrationWithSalesforceFailureCategory(
@@ -530,6 +534,8 @@ extension AppAttestationCoordinator {
         }
         switch pending.phase {
         case .salesforceAppAttestKeyAcceptanceSaved:
+            return AppAttestationOperationError.retry
+        case .registeringAppAttestKeyWithSalesforce:
             return AppAttestationOperationError.retry
         case .appleAppAttestKeyIdentifierSaved:
             if Self.isTemporarySalesforceChallengeFailure(error)
@@ -558,7 +564,7 @@ extension AppAttestationCoordinator {
                 return AppAttestationOperationError.retry
             }
         case .generatingAppleAppAttestKey, .requestingAppleAttestationObject,
-            .registeringAppAttestKeyWithSalesforce, .appleAppAttestKeyRejected,
+            .appleAppAttestKeyRejected,
             .appAttestKeyRequestToSalesforceInvalid:
             break
         }

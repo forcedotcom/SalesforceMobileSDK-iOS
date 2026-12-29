@@ -195,7 +195,8 @@ extension AppAttestation {
             case appleAttestationObjectSaved = "attested"
 
             /// The request to register the Apple App Attest key with
-            /// Salesforce has no saved, confirmed result.
+            /// Salesforce has no saved, confirmed result. A later eligible
+            /// call may resend its saved registration payload.
             case registeringAppAttestKeyWithSalesforce = "registering"
 
             /// Salesforce acceptance of the App Attest key is saved; local
