@@ -488,6 +488,19 @@ final class AppAttestationCoordinatorTests: XCTestCase {
 
         var pendingKeyRegistrationWriteFails = false
 
+        /// Number of pending-registration reads to fail before reading saved
+        /// data normally. This is intended for testing purposes only.
+        var pendingKeyRegistrationReadFailuresRemaining = 0
+
+        /// Fails the next pending-registration read after a failed write. This
+        /// is intended for testing purposes only.
+        var failPendingRegistrationReadAfterWriteFailure = false
+
+        /// Saved step whose next two reads fail after its successful write.
+        /// This is intended for testing purposes only.
+        var pendingRegistrationReadFailuresAfterSavingStep:
+            PendingAppleAppAttestKeyRegistration.SavedStep?
+
         var pendingKeyRegistrationRemovalFails = false
 
         var appleError: Error?
@@ -565,14 +578,33 @@ final class AppAttestationCoordinatorTests: XCTestCase {
                         if self.acceptedKeyIdentifierWriteFails { throw Failure.storage }
                         if !self.acceptedKeyIdentifierWriteDropsData { self.registered = item }
                     },
-                    readPendingSalesforceKeyRegistration: { self.pending },
+                    readPendingSalesforceKeyRegistration: {
+                        if self.pendingKeyRegistrationReadFailuresRemaining > 0 {
+                            self.pendingKeyRegistrationReadFailuresRemaining -= 1
+                            throw Failure.storage
+                        }
+                        return self.pending
+                    },
                     writePendingSalesforceKeyRegistration: { item in
                         self.pendingKeyRegistrationWrites += 1
                         if self.pendingKeyRegistrationWriteFails || (item == nil && self.pendingKeyRegistrationRemovalFails) {
+                            // This recovery-read failure is intended for
+                            // testing purposes only.
+                            if self.failPendingRegistrationReadAfterWriteFailure {
+                                self.pendingKeyRegistrationReadFailuresRemaining += 1
+                            }
                             throw Failure.storage
                         }
                         if let phase = self.droppedPendingPhase, item?.phase == phase { return }
                         self.pending = self.pendingTransform?(item) ?? item
+                        // These verification failures are intended for
+                        // testing purposes only.
+                        if let phase = self.pendingRegistrationReadFailuresAfterSavingStep,
+                            item?.phase == phase
+                        {
+                            self.pendingRegistrationReadFailuresAfterSavingStep = nil
+                            self.pendingKeyRegistrationReadFailuresRemaining += 2
+                        }
                         // This write failure is intended for testing only.
                         if self.failInitialPendingWriteAfterSaving,
                             item?.phase == .generatingAppleAppAttestKey
@@ -3668,6 +3700,168 @@ extension AppAttestationCoordinatorTests {
             XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
             XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
             XCTAssertNil(simulatedAppAttestationServices.pending)
+        }
+    }
+
+    /// Checks a temporary acceptance-storage write/read failure does not
+    /// prevent the same coordinator from resending unchanged Salesforce data.
+    @MainActor
+    func test_givenTemporarySalesforceAcceptanceStorageFailure_whenSameCoordinatorPreparesParameter_thenRevalidatesAndResends() async throws {
+        try await assertSalesforceRegistrationAfterTemporaryStorageFailure()
+    }
+
+    /// Checks a saved Salesforce acceptance with temporarily unreadable
+    /// verification does not block later use after local completion succeeds.
+    @MainActor
+    func test_givenSavedSalesforceAcceptanceWithTemporaryReadFailure_whenLocalCompletionSucceeds_thenNextParameterCallRemainsUsable() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.afterRegister = {
+            simulatedAppAttestationServices.pendingRegistrationReadFailuresAfterSavingStep =
+                .salesforceAppAttestKeyAcceptanceSaved
+        }
+        defer { simulatedAppAttestationServices.afterRegister = nil }
+        let manager = UserAccountManager.shared
+        let wasEnabled = manager.appAttestationEnabled
+        manager.appAttestationEnabled = true
+        defer { manager.appAttestationEnabled = wasEnabled }
+
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+            XCTAssertNil(simulatedAppAttestationServices.pending)
+            XCTAssertNotNil(simulatedAppAttestationServices.registered)
+            let parameter = await AppAttestation.attestationIfEnabled(
+                for: credentials,
+                isOriginalRequestValid: { true }
+            )
+            XCTAssertNotNil(parameter)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
+        }
+    }
+
+    /// Checks revalidation does not authorize a changed saved Apple key,
+    /// challenge hash, attestation object or registration revision.
+    @MainActor
+    func test_givenChangedSavedSalesforceRegistrationAfterStorageFailure_whenSameCoordinatorRetries_thenPreservesIt() async throws {
+        let changes: [(inout PendingAppleAppAttestKeyRegistration) -> Void] = [
+            { $0.keyId = "different-synthetic-key" },
+            { $0.clientDataHash = Data(repeating: 8, count: 32) },
+            { $0.attestation = Data([9, 9, 9]) },
+            { $0.revision += 1 }
+        ]
+        for change in changes {
+            try await assertSalesforceRegistrationAfterTemporaryStorageFailure(
+                changingSavedRegistration: change
+            )
+        }
+    }
+
+    /// Checks a same-coordinator Salesforce resend after a temporary Keychain
+    /// write/read failure, or preservation when its saved data changes.
+    ///
+    /// - Parameter changingSavedRegistration: Optional saved-data change after
+    /// storage recovers; nil requires recovery with the original payload.
+    ///
+    /// This is intended for testing purposes only.
+    @MainActor
+    private func assertSalesforceRegistrationAfterTemporaryStorageFailure(
+        changingSavedRegistration: ((inout PendingAppleAppAttestKeyRegistration) -> Void)? = nil
+    ) async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.afterRegister = {
+            simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = true
+            simulatedAppAttestationServices.failPendingRegistrationReadAfterWriteFailure = true
+        }
+        defer { simulatedAppAttestationServices.afterRegister = nil }
+        let manager = UserAccountManager.shared
+        let wasEnabled = manager.appAttestationEnabled
+        manager.appAttestationEnabled = true
+        defer { manager.appAttestationEnabled = wasEnabled }
+
+        // Keep both calls inside the same task-local coordinator override.
+        // This controlled coordinator selection is intended for testing only.
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Expected the temporary acceptance-storage failure")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .retry)
+            }
+            let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            XCTAssertEqual(original.phase, .registeringAppAttestKeyWithSalesforce)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.pendingKeyRegistrationReadFailuresRemaining, 0)
+            XCTAssertNil(simulatedAppAttestationServices.registered)
+
+            simulatedAppAttestationServices.afterRegister = nil
+            simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = false
+            simulatedAppAttestationServices.failPendingRegistrationReadAfterWriteFailure = false
+            var restored = original
+            changingSavedRegistration?(&restored)
+            simulatedAppAttestationServices.pending = restored
+
+            let parameter = await AppAttestation.attestationIfEnabled(
+                for: credentials,
+                isOriginalRequestValid: { true }
+            )
+            if changingSavedRegistration != nil {
+                XCTAssertNil(parameter)
+                XCTAssertEqual(simulatedAppAttestationServices.pending, restored)
+                XCTAssertNil(simulatedAppAttestationServices.registered)
+                XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+                XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
+            } else {
+                XCTAssertNotNil(parameter)
+                XCTAssertNil(simulatedAppAttestationServices.pending)
+                XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, original.keyId)
+                XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 2)
+                XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
+                for input in simulatedAppAttestationServices.salesforceAppAttestKeyInputs {
+                    XCTAssertEqual(input.0, original.requestIdentifiers)
+                    XCTAssertEqual(input.1, original.keyId)
+                    XCTAssertEqual(input.2, original.attestation?.base64EncodedString())
+                }
+            }
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+        }
+    }
+
+    /// Checks temporary storage recovery cannot permit another Apple attestKey
+    /// call when its original result could not be saved.
+    @MainActor
+    func test_givenUnverifiedAppleAttestationAfterStorageFailure_whenSameCoordinatorRetries_thenPreservesUnknownAppleOutcome() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.afterApple = {
+            simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = true
+            simulatedAppAttestationServices.failPendingRegistrationReadAfterWriteFailure = true
+        }
+        defer { simulatedAppAttestationServices.afterApple = nil }
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Expected the Apple result storage failure")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .failed)
+            }
+            let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            XCTAssertEqual(original.phase, .requestingAppleAttestationObject)
+            simulatedAppAttestationServices.afterApple = nil
+            simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = false
+            simulatedAppAttestationServices.failPendingRegistrationReadAfterWriteFailure = false
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Storage recovery cannot authorize another unknown Apple call")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .failed)
+            }
+            XCTAssertEqual(simulatedAppAttestationServices.pending, original)
+            XCTAssertNil(simulatedAppAttestationServices.registered)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
         }
     }
 

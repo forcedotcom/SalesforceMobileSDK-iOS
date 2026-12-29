@@ -215,7 +215,7 @@ extension AppAttestationCoordinator {
                 stored.keyId == intent.keyId,
                 stored.clientDataHash == intent.clientDataHash
             else {
-                unverifiedKeyRegistrationAttemptIdentifier = intent.attemptId
+                unverifiedStartedAppAttestationRequest = intent
                 return
             }
 
@@ -246,14 +246,14 @@ extension AppAttestationCoordinator {
             try validateUnchangedSavedKeyRegistration(stored)
             try keychainServices.writePendingSalesforceKeyRegistration(unknown)
             guard try keychainServices.readPendingSalesforceKeyRegistration() == unknown else {
-                unverifiedKeyRegistrationAttemptIdentifier = intent.attemptId
+                unverifiedStartedAppAttestationRequest = intent
                 return
             }
         } catch {
-            // Remember this attempt as unverified in this coordinator if
-            // restoration fails; an unknown result does not permit repeating
-            // an Apple or Salesforce request.
-            unverifiedKeyRegistrationAttemptIdentifier = intent.attemptId
+            // Retain the exact started request when restoration cannot be
+            // verified. Only an unchanged Salesforce registration payload may
+            // be revalidated for resend; unknown Apple calls stay blocked.
+            unverifiedStartedAppAttestationRequest = intent
         }
     }
 

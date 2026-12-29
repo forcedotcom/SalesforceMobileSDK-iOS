@@ -56,13 +56,37 @@ extension AppAttestationCoordinator {
     ) async throws -> String {
         // Read the unfinished attempt before considering an accepted key.
         let retained = try keychainServices.readPendingSalesforceKeyRegistration()
-        if let unverifiedKeyRegistrationAttemptIdentifier,
+        if let unverifiedStartedAppAttestationRequest,
             (retained == nil
-                || retained?.attemptId == unverifiedKeyRegistrationAttemptIdentifier),
-            retained?.phase != .salesforceAppAttestKeyAcceptanceSaved
+                || retained?.attemptId == unverifiedStartedAppAttestationRequest.attemptId)
         {
-            throw AppAttestation.InternalAppAttestationError
-                .appAttestKeyRegistrationWithSalesforceCannotContinue
+            // Storage may have recovered after failing to save a Salesforce
+            // result. Revalidate the exact started request before resending;
+            // changed saved data and unknown Apple requests remain blocked.
+            guard let retained, retained.hasValidShape else {
+                throw AppAttestation.InternalAppAttestationError
+                    .appAttestKeyRegistrationWithSalesforceCannotContinue
+            }
+            let canResendUnchangedSalesforceRegistration =
+                retained.phase == .registeringAppAttestKeyWithSalesforce
+                && retained == unverifiedStartedAppAttestationRequest
+
+            // A verified later Salesforce acceptance also resolves the failed
+            // storage check. Match its original registration identifiers,
+            // Apple key and challenge hash before allowing local completion.
+            let hasMatchingSavedSalesforceAcceptance =
+                retained.phase == .salesforceAppAttestKeyAcceptanceSaved
+                && retained.requestIdentifiers == unverifiedStartedAppAttestationRequest.requestIdentifiers
+                && retained.keyId == unverifiedStartedAppAttestationRequest.keyId
+                && retained.clientDataHash == unverifiedStartedAppAttestationRequest.clientDataHash
+                && retained.revision > unverifiedStartedAppAttestationRequest.revision
+            guard canResendUnchangedSalesforceRegistration
+                || hasMatchingSavedSalesforceAcceptance
+            else {
+                throw AppAttestation.InternalAppAttestationError
+                    .appAttestKeyRegistrationWithSalesforceCannotContinue
+            }
+            self.unverifiedStartedAppAttestationRequest = nil
         }
         if let retained {
             guard retained.hasValidShape else {

@@ -552,10 +552,11 @@ actor AppAttestationCoordinator {
     /// progress. Intended for use by AppAttestationCoordinator only.
     var currentCallState: AppAttestationCallState?
 
-    /// Identifier of an attempt to register an Apple App Attest key with
-    /// Salesforce whose result could not be saved or restored reliably.
+    /// Started Apple or Salesforce request whose saved progress could not be
+    /// verified. Retains the original registration data for later comparison.
     /// Intended for use by AppAttestationCoordinator only.
-    var unverifiedKeyRegistrationAttemptIdentifier: UUID?
+    var unverifiedStartedAppAttestationRequest:
+        AppAttestation.PendingAppleAppAttestKeyRegistration?
 
 
     // MARK: - Call State Types

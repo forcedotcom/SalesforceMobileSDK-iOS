@@ -57,6 +57,10 @@ attestation object is regenerated for this resend, and no OAuth request is
 automatically repeated. Salesforce can still reject the request; no indefinite
 challenge lifetime is assumed.
 
+After a temporary Keychain failure, a later eligible call can resume once the
+original saved Salesforce registration data can be verified. Changed or
+unverifiable saved data remains preserved and cannot authorize a resend.
+
 An interruption while generating an Apple App Attest key or requesting an Apple
 attestation object can leave the Apple outcome unknown. These methods preserve
 the saved progress and return `failed` when no supported continuation exists.
