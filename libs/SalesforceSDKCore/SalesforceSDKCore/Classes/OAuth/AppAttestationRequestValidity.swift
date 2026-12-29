@@ -447,17 +447,9 @@ extension AppAttestation {
 /// and its credentials or an active authentication attempt. Contains no OAuth
 /// token and remains associated with the original account or attempt.
 struct AppAttestationCredentialIdentifiersAndValidity: Sendable {
-    /// Salesforce authentication host corresponding to
-    /// OAuthCredentials.domain, lowercased and without a URL scheme or path.
-    let domain: String
-
-    /// Salesforce OAuth client ID corresponding to OAuthCredentials.clientId
-    /// for the configured External Client App or legacy Connected App.
-    let consumerKey: String
-
-    /// Case-sensitive Mobile SDK credential-set identifier corresponding to
-    /// OAuthCredentials.identifier.
-    let credentialsIdentifier: String
+    /// Salesforce authentication host, OAuth client ID and Mobile SDK
+    /// credential-set identifier captured from the SDK credentials.
+    let credentialIdentifiers: AppAttestation.AppAttestationCredentialIdentifiers
 
     /// Validity check for the original Mobile SDK account and credentials or
     /// authentication attempt.

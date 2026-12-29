@@ -100,9 +100,7 @@ extension AppAttestation {
                 .invalidRequestIdentifiersOrUnrecognizedSDKCredentials
         }
         return AppAttestationCredentialIdentifiersAndValidity(
-            domain: credentialIdentifiers.domain,
-            consumerKey: credentialIdentifiers.consumerKey,
-            credentialsIdentifier: credentialIdentifiers.credentialsIdentifier,
+            credentialIdentifiers: credentialIdentifiers,
             requestValidity: requestValidity
         )
     }
@@ -119,11 +117,7 @@ extension AppAttestation {
         try Task.checkCancellation()
         guard
             validSalesforceAppAttestationCredentialIdentifiers(
-                .init(
-                    domain: credentialIdentifiersAndValidity.domain,
-                    consumerKey: credentialIdentifiersAndValidity.consumerKey,
-                    credentialsIdentifier: credentialIdentifiersAndValidity.credentialsIdentifier
-                )
+                credentialIdentifiersAndValidity.credentialIdentifiers
             )
         else {
             throw InternalAppAttestationRecoveryError

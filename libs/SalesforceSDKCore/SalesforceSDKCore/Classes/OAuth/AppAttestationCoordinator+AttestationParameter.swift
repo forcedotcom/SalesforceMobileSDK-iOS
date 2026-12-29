@@ -66,7 +66,7 @@ extension AppAttestationCoordinator {
         try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
 
         // Get a fresh Salesforce challenge for this assertion.
-        failedRequestStep = .requestingSalesforceChallenge
+        currentCallState?.requestStep = .requestingSalesforceChallenge
         let challenge = try await apiServices.requestSalesforceChallenge(requestIdentifiers)
         try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
         if let expectedSavedKeyAndRegistrationData {
@@ -83,7 +83,7 @@ extension AppAttestationCoordinator {
 
         // Ask Apple for an assertion using the accepted App Attest key and
         // challenge hash.
-        failedRequestStep = .generatingAppleAssertion
+        currentCallState?.requestStep = .generatingAppleAssertion
         let assertion: Data
         do {
             assertion = try await appleAppAttestServices.generateAppleAssertion(key, hash)

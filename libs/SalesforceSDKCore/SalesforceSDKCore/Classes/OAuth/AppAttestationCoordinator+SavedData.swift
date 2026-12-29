@@ -193,7 +193,7 @@ extension AppAttestationCoordinator {
     ) {
         // Match the failed write to this call's attempt to register an App
         // Attest key with Salesforce.
-        guard let intent = savedAppAttestationRequestStarted,
+        guard let intent = currentCallState?.savedAppAttestationRequestStarted,
             attempted?.attemptId == intent.attemptId
         else {
             return
@@ -335,7 +335,7 @@ extension AppAttestationCoordinator {
     /// together with any unfinished attempt to register an Apple App Attest
     /// key with Salesforce. Intended for use by AppAttestationCoordinator
     /// only.
-    struct SavedAppAttestationData: Equatable {
+    struct SavedAppAttestationData: Equatable, Sendable {
         /// Saved App Attest key identifier and optional details of Salesforce
         /// acceptance.
         var registered: AppAttestation.AttestationKeychainItem?

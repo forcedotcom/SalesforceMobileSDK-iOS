@@ -209,11 +209,12 @@ public class AppAttestation: NSObject {
         let sdkDeviceIdentifier = await appAttestationCoordinator.sdkDeviceIdentifier()
         let readCurrentSDKDeviceIdentifier =
             await appAttestationCoordinator.sdkDeviceIdentifierReader()
+        let credentialIdentifiers = credentialIdentifiersAndValidity.credentialIdentifiers
         let requestIdentifiers = AppAttestationRequestIdentifiers(
             attestationId: sdkDeviceIdentifier,
-            domain: credentialIdentifiersAndValidity.domain,
-            consumerKey: credentialIdentifiersAndValidity.consumerKey,
-            credentialsIdentifier: credentialIdentifiersAndValidity.credentialsIdentifier
+            domain: credentialIdentifiers.domain,
+            consumerKey: credentialIdentifiers.consumerKey,
+            credentialsIdentifier: credentialIdentifiers.credentialsIdentifier
         )
 
         // Prepare the parameter, then recheck the original request before

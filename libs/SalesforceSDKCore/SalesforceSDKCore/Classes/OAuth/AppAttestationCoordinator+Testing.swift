@@ -40,9 +40,9 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
     /// authentication host, OAuth client ID and SDK credential-set identifier,
     /// with their original account or authentication-attempt validity check.
     ///
-    /// - Returns: The supported saved App Attestation actions and their in-
-    /// process saved-data comparison identifiers. The action set is empty when
-    /// no supported action is available.
+    /// - Returns: The supported saved App Attestation actions and an in-
+    /// process comparison identifier for the inspected saved data. The action
+    /// set is empty when no supported action is available.
     ///
     /// This is intended for testing purposes only.
     func inspectSavedAppAttestationData(
@@ -51,7 +51,7 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         -> AppAttestation.AvailableSavedAppAttestationActions
     {
         try AppAttestation.validateCredentialIdentifiersAndRequest(credentialIdentifiersAndValidity)
-        guard !appAttestationCallInProgress else {
+        guard currentCallState == nil else {
             throw InternalAppAttestationRecoveryError.anotherAppAttestationCallInProgress
         }
         try validateAppAttestationEnabledAndDeviceSupport()
@@ -74,7 +74,7 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
     /// - Parameter credentialIdentifiersAndValidity: Captured Salesforce
     /// authentication host, OAuth client ID and SDK credential-set identifier,
     /// with their original account or authentication-attempt validity check.
-    /// - Parameter expectedSavedDataVersion: Comparison identifiers from the
+    /// - Parameter expectedSavedDataVersion: Comparison identifier from the
     /// preceding inspection of the accepted App Attest key and unfinished
     /// attempt to register a key with Salesforce.
     ///
@@ -86,12 +86,12 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
     func performSavedAppAttestationAction(
         _ operation: SavedAppAttestationAction,
         for credentialIdentifiersAndValidity: AppAttestationCredentialIdentifiersAndValidity,
-        expectedSavedDataVersion: AppAttestation.SavedAppAttestationDataVersion
+        expectedSavedDataVersion: UUID
     ) async throws
         -> SavedAppAttestationActionResult
     {
         try AppAttestation.validateCredentialIdentifiersAndRequest(credentialIdentifiersAndValidity)
-        guard !appAttestationCallInProgress else {
+        guard currentCallState == nil else {
             throw InternalAppAttestationRecoveryError.anotherAppAttestationCallInProgress
         }
         try validateAppAttestationEnabledAndDeviceSupport()
@@ -101,8 +101,8 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
             throw InternalAppAttestationRecoveryError
                 .originalRequestInvalidatedOrSavedAppAttestDataChanged
         }
-        appAttestationCallInProgress = true
-        defer { appAttestationCallInProgress = false }
+        currentCallState = .init()
+        defer { currentCallState = nil }
         let readSDKDeviceIdentifier = sdkServices.sdkDeviceIdentifier
         let isOriginalRequestValid: @MainActor () -> Bool = {
             credentialIdentifiersAndValidity.requestValidity.isOriginalRequestValid
@@ -220,32 +220,32 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
 
     // MARK: - Comparison and Action Helpers
 
-    /// Returns comparison values for saved App Attest key and Salesforce key-
-    /// registration data.
+    /// Returns the comparison identifier for saved Apple App Attest key and
+    /// unfinished Salesforce key-registration data.
     ///
     /// - Parameter savedKeyAndRegistrationData: Previously read details of the
     /// Apple App Attest key Salesforce accepted, together with any unfinished
     /// attempt to register a key with Salesforce.
     ///
-    /// - Returns: In-process comparison identifiers for the inspected App
-    /// Attest key and saved attempt to register a key with Salesforce.
-    /// Pending-attempt values are `nil` when no attempt exists.
+    /// - Returns: The in-process comparison identifier for the inspected saved
+    /// data. Repeated inspection returns the same identifier until the saved
+    /// data changes or the comparison is invalidated.
     ///
     /// This is intended for testing purposes only.
     private func revision(
         for savedKeyAndRegistrationData: SavedAppAttestationData
-    ) -> AppAttestation.SavedAppAttestationDataVersion {
-        if previouslyInspectedAppAttestationData != savedKeyAndRegistrationData {
-            acceptedKeyDataVersion = UUID()
-            pendingKeyRegistrationDataVersion = UUID()
-            previouslyInspectedAppAttestationData = savedKeyAndRegistrationData
+    ) -> UUID {
+        if let savedDataComparison,
+            savedDataComparison.savedKeyAndRegistrationData == savedKeyAndRegistrationData
+        {
+            return savedDataComparison.identifier
         }
-        return .init(
-            acceptedKeyDataVersion: acceptedKeyDataVersion,
-            pendingKeyRegistrationAttemptIdentifier: savedKeyAndRegistrationData.pending?.attemptId,
-            pendingKeyRegistrationDataVersion: savedKeyAndRegistrationData.pending == nil
-                ? nil : pendingKeyRegistrationDataVersion
+
+        let comparison = SavedAppAttestationDataComparison(
+            savedKeyAndRegistrationData: savedKeyAndRegistrationData
         )
+        savedDataComparison = comparison
+        return comparison.identifier
     }
 
     /// Returns the saved App Attestation actions available for the supplied
@@ -352,12 +352,11 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         return .unsupportedAppAttestationRecovery(.savedSalesforceAppAttestKeyAcceptanceMissing)
     }
 
-    /// Invalidates comparison values for saved App Attest key and Salesforce
-    /// key-registration data. Intended for use by AppAttestationCoordinator
-    /// only. This is intended for testing purposes only.
+    /// Invalidates the in-process comparison identifier for saved Apple App
+    /// Attest key and unfinished Salesforce key-registration data. Intended
+    /// for use by AppAttestationCoordinator only. This is intended for testing
+    /// purposes only.
     func invalidateSavedDataComparisons() {
-        acceptedKeyDataVersion = UUID()
-        pendingKeyRegistrationDataVersion = UUID()
-        previouslyInspectedAppAttestationData = nil
+        savedDataComparison = nil
     }
 }

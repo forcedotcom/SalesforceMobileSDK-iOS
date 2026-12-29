@@ -541,6 +541,108 @@ final class AppAttestationCoordinatorTests: XCTestCase {
         XCTAssertFalse(sdkServices.isAppAttestationEnabled())
     }
 
+    /// Checks that preparing Salesforce App Attestation data and saving its
+    /// progress do not create test-only comparison identifiers.
+    func test_givenNoSavedDataInspection_whenRegistrationCompletes_thenComparisonCacheStaysEmpty() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        let appAttestationCoordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        let comparisonBefore = await appAttestationCoordinator.savedDataComparison
+        XCTAssertNil(comparisonBefore)
+
+        _ = try await appAttestationCoordinator.attestationObject(for: requestIdentifiers())
+
+        let comparisonAfter = await appAttestationCoordinator.savedDataComparison
+        let callAfter = await appAttestationCoordinator.currentCallState
+        XCTAssertNil(comparisonAfter)
+        XCTAssertNil(callAfter)
+        XCTAssertGreaterThan(simulatedAppAttestationServices.pendingKeyRegistrationWrites, 0)
+        XCTAssertEqual(simulatedAppAttestationServices.acceptedKeyIdentifierWrites, 1)
+    }
+
+    /// Checks that writing even unchanged saved Apple App Attest data rejects
+    /// an earlier saved-action comparison identifier before provider calls.
+    func test_givenInspectedAcceptedKey_whenSameDataWritten_thenRejectsOldComparisonBeforeProviderCalls() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        let accepted = AppAttestation.AttestationKeychainItem(
+            attestationId: "synthetic-device",
+            keyId: "registered-synthetic-key"
+        )
+        simulatedAppAttestationServices.registered = accepted
+        let appAttestationCoordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        let credentialIdentifiersAndValidity = credentialIdentifiersAndValidity()
+        let first = try await appAttestationCoordinator.inspectSavedAppAttestationData(
+            for: credentialIdentifiersAndValidity
+        )
+        let repeated = try await appAttestationCoordinator.inspectSavedAppAttestationData(
+            for: credentialIdentifiersAndValidity
+        )
+        XCTAssertEqual(first.revision, repeated.revision)
+
+        try await appAttestationCoordinator.saveAcceptedAppAttestKeyIdentifier(accepted)
+        let invalidatedComparison = await appAttestationCoordinator.savedDataComparison
+        XCTAssertNil(invalidatedComparison)
+        let latest = try await appAttestationCoordinator.inspectSavedAppAttestationData(
+            for: credentialIdentifiersAndValidity
+        )
+        XCTAssertNotEqual(first.revision, latest.revision)
+        let callsBefore = simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts
+
+        do {
+            _ = try await appAttestationCoordinator.performSavedAppAttestationAction(
+                .generateSalesforceAttestationParameter,
+                for: credentialIdentifiersAndValidity,
+                expectedSavedDataVersion: first.revision
+            )
+            XCTFail("An earlier comparison cannot authorize the saved action")
+        } catch let error as InternalAppAttestationRecoveryError {
+            XCTAssertEqual(error, .originalRequestInvalidatedOrSavedAppAttestDataChanged)
+        }
+        XCTAssertEqual(
+            simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts,
+            callsBefore
+        )
+        let callAfter = await appAttestationCoordinator.currentCallState
+        XCTAssertNil(callAfter)
+    }
+
+    /// Checks that invalidating saved-data comparisons preserves the
+    /// remembered original-request validity check for a controlled saved
+    /// action.
+    func test_givenSavedActionCompleted_whenComparisonInvalidated_thenPreservesRememberedRequestValidity() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        let original = pending(.appleAttestationServerUnavailable)
+        simulatedAppAttestationServices.pending = original
+        let appAttestationCoordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        let credentialIdentifiersAndValidity = credentialIdentifiersAndValidity()
+        let inspected = try await appAttestationCoordinator.inspectSavedAppAttestationData(
+            for: credentialIdentifiersAndValidity
+        )
+
+        _ = try await appAttestationCoordinator.performSavedAppAttestationAction(
+            .retryAppleAttestationAndRegisterKeyWithSalesforce,
+            for: credentialIdentifiersAndValidity,
+            expectedSavedDataVersion: inspected.revision
+        )
+        let rememberedBefore = await appAttestationCoordinator.lastSavedAttemptValidity
+        XCTAssertEqual(rememberedBefore?.operation, original.attemptId)
+        XCTAssertEqual(
+            rememberedBefore?.validityIdentifier,
+            credentialIdentifiersAndValidity.requestValidity.validityIdentifier
+        )
+
+        let accepted = try XCTUnwrap(simulatedAppAttestationServices.registered)
+        try await appAttestationCoordinator.saveAcceptedAppAttestKeyIdentifier(accepted)
+        let rememberedAfter = await appAttestationCoordinator.lastSavedAttemptValidity
+        let comparisonAfter = await appAttestationCoordinator.savedDataComparison
+        let callAfter = await appAttestationCoordinator.currentCallState
+        XCTAssertEqual(rememberedAfter?.operation, rememberedBefore?.operation)
+        XCTAssertEqual(rememberedAfter?.validityIdentifier, rememberedBefore?.validityIdentifier)
+        XCTAssertNil(comparisonAfter)
+        XCTAssertNil(callAfter)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+    }
+
     func test_givenServicesWithOneOverride_whenAcceptedKeyRead_thenUsesOverride() throws {
         var requestedDeviceIdentifiers: [String] = []
         let keychainServices = AppAttestationKeychainServices(
@@ -1012,13 +1114,18 @@ final class AppAttestationCoordinatorTests: XCTestCase {
 final class SavedAppAttestationActionsAndRequestValidityTests: XCTestCase {
     private static func credentialIdentifiersAndValidity(_ requestValidity: AppAttestation.AppAttestationRequestValidity = .init())
         -> AppAttestationCredentialIdentifiersAndValidity {
-        .init(domain: "recovery.example.com", consumerKey: "synthetic-client",
-              credentialsIdentifier: "synthetic-owner", requestValidity: requestValidity)
+        .init(
+            credentialIdentifiers: .init(
+                domain: "recovery.example.com",
+                consumerKey: "synthetic-client",
+                credentialsIdentifier: "synthetic-owner"
+            ),
+            requestValidity: requestValidity
+        )
     }
 
     private actor SimulatedSavedAppAttestationActions: SavedAppAttestationActionHandling {
-        var revision = AppAttestation.SavedAppAttestationDataVersion(
-            acceptedKeyDataVersion: UUID(), pendingKeyRegistrationAttemptIdentifier: nil, pendingKeyRegistrationDataVersion: nil)
+        var revision = UUID()
 
         var savedDataInspections = 0
 
@@ -1052,8 +1159,7 @@ final class SavedAppAttestationActionsAndRequestValidityTests: XCTestCase {
             let availableSavedActions = AppAttestation.AvailableSavedAppAttestationActions(
                 revision: revision, availableActions: [.generateSalesforceAttestationParameter])
             if changeSavedDataAfterInspection {
-                revision = .init(acceptedKeyDataVersion: UUID(), pendingKeyRegistrationAttemptIdentifier: nil,
-                                 pendingKeyRegistrationDataVersion: nil)
+                revision = UUID()
             }
             if invalidateRequestAfterInspection { credentialIdentifiersAndValidity.requestValidity.invalidate() }
             if cancel { throw CancellationError() }
@@ -1062,7 +1168,7 @@ final class SavedAppAttestationActionsAndRequestValidityTests: XCTestCase {
 
         func performSavedAppAttestationAction(_ operation: SavedAppAttestationAction,
                      for credentialIdentifiersAndValidity: AppAttestationCredentialIdentifiersAndValidity,
-                     expectedSavedDataVersion: AppAttestation.SavedAppAttestationDataVersion) async throws
+                     expectedSavedDataVersion: UUID) async throws
             -> SavedAppAttestationActionResult {
             actionExecutionAttempts += 1
             guard expectedSavedDataVersion == revision else {
@@ -1191,7 +1297,7 @@ final class SavedAppAttestationActionsAndRequestValidityTests: XCTestCase {
         }
 
         func performSavedAppAttestationAction(_ operation: SavedAppAttestationAction, for credentialIdentifiersAndValidity: AppAttestationCredentialIdentifiersAndValidity,
-                     expectedSavedDataVersion: AppAttestation.SavedAppAttestationDataVersion) async throws -> SavedAppAttestationActionResult {
+                     expectedSavedDataVersion: UUID) async throws -> SavedAppAttestationActionResult {
             throw InternalAppAttestationRecoveryError.unsupportedAppAttestationRecovery(.savedSalesforceAppAttestationDataAccessUnavailable)
         }
     }
@@ -1213,8 +1319,13 @@ final class SavedAppAttestationActionsAndRequestValidityTests: XCTestCase {
         for domain in ["", "login.salesforce.com", "recovery.example.com/path",
                        "user@recovery.example.com", "recovery..example.com"] {
             let credentialIdentifiersAndValidity = AppAttestationCredentialIdentifiersAndValidity(
-                domain: domain, consumerKey: "synthetic-client",
-                credentialsIdentifier: "synthetic-owner", requestValidity: .init())
+                credentialIdentifiers: .init(
+                    domain: domain,
+                    consumerKey: "synthetic-client",
+                    credentialsIdentifier: "synthetic-owner"
+                ),
+                requestValidity: .init()
+            )
             do {
                 _ = try await AppAttestation.$savedAppAttestationActionsOverride.withValue(simulatedSavedAppAttestationActions) {
                     try await AppAttestation.performSavedAppAttestationAction(.generateSalesforceAttestationParameter, for: credentialIdentifiersAndValidity)
@@ -1455,8 +1566,14 @@ extension SavedAppAttestationActionsAndRequestValidityTests {
 extension AppAttestationCoordinatorTests {
     private func credentialIdentifiersAndValidity(_ requestValidity: AppAttestation.AppAttestationRequestValidity = .init())
         -> AppAttestationCredentialIdentifiersAndValidity {
-        .init(domain: "example.invalid", consumerKey: "synthetic-client",
-              credentialsIdentifier: "synthetic-account", requestValidity: requestValidity)
+        .init(
+            credentialIdentifiers: .init(
+                domain: "example.invalid",
+                consumerKey: "synthetic-client",
+                credentialsIdentifier: "synthetic-account"
+            ),
+            requestValidity: requestValidity
+        )
     }
 
     private func pending(_ phase: PendingAppleAppAttestKeyRegistration.SavedStep) -> PendingAppleAppAttestKeyRegistration {
@@ -1607,8 +1724,14 @@ extension AppAttestationCoordinatorTests {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
         simulatedAppAttestationServices.pending = pending(.appleAttestationServerUnavailable)
         let original = simulatedAppAttestationServices.pending
-        let other = AppAttestationCredentialIdentifiersAndValidity(domain: "example.invalid", consumerKey: "synthetic-client",
-            credentialsIdentifier: "other-synthetic-account", requestValidity: .init())
+        let other = AppAttestationCredentialIdentifiersAndValidity(
+            credentialIdentifiers: .init(
+                domain: "example.invalid",
+                consumerKey: "synthetic-client",
+                credentialsIdentifier: "other-synthetic-account"
+            ),
+            requestValidity: .init()
+        )
         do {
             _ = try await AppAttestation.$savedAppAttestationActionsOverride.withValue(simulatedAppAttestationServices.makeAppAttestationCoordinator()) {
                 try await AppAttestation.availableSavedAppAttestationActions(for: other)

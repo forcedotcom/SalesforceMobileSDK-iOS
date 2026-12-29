@@ -33,16 +33,16 @@ import Foundation
 /// supported saved App Attestation actions. This is intended for testing
 /// purposes only.
 protocol SavedAppAttestationActionHandling: Sendable {
-    /// Returns supported saved App Attestation actions and saved-data
-    /// comparison values.
+    /// Returns supported saved App Attestation actions and their saved-data
+    /// comparison identifier.
     ///
     /// - Parameter credentialIdentifiersAndValidity: Captured Salesforce
     /// authentication host, OAuth client ID and SDK credential-set identifier,
     /// with their original account or authentication-attempt validity check.
     ///
-    /// - Returns: The supported saved App Attestation actions and their in-
-    /// process saved-data comparison identifiers. The action set is empty when
-    /// no supported action is available.
+    /// - Returns: The supported saved App Attestation actions and an in-
+    /// process comparison identifier for the inspected saved data. The action
+    /// set is empty when no supported action is available.
     ///
     /// This is intended for testing purposes only.
     func inspectSavedAppAttestationData(
@@ -58,7 +58,7 @@ protocol SavedAppAttestationActionHandling: Sendable {
     /// - Parameter credentialIdentifiersAndValidity: Captured Salesforce
     /// authentication host, OAuth client ID and SDK credential-set identifier,
     /// with their original account or authentication-attempt validity check.
-    /// - Parameter expectedSavedDataVersion: Comparison identifiers from the
+    /// - Parameter expectedSavedDataVersion: Comparison identifier from the
     /// preceding inspection of the accepted App Attest key and unfinished
     /// attempt to register a key with Salesforce.
     ///
@@ -70,7 +70,7 @@ protocol SavedAppAttestationActionHandling: Sendable {
     func performSavedAppAttestationAction(
         _ operation: SavedAppAttestationAction,
         for credentialIdentifiersAndValidity: AppAttestationCredentialIdentifiersAndValidity,
-        expectedSavedDataVersion: AppAttestation.SavedAppAttestationDataVersion
+        expectedSavedDataVersion: UUID
     ) async throws
         -> SavedAppAttestationActionResult
 }
@@ -119,37 +119,16 @@ enum SavedAppAttestationActionResult: Equatable, Sendable {
     case salesforceAttestationParameter(String)
 }
 
-// MARK: - Saved-Data Comparison Values
+// MARK: - Saved-Action Availability
 
 extension AppAttestation {
-    /// Comparison values for saved App Attest key data and an unfinished
-    /// attempt to register an App Attest key with Salesforce. These are local
-    /// values, not Salesforce-issued versions. This is intended for testing
-    /// purposes only.
-    struct SavedAppAttestationDataVersion: Equatable, Sendable {
-        /// Comparison identifier for the saved App Attest key identifier and
-        /// Salesforce acceptance details. This is intended for testing
-        /// purposes only.
-        let acceptedKeyDataVersion: UUID
-
-        /// Identifier of an unfinished attempt to register an Apple App Attest
-        /// key with Salesforce, or nil when no attempt exists. This is
-        /// intended for testing purposes only.
-        let pendingKeyRegistrationAttemptIdentifier: UUID?
-
-        /// Comparison identifier for a saved attempt to register an Apple App
-        /// Attest key with Salesforce, or nil when none exists. This is
-        /// distinct from the saved revision counter. This is intended for
-        /// testing purposes only.
-        let pendingKeyRegistrationDataVersion: UUID?
-    }
-
     /// Supported saved App Attestation actions and their saved-data comparison
-    /// values. This is intended for testing purposes only.
+    /// identifier. This is intended for testing purposes only.
     struct AvailableSavedAppAttestationActions: Sendable {
-        /// Saved-data comparison values associated with these available App
-        /// Attestation actions. This is intended for testing purposes only.
-        let revision: SavedAppAttestationDataVersion
+        /// Comparison identifier for the saved Apple App Attest key and
+        /// unfinished Salesforce key-registration data for these actions. This
+        /// is intended for testing purposes only.
+        let revision: UUID
 
         /// Supported actions for the inspected App Attest key and saved
         /// Salesforce key-registration attempt. This is intended for testing

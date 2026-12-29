@@ -94,12 +94,11 @@ actor AppAttestationCoordinator {
         // Keep the App Attestation Coordinator busy until Salesforce
         // attestation-parameter preparation finishes, including
         // Apple/Salesforce waits.
-        guard !appAttestationCallInProgress else {
+        guard currentCallState == nil else {
             throw AppAttestation.InternalAppAttestationError.anotherAppAttestationCallInProgress
         }
-        appAttestationCallInProgress = true
-        defer { appAttestationCallInProgress = false }
-        beginAppAttestationRequestTracking()
+        currentCallState = .init()
+        defer { currentCallState = nil }
 
         // Use an accepted key or complete supported saved steps to register it
         // with Salesforce.
@@ -143,9 +142,8 @@ actor AppAttestationCoordinator {
 
         // Keep the shared App Attestation Coordinator busy while registering
         // this Apple App Attest key with Salesforce.
-        appAttestationCallInProgress = true
-        defer { appAttestationCallInProgress = false }
-        beginAppAttestationRequestTracking()
+        currentCallState = .init()
+        defer { currentCallState = nil }
         let readSDKDeviceIdentifier = sdkServices.sdkDeviceIdentifier
         let isOriginalRequestValid: @MainActor () -> Bool = {
             credentialIdentifiersAndValidity.requestValidity.isOriginalRequestValid
@@ -230,9 +228,8 @@ actor AppAttestationCoordinator {
 
         // Keep the App Attestation Coordinator busy while generating the Apple
         // assertion for this Salesforce attestation parameter.
-        appAttestationCallInProgress = true
-        defer { appAttestationCallInProgress = false }
-        beginAppAttestationRequestTracking()
+        currentCallState = .init()
+        defer { currentCallState = nil }
         let readSDKDeviceIdentifier = sdkServices.sdkDeviceIdentifier
         let isOriginalRequestValid: @MainActor () -> Bool = {
             credentialIdentifiersAndValidity.requestValidity.isOriginalRequestValid
@@ -272,12 +269,12 @@ actor AppAttestationCoordinator {
             else {
                 throw AppAttestationOperationError.failed
             }
-            if failedRequestStep == .requestingSalesforceChallenge
+            if currentCallState?.requestStep == .requestingSalesforceChallenge
                 && Self.isTemporarySalesforceChallengeFailure(error)
             {
                 throw AppAttestationOperationError.retry
             }
-            if failedRequestStep == .generatingAppleAssertion
+            if currentCallState?.requestStep == .generatingAppleAssertion
                 && (error as? DCError)?.code == .serverUnavailable
             {
                 throw AppAttestationOperationError.retry
@@ -349,7 +346,7 @@ actor AppAttestationCoordinator {
 
         // Check coordinator availability and the original Mobile SDK device
         // ID.
-        guard !appAttestationCallInProgress else {
+        guard currentCallState == nil else {
             throw AppAttestationOperationError.retry
         }
         let requestIdentifiers = try salesforceRequestIdentifiers(credentialIdentifiersAndValidity)
@@ -395,11 +392,12 @@ actor AppAttestationCoordinator {
             throw InternalAppAttestationRecoveryError
                 .invalidRequestIdentifiersOrUnrecognizedSDKCredentials
         }
+        let credentialIdentifiers = credentialIdentifiersAndValidity.credentialIdentifiers
         return .init(
             attestationId: sdkDeviceIdentifier,
-            domain: credentialIdentifiersAndValidity.domain,
-            consumerKey: credentialIdentifiersAndValidity.consumerKey,
-            credentialsIdentifier: credentialIdentifiersAndValidity.credentialsIdentifier
+            domain: credentialIdentifiers.domain,
+            consumerKey: credentialIdentifiers.consumerKey,
+            credentialsIdentifier: credentialIdentifiers.credentialsIdentifier
         )
     }
 
@@ -513,16 +511,6 @@ actor AppAttestationCoordinator {
 
     // MARK: - Shared Helpers
 
-    /// Initializes request-step tracking for a new Salesforce App Attestation
-    /// call.
-    private func beginAppAttestationRequestTracking() {
-        failedRequestStep = nil
-        activeKeyRegistrationAttemptIdentifier = nil
-        keyRegistrationAttemptIdentifierCreatedByCurrentCall = nil
-        appleAttestationServerUnavailableConfirmed = false
-        savedAppAttestationRequestStarted = nil
-    }
-
     /// Returns the SHA-256 hash of the UTF-8 Salesforce challenge.
     ///
     /// - Parameter challenge: Salesforce challenge text whose UTF-8
@@ -560,37 +548,9 @@ actor AppAttestationCoordinator {
     /// functions. Intended for use by AppAttestationCoordinator only.
     let sdkServices: AppAttestationSDKServices
 
-    /// Indicates whether an App Attestation call is in progress. Intended for
-    /// use by AppAttestationCoordinator only.
-    var appAttestationCallInProgress = false
-
-    /// Apple or Salesforce request step attempted by an App Attestation call.
-    /// Intended for use by AppAttestationCoordinator only.
-    enum AppAttestationRequestStep { case generatingAppleAppAttestKey, requestingSalesforceChallenge, requestingAppleAttestationObject, generatingAppleAssertion, requestingSalesforceAppAttestKeyAcceptance }
-
-    /// Most recently attempted key-generation, challenge, Apple
-    /// attestation/assertion or Salesforce acceptance step; nil before any
-    /// such request. Intended for use by AppAttestationCoordinator only.
-    var failedRequestStep: AppAttestationRequestStep?
-
-    /// Identifier of the unfinished attempt to register an Apple App Attest
-    /// key with Salesforce associated with this call. Intended for use by
-    /// AppAttestationCoordinator only.
-    var activeKeyRegistrationAttemptIdentifier: UUID?
-
-    /// Identifier of the attempt to register an Apple App Attest key with
-    /// Salesforce created by the current call, or nil if this call has created
-    /// none. Intended for use by AppAttestationCoordinator only.
-    var keyRegistrationAttemptIdentifierCreatedByCurrentCall: UUID?
-
-    /// Indicates whether Apple attestKey returned serverUnavailable for this
-    /// call. Intended for use by AppAttestationCoordinator only.
-    var appleAttestationServerUnavailableConfirmed = false
-
-    /// Last verified saved step marking an Apple attestKey or Salesforce
-    /// registerkey request as started, retained until its confirmed result is
-    /// saved. Intended for use by AppAttestationCoordinator only.
-    var savedAppAttestationRequestStarted: AppAttestation.PendingAppleAppAttestKeyRegistration?
+    /// State of the current App Attestation call, or nil when no call is in
+    /// progress. Intended for use by AppAttestationCoordinator only.
+    var currentCallState: AppAttestationCallState?
 
     /// Identifier of an attempt to register an Apple App Attest key with
     /// Salesforce whose result could not be saved or restored reliably.
@@ -598,27 +558,81 @@ actor AppAttestationCoordinator {
     var unverifiedKeyRegistrationAttemptIdentifier: UUID?
 
 
+    // MARK: - Call State Types
+
+    /// Apple or Salesforce request step attempted by an App Attestation call.
+    /// Intended for use by AppAttestationCoordinator only.
+    enum AppAttestationRequestStep: Sendable { case generatingAppleAppAttestKey, requestingSalesforceChallenge, requestingAppleAttestationObject, generatingAppleAssertion, requestingSalesforceAppAttestKeyAcceptance }
+
+    /// Progress of one call to prepare Salesforce App Attestation data.
+    /// Intended for use by AppAttestationCoordinator only.
+    struct AppAttestationCallState: Sendable {
+        /// Most recent Apple App Attest or Salesforce request step attempted
+        /// by this call, or nil before any such request.
+        var requestStep: AppAttestationRequestStep?
+
+        /// Attempt to register an Apple App Attest key with Salesforce
+        /// selected by this call, or nil before an attempt is selected.
+        var keyRegistrationAttempt: AppAttestationKeyRegistrationAttempt?
+
+        /// Indicates whether Apple attestKey returned serverUnavailable during
+        /// this call.
+        var appleAttestationServerUnavailableConfirmed = false
+
+        /// Last verified saved step marking an Apple attestKey or Salesforce
+        /// key-registration request as started, until its result is saved.
+        var savedAppAttestationRequestStarted: AppAttestation.PendingAppleAppAttestKeyRegistration?
+    }
+
+    /// An attempt to register an Apple App Attest key with Salesforce and
+    /// whether this call created it or continued saved work. Intended for use
+    /// by AppAttestationCoordinator only.
+    enum AppAttestationKeyRegistrationAttempt: Sendable {
+        /// This call created the attempt before any Apple request.
+        case createdByCurrentCall(UUID)
+
+        /// An earlier call created the saved attempt.
+        case continuedFromSavedData(UUID)
+
+        /// Identifier of the selected attempt to register an Apple App Attest
+        /// key with Salesforce; distinct from the Apple key identifier.
+        var identifier: UUID {
+            switch self {
+            case .createdByCurrentCall(let identifier),
+                .continuedFromSavedData(let identifier):
+                return identifier
+            }
+        }
+    }
+
     // MARK: - Testing State
 
-    /// Comparison identifier for the observed saved App Attest key accepted by
-    /// Salesforce. Intended for use by AppAttestationCoordinator only. This is
-    /// intended for testing purposes only.
-    var acceptedKeyDataVersion = UUID()
-
-    /// Comparison identifier for the observed saved attempt to register an
-    /// Apple App Attest key with Salesforce. Intended for use by
+    /// Most recently inspected saved Apple App Attest key and unfinished
+    /// Salesforce key-registration attempt, with their comparison identifier.
+    /// Nil until inspected or after invalidation. Intended for use by
     /// AppAttestationCoordinator only. This is intended for testing purposes
     /// only.
-    var pendingKeyRegistrationDataVersion = UUID()
-
-    /// Previously inspected saved App Attest key and unfinished Salesforce
-    /// key-registration attempt. Intended for use by AppAttestationCoordinator
-    /// only. This is intended for testing purposes only.
-    var previouslyInspectedAppAttestationData: SavedAppAttestationData?
+    var savedDataComparison: SavedAppAttestationDataComparison?
 
     /// Identifiers for the saved attempt to register an Apple App Attest key
     /// with Salesforce and the original-request validity check associated with
     /// a controlled test. Intended for use by AppAttestationCoordinator only.
     /// This is intended for testing purposes only.
     var lastSavedAttemptValidity: (operation: UUID, validityIdentifier: UUID)?
+
+    /// Saved Apple App Attest key and unfinished Salesforce key-registration
+    /// data associated with one comparison identifier. Intended for use by
+    /// AppAttestationCoordinator only. This is intended for testing purposes
+    /// only.
+    struct SavedAppAttestationDataComparison: Sendable {
+        /// Apple App Attest key Salesforce accepted and any unfinished attempt
+        /// to register a key with Salesforce. This is intended for testing
+        /// purposes only.
+        let savedKeyAndRegistrationData: SavedAppAttestationData
+
+        /// Comparison identifier for this inspected saved data; not a
+        /// Salesforce-issued version. This is intended for testing purposes
+        /// only.
+        let identifier = UUID()
+    }
 }

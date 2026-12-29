@@ -74,8 +74,12 @@ extension AppAttestationCoordinator {
                 throw AppAttestation.InternalAppAttestationError
                     .savedAppAttestDataDoesNotMatchRequest
             }
-            if retained.requestIdentifiers == requestIdentifiers {
-                activeKeyRegistrationAttemptIdentifier = retained.attemptId
+            // Keep the attempt's origin when local completion reads the same
+            // saved attempt again.
+            if retained.requestIdentifiers == requestIdentifiers,
+                currentCallState?.keyRegistrationAttempt?.identifier != retained.attemptId
+            {
+                currentCallState?.keyRegistrationAttempt = .continuedFromSavedData(retained.attemptId)
             }
         }
 
@@ -141,12 +145,11 @@ extension AppAttestationCoordinator {
                 clientDataHash: nil,
                 phase: .generatingAppleAppAttestKey
             )
-            activeKeyRegistrationAttemptIdentifier = pending.attemptId
-            keyRegistrationAttemptIdentifierCreatedByCurrentCall = pending.attemptId
+            currentCallState?.keyRegistrationAttempt = .createdByCurrentCall(pending.attemptId)
             try whileRequestIsValid(requestValidity) {
                 try savePendingSalesforceKeyRegistration(pending)
             }
-            failedRequestStep = .generatingAppleAppAttestKey
+            currentCallState?.requestStep = .generatingAppleAppAttestKey
             let key = try await appleAppAttestServices.generateAppleAppAttestKey()
             try validateUnchangedSavedKeyRegistration(pending)
             guard !key.isEmpty else {
@@ -168,7 +171,7 @@ extension AppAttestationCoordinator {
                 pending,
                 isOriginalRequestValid: isOriginalRequestValid
             )
-            failedRequestStep = .requestingSalesforceChallenge
+            currentCallState?.requestStep = .requestingSalesforceChallenge
             let challenge = try await apiServices.requestSalesforceChallenge(requestIdentifiers)
             try await validateOriginalAppAttestationRequest(
                 pending,
@@ -239,8 +242,8 @@ extension AppAttestationCoordinator {
             }
             let attestation: Data
             do {
-                failedRequestStep = .requestingAppleAttestationObject
-                savedAppAttestationRequestStarted = pending
+                currentCallState?.requestStep = .requestingAppleAttestationObject
+                currentCallState?.savedAppAttestationRequestStarted = pending
                 attestation = try await appleAppAttestServices.requestAppleAttestationObject(key, hash)
             } catch {
                 try AppAttestation.preserveCancellation(error)
@@ -248,16 +251,16 @@ extension AppAttestationCoordinator {
                 // attestKey call with these exact inputs. Unknown outcomes
                 // remain interrupted, including process termination.
                 if let dcError = error as? DCError, dcError.code == .serverUnavailable {
-                    appleAttestationServerUnavailableConfirmed = true
+                    currentCallState?.appleAttestationServerUnavailableConfirmed = true
                     try validateUnchangedSavedKeyRegistration(pending)
                     try pending.advance(to: .appleAttestationServerUnavailable)
                     try savePendingSalesforceKeyRegistration(pending)
-                    savedAppAttestationRequestStarted = nil
+                    currentCallState?.savedAppAttestationRequestStarted = nil
                 } else if let dcError = error as? DCError, dcError.code == .invalidKey {
                     try validateUnchangedSavedKeyRegistration(pending)
                     try pending.advance(to: .appleAppAttestKeyRejected)
                     try savePendingSalesforceKeyRegistration(pending)
-                    savedAppAttestationRequestStarted = nil
+                    currentCallState?.savedAppAttestationRequestStarted = nil
                 }
                 try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
                 throw error
@@ -273,7 +276,7 @@ extension AppAttestationCoordinator {
             pending.attestation = attestation
             try pending.advance(to: .appleAttestationObjectSaved)
             try savePendingSalesforceKeyRegistration(pending)
-            savedAppAttestationRequestStarted = nil
+            currentCallState?.savedAppAttestationRequestStarted = nil
         case .appleAttestationObjectSaved, .salesforceAppAttestKeyAcceptanceSaved:
             break
         case .requestingAppleAttestationObject, .registeringAppAttestKeyWithSalesforce,
@@ -298,8 +301,8 @@ extension AppAttestationCoordinator {
             try whileRequestIsValid(requestValidity) {
                 try savePendingSalesforceKeyRegistration(pending)
             }
-            failedRequestStep = .requestingSalesforceAppAttestKeyAcceptance
-            savedAppAttestationRequestStarted = pending
+            currentCallState?.requestStep = .requestingSalesforceAppAttestKeyAcceptance
+            currentCallState?.savedAppAttestationRequestStarted = pending
             do {
                 try await apiServices.registerAppAttestKeyWithSalesforce(
                     requestIdentifiers,
@@ -312,7 +315,7 @@ extension AppAttestationCoordinator {
                     try validateUnchangedSavedKeyRegistration(pending)
                     try pending.advance(to: .appAttestKeyRequestToSalesforceInvalid)
                     try savePendingSalesforceKeyRegistration(pending)
-                    savedAppAttestationRequestStarted = nil
+                    currentCallState?.savedAppAttestationRequestStarted = nil
                 }
                 // An HTTP rejection does not establish that repeating this
                 // request to register the App Attest key with Salesforce, or
@@ -325,7 +328,7 @@ extension AppAttestationCoordinator {
             // attestation object is no longer needed.
             pending.attestation = nil
             try savePendingSalesforceKeyRegistration(pending)
-            savedAppAttestationRequestStarted = nil
+            currentCallState?.savedAppAttestationRequestStarted = nil
         }
 
         try await validateOriginalAppAttestationRequest(
@@ -413,7 +416,7 @@ extension AppAttestationCoordinator {
         ),
             let pending = savedKeyAndRegistrationData.pending,
             pending.requestIdentifiers == requestIdentifiers,
-            pending.attemptId == activeKeyRegistrationAttemptIdentifier,
+            pending.attemptId == currentCallState?.keyRegistrationAttempt?.identifier,
             pending.phase == .salesforceAppAttestKeyAcceptanceSaved
         {
             do {
@@ -456,15 +459,16 @@ extension AppAttestationCoordinator {
         for requestIdentifiers: AppAttestation.AppAttestationRequestIdentifiers,
         requestValidity: AppAttestation.AppAttestationRequestValidity
     ) throws {
-        if Self.isKeychainOperationFailure(error), failedRequestStep == nil {
+        if Self.isKeychainOperationFailure(error), currentCallState?.requestStep == nil {
             // This call has not started an Apple or Salesforce request.
             // Remove only its own verified initial data; never remove a
             // restored attempt whose Apple key-generation outcome is
             // unknown.
             if let pending = savedKeyAndRegistrationData.pending,
                 pending.requestIdentifiers == requestIdentifiers,
-                pending.attemptId == activeKeyRegistrationAttemptIdentifier,
-                pending.attemptId == keyRegistrationAttemptIdentifierCreatedByCurrentCall,
+                case .createdByCurrentCall(let createdAttemptIdentifier)? =
+                    currentCallState?.keyRegistrationAttempt,
+                pending.attemptId == createdAttemptIdentifier,
                 pending.phase == .generatingAppleAppAttestKey
             {
                 do {
@@ -512,7 +516,7 @@ extension AppAttestationCoordinator {
     ) -> AppAttestationOperationError {
         guard let pending = savedKeyAndRegistrationData.pending,
             pending.requestIdentifiers == requestIdentifiers,
-            pending.attemptId == activeKeyRegistrationAttemptIdentifier
+            pending.attemptId == currentCallState?.keyRegistrationAttempt?.identifier
         else {
             return AppAttestationOperationError.failed
         }
@@ -527,21 +531,21 @@ extension AppAttestationCoordinator {
             }
         case .appleAppAttestKeyAndSalesforceChallengeHashSaved:
             if Self.isKeychainOperationFailure(error),
-                failedRequestStep != .requestingAppleAttestationObject,
-                failedRequestStep != .requestingSalesforceAppAttestKeyAcceptance
+                currentCallState?.requestStep != .requestingAppleAttestationObject,
+                currentCallState?.requestStep != .requestingSalesforceAppAttestKeyAcceptance
             {
                 return AppAttestationOperationError.retry
             }
         case .appleAttestationObjectSaved:
             if Self.isKeychainOperationFailure(error),
-                failedRequestStep != .requestingSalesforceAppAttestKeyAcceptance
+                currentCallState?.requestStep != .requestingSalesforceAppAttestKeyAcceptance
             {
                 return AppAttestationOperationError.retry
             }
         case .appleAttestationServerUnavailable:
             if (Self.isKeychainOperationFailure(error)
-                && failedRequestStep != .requestingAppleAttestationObject)
-                || appleAttestationServerUnavailableConfirmed
+                && currentCallState?.requestStep != .requestingAppleAttestationObject)
+                || currentCallState?.appleAttestationServerUnavailableConfirmed == true
             {
                 return AppAttestationOperationError.retry
             }
