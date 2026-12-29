@@ -1041,6 +1041,48 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(patch.fields["Name"] as? String, "rewritten")
     }
 
+    func test_givenFirstLookupEntryRemovedWhileWholeLookupFails_whenReplayed_thenNothingChargedAndReplayRestartsAtTheBatchStartAndFinishes() throws {
+        try seedUpdates(["acc1", "acc2", "acc3"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+        var fired = false
+        RecordingQueueTarget.onComposite = { [self] calls in
+            if !fired, calls.contains(where: { $0.method == "RETRIEVE" }) {
+                fired = true
+                try? removeQueueRow(for: "acc1")
+            }
+        }
+        RecordingQueueTarget.compositeOutcome = { calls, subs in
+            // only the first lookup request fails as a whole
+            calls.contains(where: { $0.method == "RETRIEVE" }) && RecordingQueueTarget.composites.count == 1 ? .whole(self.restError(503)) : .subs(subs)
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C3", "C2", "C2"], "failed lookup, lookup of the remaining entries, then their writes")
+        XCTAssertEqual(composite(1), ["RETRIEVE Account/acc2", "RETRIEVE Account/acc3"])
+        XCTAssertEqual(composite(2), ["PATCH Account/acc2", "PATCH Account/acc3"])
+        XCTAssertTrue(try queueEntries().isEmpty, "nothing was parked and nothing is left")
+    }
+
+    func test_givenLaterMemberTouchedByTheWriteOfAnEarlierOne_whenReplayed_thenItIsSentAndCompletedWithoutALookupAfterTheWrites() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        // The lookups see the old date of both; once acc1 is written the server reports a newer date for acc2 (an automation
+        // of the write of acc1 touched it)
+        RecordingQueueTarget.retrieveResponder = { call in
+            let touched = RecordingQueueTarget.calls.contains { $0.method == "PATCH" && $0.objectId == "acc1" }
+            return .success(["LastModifiedDate": call.objectId == "acc2" && touched ? self.newer : self.older])
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "C2"])
+        XCTAssertEqual(composite(1), ["PATCH Account/acc1", "PATCH Account/acc2"], "acc2 is sent in the same batch")
+        XCTAssertEqual(RecordingQueueTarget.composites.filter { $0.contains { $0.method == "RETRIEVE" } }.count, 1, "one lookup request, none after the writes")
+        XCTAssertTrue(try queueEntries().isEmpty, "acc2 is completed, not parked")
+    }
+
     func test_givenEntryRewrittenWhileWholeLookupFails_whenReplayed_thenAttemptNotCountedAndEntryStillPendingAfterRestart() throws {
         try seedUpdates(["acc1", "acc2"], modified: older)
         var fired = false
