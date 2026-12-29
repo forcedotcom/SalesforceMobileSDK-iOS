@@ -31,22 +31,6 @@ import SalesforceSDKCore
 public typealias OnSendCompleteCallback =  ([String: RecordResponse]) -> ()
 public typealias OnFailCallback = (Error) -> ()
 
-/// A composite request whose body sets `collateSubrequests` to `false`. It has no stored property: an instance of the core class
-/// is turned into one (see `CompositeRequestHelper.compositeRequest`).
-final class NonCollatingCompositeRequest: CompositeRequest {
-    override func prepare(forSend user: UserAccount) -> URLRequest? {
-        guard let prepared = super.prepare(forSend: user) else { return nil }
-        guard var body = value(forKey: "requestBodyAsDictionary") as? [String: Any],
-              let urlRequest = value(forKey: "request") as? NSMutableURLRequest else { return prepared }
-        body["collateSubrequests"] = false
-        guard let data = try? JSONSerialization.data(withJSONObject: body) else { return prepared }
-        setValue(body, forKey: "requestBodyAsDictionary")
-        urlRequest.httpBodyStream = InputStream(data: data)
-        urlRequest.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
-        return urlRequest as URLRequest
-    }
-}
-
 /// A sub-response of a composite request as the server sent it: status and body are kept as they are.
 struct CompositeSubResult {
     let referenceId: String
@@ -78,11 +62,11 @@ public class CompositeRequestHelper:NSObject {
     /// the sub-requests of a request that collates in any order or in parallel, and the order of a batch of queue entries
     /// relies on the order listed, so the body states it explicitly instead of relying on the default of the API version.
     static func compositeRequest(allOrNone: Bool, restRequests: [RestRequest], refIds: [String]) -> RestRequest {
-        let request = RestClient.shared.compositeRequest(restRequests, refIds: refIds, allOrNone: allOrNone, apiVersion: nil)
-        // The core request builds its body when it is prepared, and has no setting for this key: the same instance is given a
-        // subclass without state that adds it, which is a layout-compatible change of class.
-        object_setClass(request, NonCollatingCompositeRequest.self)
-        return request
+        let builder = CompositeRequestBuilder().setAllOrNone(allOrNone).setCollateSubrequests(false)
+        for (restRequest, refId) in zip(restRequests, refIds) {
+            builder.add(restRequest, referenceId: refId)
+        }
+        return builder.buildCompositeRequest(RestClient.shared.apiVersion)
     }
 
     /// Sends REST requests (any method) as one composite request and keeps each sub-response as it came (status and body).
