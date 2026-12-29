@@ -27,6 +27,23 @@ The account-less host/client-ID API stores no credential identifier. These three
 values are distinct from the Mobile SDK device identifier, Apple App Attest key
 identifier and UUID for an attempt to register that key with Salesforce.
 
+## Account changes and interrupted key registration
+
+Logout and cancellation end the original SDK request without deleting its saved
+Apple App Attest inputs. A new login has a new Mobile SDK credential identifier,
+even when it uses the same Salesforce authentication host and OAuth client ID.
+It cannot adopt, resume or remove the earlier credential-bound attempt. The
+explicit methods return `failed` and preserve that attempt when it prevents the
+new request from proceeding. Signing in again is not a repair for this state.
+
+An interruption while generating an Apple App Attest key, requesting an Apple
+attestation object or registering that key with Salesforce can leave the remote
+outcome unknown. These methods preserve the saved progress and return `failed`
+when no supported reconciliation exists. They offer no reset or replacement-key
+action. This differs from Apple's confirmed `serverUnavailable` result: a later
+eligible call with the original request identifiers can reuse its exact saved
+key identifier and challenge hash.
+
 ## Registering an App Attest key with Salesforce and generating assertions
 
 `AppAttestation.registerAppAttestKeyWithSalesforce(for:)` registers an Apple App Attest key with
