@@ -65,7 +65,14 @@ public class QueueSyncUpTask: SFSyncTask {
     static var createRereadFault: (() -> Error?)?
     /// Test seam: called when a batch is about to be dispatched (after its lookups)
     static var beforeBatchDispatch: (() -> Void)?
+    /// Test seam: called with the entry whose lookup outcome (conflict park, gone DELETE, record-level error) is about to be saved,
+    /// after it was found unchanged and before the transaction that saves the outcome.
+    static var beforeLookupOutcomeSaved: ((QueueEntry) -> Void)?
     private let queueSync: SyncState
+    /// While a lookup outcome is saved (see `saveLookupOutcome`): the entry that the outcome was decided for, and whether the saving
+    /// transaction found the row rewritten (nothing was written then)
+    private var lookupOutcomeExpected: QueueEntry?
+    private var lookupOutcomeRewritten = false
     private var queueTarget: QueueSyncUpTarget?
     private var entryIds: [NSNumber] = []
     /// `(soupName, localId) -> serverId` of the records created during this run.
@@ -716,19 +723,31 @@ public class QueueSyncUpTask: SFSyncTask {
                         if live.kind == .delete && remote.isDeleted {
                             // Already deleted on the server: the delete is done, nothing to send
                             dropped.insert(entry.entryId)
-                            if !handle(complete(live, response: nil), entry: live) { return }
+                            guard let proceed = saveLookupOutcome(for: live, { handle(complete(live, response: nil), entry: live) }) else {
+                                conflictDecided = decidedBefore
+                                return replay(from: batch.start)
+                            }
+                            if !proceed { return }
                         }
                     } else {
                         dropped.insert(entry.entryId)
                         let message = remote.isDeleted ? "Server record was deleted" : "Server record changed since the last sync down"
-                        if !permanentFailure(live, error: QueueSyncUpTarget.recordError(message), forcePark: true) { return }
+                        guard let proceed = saveLookupOutcome(for: live, { permanentFailure(live, error: QueueSyncUpTarget.recordError(message), forcePark: true) }) else {
+                            conflictDecided = decidedBefore
+                            return replay(from: batch.start)
+                        }
+                        if !proceed { return }
                     }
                 } else if let failure {
                     if QueueSyncUpTarget.isTransportError(failure) {
                         return transportFailure(live, error: failure, message: "Conflict check failed for queue entry \(live.sequence)")
                     }
                     dropped.insert(entry.entryId)
-                    if !permanentFailure(live, error: failure) { return }
+                    guard let proceed = saveLookupOutcome(for: live, { permanentFailure(live, error: failure) }) else {
+                        conflictDecided = decidedBefore
+                        return replay(from: batch.start)
+                    }
+                    if !proceed { return }
                 }
             } catch {
                 return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)
@@ -739,6 +758,29 @@ public class QueueSyncUpTask: SFSyncTask {
             return (member.index, member.entry)
         }
         dispatchBatch(batch, members: survivors, decidedBefore: decidedBefore, target: target)
+    }
+
+    /// Saves the terminal outcome of the conflict check of `entry` (a conflict park, a DELETE completed locally, a record-level error).
+    /// The saving transaction compares the row with `entry` (`sameEntry`) after it reads it: a row that was rewritten since the
+    /// outcome was decided is left as it is, and nil is returned (the caller builds and checks the batch again). A row that was
+    /// removed is not an error: nothing is written and `save`'s own answer is returned (the entry is dropped by the caller).
+    private func saveLookupOutcome(for entry: QueueEntry, _ save: () -> Bool) -> Bool? {
+        QueueSyncUpTask.beforeLookupOutcomeSaved?(entry)
+        lookupOutcomeExpected = entry
+        lookupOutcomeRewritten = false
+        defer { lookupOutcomeExpected = nil; lookupOutcomeRewritten = false }
+        let proceed = save()
+        return lookupOutcomeRewritten ? nil : proceed
+    }
+
+    /// Whether the row read in a saving transaction is no longer the entry that a lookup outcome was decided for (see `saveLookupOutcome`)
+    private func rewrittenSinceLookup(_ raw: [String: Any]) -> Bool {
+        guard let expected = lookupOutcomeExpected else { return false }
+        guard let current = QueueEntry(raw), sameEntry(mapped(current), expected) else {
+            lookupOutcomeRewritten = true
+            return true
+        }
+        return false
     }
 
     /// The entries as they are in the queue now, by entry id (an entry that was removed is absent)
@@ -1774,7 +1816,8 @@ public class QueueSyncUpTask: SFSyncTask {
         // The record is gone: every other entry for it goes too (earlier entries of a record that never reached the
         // server, or leftovers of one that did)
         // The entry may have been dropped while the delete was in flight (a sync down saved the record): what is queued now is newer than the delete
-        guard try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first is [String: Any] else { return }
+        guard let raw = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] else { return }
+        if rewrittenSinceLookup(raw) { return }
         var ids = try entryIds(transaction, entry.soupName, entry.recordId)
         if !ids.contains(entry.entryId) { ids.append(entry.entryId) }
         try transaction.remove(entryIds: ids, forSoupNamed: SyncQueue.soupName)
@@ -1917,10 +1960,19 @@ public class QueueSyncUpTask: SFSyncTask {
         var children: [QueueEntry] = []
         if acceptedUnresolved { acceptedAtThisFailure.insert(entry.entryId) }
         defer { acceptedAtThisFailure.remove(entry.entryId) }
+        // What the replay holds back is changed by the search for the dependants: put back if the row turns out to be rewritten (see `saveLookupOutcome`)
+        let held = (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries, blockers, parkedSeeds)
+        defer {
+            if lookupOutcomeRewritten {
+                (blocks.records, blocks.ids, blocks.serverIds, blocks.upserts, blocks.conservativeTypes, blockedEntries, blockers, parkedSeeds) = held
+            }
+        }
         if park {
             var exists = false
             try transact { transaction in
-                exists = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first != nil
+                if let row = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] {
+                    exists = !rewrittenSinceLookup(row)
+                }
             }
             if exists { children = try dependants(of: entry, sameDestination: syncEnds) }
         }
@@ -1931,6 +1983,7 @@ public class QueueSyncUpTask: SFSyncTask {
             // Re-read in the transaction: the entry may be gone, or rewritten (its references remapped) since it was read for the replay.
             // Only the failure fields are updated, on the current row.
             guard var raw = try transaction.retrieve(usingSoupEntryIds: [entry.entryId], fromSoupNamed: SyncQueue.soupName).first as? [String: Any] else { return }
+            if rewrittenSinceLookup(raw) { return }
             written = true
             raw[SyncQueue.lastErrorField] = lastError
             if chargeAttempt { raw[SyncQueue.attemptsField] = entry.attempts + 1 }

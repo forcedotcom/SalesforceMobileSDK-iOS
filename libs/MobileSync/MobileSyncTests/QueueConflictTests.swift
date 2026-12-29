@@ -710,6 +710,7 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         QueueSyncUpTask.beforeCreateRegistered = nil
         QueueSyncUpTask.createRereadFault = nil
         QueueSyncUpTask.beforeBatchDispatch = nil
+        QueueSyncUpTask.beforeLookupOutcomeSaved = nil
         QueueSyncUpTask.afterStartupSnapshot = nil
         UserAccountManager.shared.currentUserAccount = originalUser
         super.tearDown()
@@ -1181,6 +1182,56 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(status(update), "PENDING")
         XCTAssertEqual(update["attempts"] as? Int, 1)
         XCTAssertNotNil(update["lastError"])
+    }
+
+    func test_givenEntryRewrittenBetweenRevalidateAndSaveOfItsConflict_whenReplayed_thenNotParkedAndCheckedAgain() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        // The first lookup of acc1 finds a conflict; the lookup of the rewritten entry does not
+        RecordingQueueTarget.retrieveResponder = { call in
+            let lookups = RecordingQueueTarget.calls.filter { $0.method == "RETRIEVE" && $0.objectId == call.objectId }.count
+            return .success(["LastModifiedDate": call.objectId == "acc1" && lookups == 1 ? self.newer : self.older])
+        }
+        var fired = false
+        QueueSyncUpTask.beforeLookupOutcomeSaved = { [self] entry in
+            if !fired, entry.recordId == "acc1" {
+                fired = true
+                try? rewriteQueueRow(for: "acc1") { $0["changes"] = ["Name": "rewritten"] }
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        let left = try queueEntries()
+        XCTAssertTrue(fired)
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "C2", "C2"], "lookup, lookup again, then the writes \(left)")
+        XCTAssertEqual(composite(2), ["PATCH Account/acc1", "PATCH Account/acc2"], "the rewritten entry was not parked by the earlier decision")
+        XCTAssertEqual(RecordingQueueTarget.calls.first { $0.method == "PATCH" && $0.objectId == "acc1" }?.fields["Name"] as? String, "rewritten")
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    func test_givenDeleteRewrittenToAnotherRecordBetweenRevalidateAndSave_whenReplayed_thenNothingCompletedAndCheckedAgain() throws {
+        try seedAccount("d1", modified: older)
+        try seedAccount("d2", modified: older)
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d1")
+        try seedUpdates(["acc2"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { [self] call in call.objectId == "d1" ? .failure(notFound()) : .success(["LastModifiedDate": older]) }
+        var fired = false
+        QueueSyncUpTask.beforeLookupOutcomeSaved = { [self] entry in
+            if !fired, entry.recordId == "d1" {
+                fired = true
+                try? rewriteQueueRow(for: "d1") { $0["recordId"] = "d2" }
+            }
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertTrue(fired)
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "C2", "C2"], "lookup, lookup again, then the writes")
+        XCTAssertEqual(composite(1), ["RETRIEVE Account/d2", "RETRIEVE Account/acc2"])
+        XCTAssertEqual(composite(2), ["DELETE Account/d2", "PATCH Account/acc2"], "the rewritten entry was not consumed by the answer for d1")
+        XCTAssertTrue(try queueEntries().isEmpty)
     }
 
     func test_givenEntryRewrittenWhileWholeLookupFails_whenReplayed_thenAttemptNotCountedAndEntryStillPendingAfterRestart() throws {
