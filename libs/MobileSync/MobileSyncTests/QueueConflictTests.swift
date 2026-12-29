@@ -1210,6 +1210,40 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertTrue(try queueEntries().isEmpty)
     }
 
+    func test_givenParkedLookupThenRewrittenLookup_whenLaterUpsertRejectedUnderPark_thenEditOfItsDestinationStaysBehindIt() throws {
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        try seedServerRecord(Self.accounts, id: "srvS", type: "Account", fields: ["Name": "a", "ExtId__c": "e1", "LastModifiedDate": older])
+        _ = try syncManager.createLocal(soupName: Self.accounts, record: ["attributes": ["type": "Account"], "Name": "c", "ExtId__c": "e1"])
+        try syncManager.updateLocal(soupName: Self.accounts, id: "srvS", changes: ["Name": "edit"])
+        let target = RecordingQueueTarget()
+        target.externalIdFieldName = "ExtId__c"
+        RecordingQueueTarget.upsertCreates = false
+        // The first lookup of acc1 and of acc2 finds a conflict; the lookups after the restart do not
+        RecordingQueueTarget.retrieveResponder = { call in
+            let lookups = RecordingQueueTarget.calls.filter { $0.method == "RETRIEVE" && $0.objectId == call.objectId }.count
+            return .success(["LastModifiedDate": (call.objectId == "acc1" || call.objectId == "acc2") && lookups == 1 ? self.newer : self.older])
+        }
+        RecordingQueueTarget.lookupResponder = { _ in .success(["id": "srvS"]) }
+        RecordingQueueTarget.responder = { call in call.method == "UPSERT" ? .failure(self.restError(400)) : .success(nil) }
+        var fired = false
+        QueueSyncUpTask.beforeLookupOutcomeSaved = { [self] entry in
+            if !fired, entry.recordId == "acc2" {
+                fired = true
+                try? rewriteQueueRow(for: "acc2") { $0["changes"] = ["Name": "rewritten"] }
+            }
+        }
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertTrue(fired)
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(status(try XCTUnwrap(try entry(for: "acc1"))), "PARKED", "the earlier conflict stays parked")
+        XCTAssertFalse(RecordingQueueTarget.calls.contains { $0.method == "PATCH" && $0.objectId == "srvS" }, "the edit of the rejected upsert's destination was sent ahead of it: \(requests())")
+        let edit = try XCTUnwrap(try entry(for: "srvS"))
+        XCTAssertEqual(status(edit), "PARKED", "it waits behind the parked upsert")
+        XCTAssertEqual(edit["attempts"] as? Int, 0)
+    }
+
     func test_givenDeleteRewrittenToAnotherRecordBetweenRevalidateAndSave_whenReplayed_thenNothingCompletedAndCheckedAgain() throws {
         try seedAccount("d1", modified: older)
         try seedAccount("d2", modified: older)
