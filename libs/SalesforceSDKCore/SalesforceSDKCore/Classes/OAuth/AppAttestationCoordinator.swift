@@ -555,9 +555,10 @@ actor AppAttestationCoordinator {
     /// progress. Intended for use by AppAttestationCoordinator only.
     var currentCallState: AppAttestationCallState?
 
-    /// Started Apple or Salesforce request whose saved progress could not be
-    /// verified. Retains the original registration data for later comparison.
-    /// Intended for use by AppAttestationCoordinator only.
+    /// Saved progress for a started Apple attestation or Salesforce key-
+    /// registration request whose Keychain result could not be verified.
+    /// Retains the original request identifiers, key identifier and inputs for
+    /// later comparison. Intended for use by AppAttestationCoordinator only.
     var unverifiedStartedAppAttestationRequest:
         AppAttestation.PendingAppleAppAttestKeyRegistration?
 

@@ -93,7 +93,7 @@ extension AppAttestationCoordinator {
                 )
             }
             guard
-                pending.requestIdentifiers.matchesAppAttestKeyRegistration(
+                pending.requestIdentifiers.matchesAppAttestKeyRegistrationWithSalesforce(
                     for: requestIdentifiers
                 )
                     || (registered != nil
@@ -104,7 +104,7 @@ extension AppAttestationCoordinator {
             }
             if let registered {
                 let isRetiredKeyForReplacement = registered.unusable == true
-                    && pending.retiredAcceptedKey == registered
+                    && pending.retiredAppAttestKeyDetails == registered
                 let isConfirmedAcceptedKey = pending.phase == .salesforceAppAttestKeyAcceptanceSaved
                     && acceptedAppAttestKeyMatchesSavedAttempt(registered, matches: pending)
                 guard isRetiredKeyForReplacement || isConfirmedAcceptedKey else {
@@ -211,7 +211,7 @@ extension AppAttestationCoordinator {
                 stored.requestIdentifiers == intent.requestIdentifiers,
                 stored.keyId == intent.keyId,
                 stored.clientDataHash == intent.clientDataHash,
-                stored.retiredAcceptedKey == intent.retiredAcceptedKey
+                stored.retiredAppAttestKeyDetails == intent.retiredAppAttestKeyDetails
             else {
                 unverifiedStartedAppAttestationRequest = intent
                 return
@@ -232,9 +232,10 @@ extension AppAttestationCoordinator {
             }
 
             // Restore the indication that an Apple or Salesforce request may
-            // have started, preserving the inputs and unknown result. A
-            // later call may retire an uncertain Apple key or resend the
-            // saved Salesforce payload. Use a newer observed revision.
+            // have started, preserving the inputs and unknown result. A later
+            // call may retire an uncertain Apple key or resend the saved
+            // request to register the key with Salesforce. Use a newer
+            // observed revision.
             var unknown = intent
             unknown.revision = max(stored.revision, intent.revision)
             try unknown.advance(to: intent.phase)
@@ -250,7 +251,8 @@ extension AppAttestationCoordinator {
         } catch {
             // Retain the exact started request when restoration cannot be
             // verified. Revalidate unchanged data before retiring an uncertain
-            // Apple key or resending the saved Salesforce registration payload.
+            // Apple key or resending the saved request to register the key
+            // with Salesforce.
             unverifiedStartedAppAttestationRequest = intent
         }
     }
@@ -278,7 +280,7 @@ extension AppAttestationCoordinator {
             stored.clientDataHash == pending.clientDataHash,
             stored.phase == pending.phase,
             stored.attestation == pending.attestation,
-            stored.retiredAcceptedKey == pending.retiredAcceptedKey
+            stored.retiredAppAttestKeyDetails == pending.retiredAppAttestKeyDetails
         else {
             throw AppAttestation.InternalAppAttestationError
                 .originalRequestInvalidatedOrSavedAppAttestDataChanged

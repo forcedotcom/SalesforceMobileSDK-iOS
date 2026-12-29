@@ -137,7 +137,7 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
                 }
                 guard pending.phase == .appleAttestationServerUnavailable,
                     (savedKeyAndRegistrationData.registered == nil
-                    || savedKeyAndRegistrationData.registered == pending.retiredAcceptedKey)
+                    || savedKeyAndRegistrationData.registered == pending.retiredAppAttestKeyDetails)
                 else {
                     throw unsupportedSavedKeyActionError(pending)
                 }
@@ -288,7 +288,7 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         if let pending = savedKeyAndRegistrationData.pending {
             if pending.phase == .appleAttestationServerUnavailable,
                 (savedKeyAndRegistrationData.registered == nil
-                    || savedKeyAndRegistrationData.registered == pending.retiredAcceptedKey)
+                    || savedKeyAndRegistrationData.registered == pending.retiredAppAttestKeyDetails)
             {
                 operations.insert(.retryAppleAttestationAndRegisterKeyWithSalesforce)
             }

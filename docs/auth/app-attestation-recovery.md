@@ -49,20 +49,21 @@ not cause saved data to be erased or keys replaced.
 If the response to a Salesforce key-registration request is lost, a later
 eligible SDK call resends the saved request identifiers, Apple App Attest key
 identifier and Apple attestation object. Mobile SDK optimistically assumes
-Salesforce will accept a duplicate request with the same result; this is a client
-policy, not a verified Salesforce service guarantee. Each call sends at most one
-registration request. It retains the payload after a failed send and confirms
-acceptance only after a successful Salesforce response. No Apple key or
-attestation object is regenerated for this resend, and no OAuth request is
-automatically repeated. Salesforce can still reject the request; no indefinite
-challenge lifetime is assumed.
+Salesforce will accept a duplicate request with the same result; this is a
+client policy, not a verified Salesforce service guarantee. Each call sends at
+most one registration request. It retains these request values after a failed
+send and confirms acceptance only after a successful Salesforce response. No
+Apple key or attestation object is regenerated for this resend, and no OAuth
+request is automatically repeated. Salesforce can still reject the request; no
+indefinite challenge lifetime is assumed.
 
-Salesforce HTTP 4xx responses other than 408, 425 and 429 are reported as `failed`
-by the explicit registration method. Request timeouts (408), too-early responses
-(425) and throttling (429) remain retryable, along with unknown Salesforce
-outcomes and server errors. A failure category does not erase the saved payload
-or permanently prevent a later eligible call from resending it. A retry does not
-guarantee that Salesforce will accept the request.
+Salesforce HTTP 4xx responses other than 408, 425 and 429 are reported as
+`failed` by the explicit registration method. Request timeouts (408), too-early
+responses (425) and throttling (429) remain retryable, along with unknown
+Salesforce outcomes and server errors. A failure category does not erase the
+saved key-registration request values or permanently prevent a later eligible
+call from resending them. A retry does not guarantee that Salesforce will
+accept the request.
 
 After a temporary Keychain failure, a later eligible call can resume once the
 original saved Salesforce registration data can be verified. Changed or
@@ -74,7 +75,9 @@ key-generation attempt. It makes at most one new Apple key-generation call; a
 failure leaves progress for another eligible invocation.
 
 When an Apple attestation request has no saved outcome, a later eligible call
-can retire that unfinished key and start one fresh key-registration attempt.
+can retire that unfinished key and start one fresh attempt to register an Apple
+App Attest key with Salesforce. Retiring means Mobile SDK stops using that key;
+it does not delete Apple's private key.
 It never repeats the uncertain Apple request using the old key. This requires
 verified, compatible saved data proving Salesforce registration had not started.
 Confirmed, readable Apple `serverUnavailable` progress instead reuses the exact
@@ -90,18 +93,20 @@ key, same-hash retry.
 
 If Apple returns `invalidKey` while generating an assertion with a Salesforce-
 accepted key, Mobile SDK marks that key unusable and stops selecting it for
-assertions. A later registration or eligible optional-preparation call generates
-a fresh key and requests Salesforce registration. The old registration details
-remain retired while replacement is pending; they are replaced only after a
-successful Salesforce response and verified local storage of the new accepted
-key. Interrupted replacement resumes its saved new key and payload instead of
-creating another replacement merely because the Salesforce response was lost.
+assertions. A later registration or eligible optional-preparation call
+generates a fresh key and requests Salesforce registration. The old
+registration details remain retired while replacement is pending; they are
+replaced only after a successful Salesforce response and verified local storage
+of the new accepted key. Interrupted replacement resumes its saved replacement
+key and Salesforce key-registration request instead of creating another
+replacement merely because the Salesforce response was lost.
 
 The assertion-only `generateSalesforceAttestationParameter(for:)` method never
 registers a replacement. Use the registration method, or normal optional SDK
 preparation, before requesting an assertion from a replacement key. Salesforce
 can reject the fresh registration; Mobile SDK never treats that failure as
-acceptance and never overwrites an unrelated accepted-key record.
+acceptance and never overwrites another key's saved Salesforce acceptance
+details.
 
 ## Registering an App Attest key with Salesforce and generating assertions
 

@@ -89,15 +89,16 @@ extension AppAttestation {
 
         /// Indicates whether the Mobile SDK device identifier, Salesforce
         /// authentication host and Salesforce OAuth client ID match. The
-        /// credential identifier belongs to an SDK request and does not bind
-        /// saved app registration data to that request's lifetime.
+        /// Mobile SDK credential identifier belongs to an SDK request and does
+        /// not limit saved progress registering an Apple App Attest key with
+        /// Salesforce to that request's lifetime.
         ///
         /// - Parameter requestIdentifiers: Identifiers of the current App
         /// Attestation request to compare with these saved identifiers.
         ///
         /// - Returns: `true` for the same device, host and OAuth client ID,
         /// regardless of the requests' Mobile SDK credential identifiers.
-        func matchesAppAttestKeyRegistration(
+        func matchesAppAttestKeyRegistrationWithSalesforce(
             for requestIdentifiers: Self
         ) -> Bool {
             attestationId == requestIdentifiers.attestationId
@@ -196,7 +197,8 @@ extension AppAttestation {
 
             /// The request to register the Apple App Attest key with
             /// Salesforce has no saved, confirmed result. A later eligible
-            /// call may resend its saved registration payload.
+            /// call may resend its saved request to register the key with
+            /// Salesforce.
             case registeringAppAttestKeyWithSalesforce = "registering"
 
             /// Salesforce acceptance of the App Attest key is saved; local
@@ -221,10 +223,11 @@ extension AppAttestation {
         /// register an Apple App Attest key with Salesforce.
         var revision = 0
 
-        /// SDK device, Salesforce authentication host and OAuth client ID for
-        /// this app registration, with the originating request's optional
-        /// Mobile SDK credential identifier retained as provenance. A later
-        /// valid request may continue compatible saved registration steps.
+        /// Mobile SDK device identifier, Salesforce authentication host and
+        /// OAuth client ID for registering this Apple App Attest key with
+        /// Salesforce. Retains the original request's optional Mobile SDK
+        /// credential identifier for reference; a later valid request can
+        /// continue compatible saved steps.
         let requestIdentifiers: AppAttestationRequestIdentifiers
 
         /// UUID identifying this attempt to generate and attest an App Attest
@@ -249,17 +252,19 @@ extension AppAttestation {
         /// or Mobile SDK JSON wrapper.
         var attestation: Data?
 
-        /// Previous Salesforce-accepted key retired after Apple invalidKey.
-        /// Retains the exact record this replacement may supersede; nil for
-        /// registration without a retired accepted key.
-        var retiredAcceptedKey: AttestationKeychainItem? = nil
+        /// Saved Apple App Attest key identifier and Salesforce acceptance
+        /// details retained after Apple reports invalidKey while generating an
+        /// assertion. Identifies the prior saved key details a replacement may
+        /// overwrite after Salesforce acceptance, or nil when no accepted key
+        /// is being replaced.
+        var retiredAppAttestKeyDetails: AttestationKeychainItem? = nil
 
         // Keep the JSON field names used by saved attempts to register a key.
         /// JSON keys for a saved attempt to register an Apple App Attest key
         /// with Salesforce.
         private enum CodingKeys: String, CodingKey {
             case schemaVersion, revision, attemptId, keyId, clientDataHash, phase, attestation
-            case retiredAcceptedKey
+            case retiredAppAttestKeyDetails = "retiredAcceptedKey"
             case requestIdentifiers = "context"
         }
 
@@ -292,14 +297,15 @@ extension AppAttestation {
                 return false
             }
 
-            // Replacement authority must identify this device's retired key,
-            // independently of any newly generated replacement key.
-            if let retiredAcceptedKey {
+            // The retained Salesforce acceptance details must identify this
+            // device's retired Apple App Attest key, separately from the new
+            // key.
+            if let retiredAppAttestKeyDetails {
                 guard schemaVersion == 2,
-                    retiredAcceptedKey.unusable == true,
-                    !retiredAcceptedKey.keyId.isEmpty,
-                    retiredAcceptedKey.attestationId == requestIdentifiers.attestationId,
-                    retiredAcceptedKey.keyId != keyId
+                    retiredAppAttestKeyDetails.unusable == true,
+                    !retiredAppAttestKeyDetails.keyId.isEmpty,
+                    retiredAppAttestKeyDetails.attestationId == requestIdentifiers.attestationId,
+                    retiredAppAttestKeyDetails.keyId != keyId
                 else {
                     return false
                 }

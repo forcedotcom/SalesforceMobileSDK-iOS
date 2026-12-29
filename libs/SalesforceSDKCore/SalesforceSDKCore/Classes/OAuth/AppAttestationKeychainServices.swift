@@ -37,7 +37,8 @@ struct AppAttestationKeychainServices {
 
     /// Returns the usable App Attest key identifier Salesforce accepted for
     /// the supplied Mobile SDK device identifier. Returns nil when absent or
-    /// marked unusable, preserving a retired record for replacement checks.
+    /// marked unusable after Apple invalidKey. Preserves that key's identifier
+    /// and Salesforce acceptance details for replacement checks.
     /// Removes a saved association for a different Mobile SDK device
     /// identifier and throws if Keychain access or removal fails. Does not
     /// delete Apple's App Attest private key.
