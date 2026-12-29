@@ -662,11 +662,11 @@ public class QueueSyncUpTask: SFSyncTask {
         }, onFail: { [self] error in
             if shouldStop() { return }
             // The entry may have been rewritten or removed since the batch was built: the failure is then not its own, so no
-            // attempt is charged to it and it is not parked. Nothing is sent: the replay restarts at that entry with its new version.
+            // attempt is charged to it and it is not parked. Nothing is sent: the replay restarts at the start of the batch (a leading CREATE has no lookup and must go first).
             do {
                 guard let live = try load(entryId: firstLookup.entry.entryId)?.entry, sameEntry(live, firstLookup.entry) else {
                     conflictDecided = decidedBefore
-                    return replay(from: entryIds.firstIndex(of: firstLookup.entry.entryId) ?? firstLookup.index)
+                    return replay(from: batch.start)
                 }
             } catch {
                 return failSync(queueSync, failureMessage: "Could not read a queue entry", error: error as NSError)

@@ -1829,7 +1829,7 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
         XCTAssertEqual(requests(), ["C2"])
     }
 
-    func test_givenWriteAndLookupBatches_whenCompositeRequestsBuilt_thenBodyNeverCollatesSubrequests() throws {
+    func test_givenWriteAndLookupBatches_whenCompositeRequestsBuilt_thenBodyStatesCollateSubrequestsFalse() throws {
         try seedUpdates(["acc1", "acc2"], modified: older)
         let target = QueueSyncUpTarget()
         let entries = try queueEntries().map { try XCTUnwrap(QueueEntry($0)) }
@@ -1841,12 +1841,109 @@ class QueueBatchedReplayTests: QueueStoreTestCase {
 
         for requests in [writes, lookups] {
             let request = CompositeRequestHelper.compositeRequest(allOrNone: false, restRequests: requests, refIds: ["e1", "e2"])
-            _ = request.prepare(forSend: user)
-            let body = try XCTUnwrap(request.value(forKey: "requestBodyAsDictionary") as? [String: Any])
-            XCTAssertEqual((body["compositeRequest"] as? [[String: Any]])?.count, 2)
-            XCTAssertEqual(body["allOrNone"] as? Bool, false)
-            XCTAssertNil(body["collateSubrequests"], "the order of the sub-requests is the order listed")
-            XCTAssertNotEqual(body["collateSubrequests"] as? Bool, true)
+            let prepared = try XCTUnwrap(request.prepare(forSend: user))
+            // The body as the request sends it
+            let stream = try XCTUnwrap(prepared.httpBodyStream)
+            stream.open()
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read <= 0 { break }
+                data.append(buffer, count: read)
+            }
+            stream.close()
+            let sent = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual((sent["compositeRequest"] as? [[String: Any]])?.count, 2)
+            XCTAssertEqual(sent["allOrNone"] as? Bool, false)
+            XCTAssertEqual(sent["collateSubrequests"] as? Bool, false, "the key is present and false on the wire")
+            XCTAssertEqual(prepared.value(forHTTPHeaderField: "Content-Length"), String(data.count))
+            XCTAssertEqual(prepared.url?.path.hasSuffix("/composite"), true)
         }
+    }
+
+    func test_givenLeadingCreateAndRewrittenFirstLookupEntry_whenWholeLookupFails_thenReplayRestartsAtTheCreate() throws {
+        let created = try createAccount("lead")
+        try seedUpdates(["acc1", "acc2"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { _ in .success(["LastModifiedDate": self.older]) }
+        var fired = false
+        RecordingQueueTarget.onComposite = { [self] calls in
+            if !fired, calls.contains(where: { $0.method == "RETRIEVE" }) {
+                fired = true
+                try? rewriteQueueRow(for: "acc1") { $0["changes"] = ["Name": "rewritten"] }
+            }
+        }
+        RecordingQueueTarget.compositeOutcome = { [self] calls, subs in
+            calls.contains(where: { $0.method == "RETRIEVE" }) && RecordingQueueTarget.composites.count == 1 ? .whole(restError(503)) : .subs(subs)
+        }
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .done)
+        XCTAssertEqual(requests(), ["C2", "C2", "C3"], "failed lookup, lookup again, then the writes")
+        XCTAssertEqual(composite(2), ["POST Account", "PATCH Account/acc1", "PATCH Account/acc2"], "the create goes first: the order of the queue is kept")
+        XCTAssertNotNil(created)
+        XCTAssertTrue(try queueEntries().isEmpty)
+    }
+
+    // MARK: lookup outcomes decided before a lookup that stops the sync
+
+    /// [acc1: conflict, d1: DELETE of a record already deleted on the server, stopper, after: conflict]
+    private func seedLookupsWithAStopper() throws {
+        try seedUpdates(["acc1"], modified: older)
+        try seedAccount("d1", modified: older)
+        try syncManager.deleteLocal(soupName: Self.accounts, id: "d1")
+        try seedUpdates(["stopper", "after"], modified: older)
+        RecordingQueueTarget.retrieveResponder = { [self] call in
+            switch call.objectId {
+            case "acc1", "after": return .success(["LastModifiedDate": newer])
+            case "d1": return .failure(notFound())
+            case "stopper": return .failure(restError(503))
+            default: return .success(["LastModifiedDate": older])
+            }
+        }
+    }
+
+    func test_givenTransportFailureOfALaterLookup_whenEarlierLookupsDecided_thenTheirOutcomesArePersistedAndLaterEntriesUntouched() throws {
+        try seedLookupsWithAStopper()
+
+        let sync = try runQueueSync(mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C4"], "only the lookup was sent")
+        let acc1 = try XCTUnwrap(try entry(for: "acc1"))
+        XCTAssertEqual(status(acc1), "PARKED", "the earlier conflict stays parked")
+        XCTAssertNil(try entry(for: "d1"), "the earlier gone DELETE was completed")
+        XCTAssertNil(try record(Self.accounts, "d1"))
+        let stopper = try XCTUnwrap(try entry(for: "stopper"))
+        XCTAssertEqual(status(stopper), "PENDING")
+        XCTAssertEqual(stopper["attempts"] as? Int, 1, "the stopping entry is charged")
+        let after = try XCTUnwrap(try entry(for: "after"))
+        XCTAssertEqual(status(after), "PENDING", "its conflict was not evaluated")
+        XCTAssertEqual(after["attempts"] as? Int, 0)
+    }
+
+    func test_givenRecordLevelFailureOfALaterLookupUnderStop_whenEarlierLookupsDecided_thenTheirOutcomesArePersistedAndLaterEntriesUntouched() throws {
+        try seedLookupsWithAStopper()
+        let earlier = RecordingQueueTarget.retrieveResponder
+        RecordingQueueTarget.retrieveResponder = { [self] call in call.objectId == "stopper" ? .failure(restError(400)) : earlier(call) }
+        let target = RecordingQueueTarget()
+        target.onPermanentError = .stop
+
+        let sync = try runQueueSync(target: target, mergeMode: .leaveIfChanged)
+
+        XCTAssertEqual(sync.status, .failed)
+        XCTAssertEqual(requests(), ["C4"])
+        XCTAssertEqual(status(try XCTUnwrap(try entry(for: "acc1"))), "PARKED")
+        XCTAssertNil(try entry(for: "d1"))
+        XCTAssertNil(try record(Self.accounts, "d1"))
+        let stopper = try XCTUnwrap(try entry(for: "stopper"))
+        XCTAssertEqual(status(stopper), "PENDING")
+        XCTAssertEqual(stopper["attempts"] as? Int, 1)
+        XCTAssertNotNil(stopper["lastError"])
+        let after = try XCTUnwrap(try entry(for: "after"))
+        XCTAssertEqual(status(after), "PENDING")
+        XCTAssertEqual(after["attempts"] as? Int, 0)
+        XCTAssertNil(after["lastError"])
     }
 }
