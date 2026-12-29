@@ -62,7 +62,8 @@ extension AppAttestationCoordinator {
         {
             // Storage may have recovered after failing to save a Salesforce
             // result. Revalidate the exact started request before resending;
-            // changed saved data and unknown Apple requests remain blocked.
+            // changed saved data remains blocked. An unchanged unknown Apple
+            // request may retire its key instead of repeating that Apple call.
             guard let retained, retained.hasValidShape else {
                 throw AppAttestation.InternalAppAttestationError
                     .appAttestKeyRegistrationWithSalesforceCannotContinue
@@ -71,17 +72,29 @@ extension AppAttestationCoordinator {
                 retained.phase == .registeringAppAttestKeyWithSalesforce
                 && retained == unverifiedStartedAppAttestationRequest
 
-            // A verified later Salesforce acceptance also resolves the failed
-            // storage check. Match its original registration identifiers,
-            // Apple key and challenge hash before allowing local completion.
-            let hasMatchingSavedSalesforceAcceptance =
-                retained.phase == .salesforceAppAttestKeyAcceptanceSaved
-                && retained.requestIdentifiers == unverifiedStartedAppAttestationRequest.requestIdentifiers
+            let canRetireUnknownAppleAttestation =
+                retained.phase == .requestingAppleAttestationObject
+                && retained == unverifiedStartedAppAttestationRequest
+
+            // Match later saved outcomes to the original key and challenge.
+            // Confirmed Apple unavailability preserves that key; Salesforce
+            // acceptance permits completion of its local storage.
+            let hasMatchingLaterSavedAppAttestationInputs =
+                retained.requestIdentifiers == unverifiedStartedAppAttestationRequest.requestIdentifiers
                 && retained.keyId == unverifiedStartedAppAttestationRequest.keyId
                 && retained.clientDataHash == unverifiedStartedAppAttestationRequest.clientDataHash
                 && retained.revision > unverifiedStartedAppAttestationRequest.revision
+            let hasMatchingSavedSalesforceAcceptance =
+                retained.phase == .salesforceAppAttestKeyAcceptanceSaved
+                && hasMatchingLaterSavedAppAttestationInputs
+            let hasMatchingSavedAppleUnavailability =
+                retained.phase == .appleAttestationServerUnavailable
+                && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
+                && hasMatchingLaterSavedAppAttestationInputs
             guard canResendUnchangedSalesforceRegistration
+                || canRetireUnknownAppleAttestation
                 || hasMatchingSavedSalesforceAcceptance
+                || hasMatchingSavedAppleUnavailability
             else {
                 throw AppAttestation.InternalAppAttestationError
                     .appAttestKeyRegistrationWithSalesforceCannotContinue
@@ -155,7 +168,8 @@ extension AppAttestationCoordinator {
         }
 
         // Continue a compatible attempt, or retire key generation whose
-        // result was never saved. Each call generates at most one fresh key.
+        // or Apple attestation result was never saved. Each call generates
+        // at most one fresh key.
         var pending: AppAttestation.PendingAppleAppAttestKeyRegistration
         if let restored = retained {
             guard restored.requestIdentifiers.matchesAppAttestKeyRegistration(
@@ -164,7 +178,9 @@ extension AppAttestationCoordinator {
                 throw AppAttestation.InternalAppAttestationError
                     .savedAppAttestDataDoesNotMatchRequest
             }
-            if restored.phase == .generatingAppleAppAttestKey {
+            if restored.phase == .generatingAppleAppAttestKey
+                || restored.phase == .requestingAppleAttestationObject
+            {
                 try await validateOriginalAppAttestationRequest(
                     restored,
                     isOriginalRequestValid: isOriginalRequestValid
@@ -670,9 +686,9 @@ extension AppAttestationCoordinator {
             {
                 return AppAttestationOperationError.retry
             }
-        case .generatingAppleAppAttestKey:
+        case .generatingAppleAppAttestKey, .requestingAppleAttestationObject:
             return AppAttestationOperationError.retry
-        case .requestingAppleAttestationObject, .appleAppAttestKeyRejected,
+        case .appleAppAttestKeyRejected,
             .appAttestKeyRequestToSalesforceInvalid:
             break
         }

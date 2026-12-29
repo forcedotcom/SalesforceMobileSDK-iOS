@@ -974,17 +974,23 @@ final class AppAttestationCoordinatorTests: XCTestCase {
         XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
     }
 
-    func test_givenInterruptedAppleRequest_whenRestored_thenRequiresExplicitRecovery() async throws {
+    /// Checks a restored, interrupted Apple attestation retires its key and
+    /// completes normal preparation with one fresh key.
+    func test_givenInterruptedAppleRequest_whenRestored_thenRegistersFreshKeyAndGeneratesParameter() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
-        simulatedAppAttestationServices.pending = PendingAppleAppAttestKeyRegistration(requestIdentifiers: requestIdentifiers(), attemptId: UUID(), keyId: "synthetic-key",
-                                  clientDataHash: Data(repeating: 8, count: 32), phase: .requestingAppleAttestationObject)
-        await expectFailure(.appAttestKeyRegistrationWithSalesforceCannotContinue) {
-            try await simulatedAppAttestationServices.makeAppAttestationCoordinator().attestationObject(for: self.requestIdentifiers())
-        }
-        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
-        XCTAssertEqual(simulatedAppAttestationServices.challenges, 0)
-        XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
-        XCTAssertNil(simulatedAppAttestationServices.registered)
+        simulatedAppAttestationServices.pending = PendingAppleAppAttestKeyRegistration(
+            requestIdentifiers: requestIdentifiers(), attemptId: UUID(), keyId: "synthetic-key",
+            clientDataHash: Data(repeating: 8, count: 32), phase: .requestingAppleAttestationObject
+        )
+        let parameter = try await simulatedAppAttestationServices.makeAppAttestationCoordinator()
+            .attestationObject(for: requestIdentifiers())
+        XCTAssertFalse(parameter.isEmpty)
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.challenges, 2)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.first?.0, "synthetic-key-1")
+        XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, "synthetic-key-1")
+        XCTAssertNil(simulatedAppAttestationServices.pending)
     }
 
     // A continuation barrier controls overlap without delays or a retry loop.
@@ -1115,21 +1121,25 @@ final class AppAttestationCoordinatorTests: XCTestCase {
         XCTAssertNil(simulatedAppAttestationServices.pending)
     }
 
-    func test_givenAppleOutputPersistenceFailure_whenInvokedLater_thenDoesNotReattestOrPromote() async {
+    /// Checks failed Apple-result storage can recover with a fresh key once
+    /// storage works, without repeating the uncertain key's attestation.
+    func test_givenAppleOutputPersistenceFailure_whenInvokedLater_thenRegistersFreshKeyAfterStorageRecovers() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
-        simulatedAppAttestationServices.afterApple = { [weak simulatedAppAttestationServices] in simulatedAppAttestationServices?.pendingKeyRegistrationWriteFails = true }
-        let appAttestationCoordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
-        await expectFailure { try await appAttestationCoordinator.attestationObject(for: self.requestIdentifiers()) }
-        simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = false
-        await expectFailure(.appAttestKeyRegistrationWithSalesforceCannotContinue) {
-            try await appAttestationCoordinator.attestationObject(for: self.requestIdentifiers())
+        simulatedAppAttestationServices.afterApple = { [weak simulatedAppAttestationServices] in
+            simulatedAppAttestationServices?.pendingKeyRegistrationWriteFails = true
         }
-        XCTAssertEqual(simulatedAppAttestationServices.pending?.phase, .requestingAppleAttestationObject)
-        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
-        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
-        XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
-        XCTAssertNil(simulatedAppAttestationServices.registered)
-        XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
+        let coordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        await expectFailure { try await coordinator.attestationObject(for: self.requestIdentifiers()) }
+        simulatedAppAttestationServices.afterApple = nil
+        simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = false
+        let parameter = try await coordinator.attestationObject(for: requestIdentifiers())
+        XCTAssertFalse(parameter.isEmpty)
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 2)
+        XCTAssertEqual(Set(simulatedAppAttestationServices.appleAttestationInputs.map { $0.0 }).count, 2)
+        XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+        XCTAssertNotNil(simulatedAppAttestationServices.registered)
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
     }
 
 
@@ -2533,6 +2543,16 @@ extension AppAttestationCoordinatorTests {
         )
     }
 
+    /// Checks normal login retires an unknown Apple attestation result and
+    /// sends a parameter generated with a newly registered key.
+    @MainActor
+    func test_givenUnknownAppleAttestation_whenNewLoginExchangesCode_thenRegistersFreshKeyAndIncludesParameter() async throws {
+        try await assertCodeExchangeRecoversSavedRegistration(
+            at: .requestingAppleAttestationObject,
+            replacingPendingKey: true
+        )
+    }
+
     /// Checks normal code exchange completes a saved registration step and
     /// yields credentials usable for an authenticated SDK request.
     ///
@@ -2776,7 +2796,6 @@ extension AppAttestationCoordinatorTests {
     @MainActor
     func test_givenUnknownOrUnusableSavedRegistration_whenNewCredentialsRepeat_thenPreservesFailureWithoutReplay() async throws {
         let phases: [PendingAppleAppAttestKeyRegistration.SavedStep] = [
-            .requestingAppleAttestationObject,
             .appleAppAttestKeyRejected,
             .appAttestKeyRequestToSalesforceInvalid
         ]
@@ -3274,7 +3293,7 @@ extension AppAttestationCoordinatorTests {
     }
 
     @MainActor
-    func test_givenProviderOutcomeWriteCorruptsPhase_whenPublicSalesforceKeyRegistrationMethodFails_thenNeverAdvertisesUnsafeRetry() async throws {
+    func test_givenProviderOutcomeWriteCorruptsPhase_whenPublicSalesforceKeyRegistrationMethodFails_thenNeverRepeatsTheUncertainAppleKey() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
         simulatedAppAttestationServices.pendingTransform = { item in
             guard var item, item.phase == .appleAttestationObjectSaved else { return item }
@@ -3286,8 +3305,8 @@ extension AppAttestationCoordinatorTests {
             for _ in 0..<2 {
                 do {
                     try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
-                    XCTFail("Lost provider outcome cannot authorize another attestKey call")
-                } catch let error as AppAttestationOperationError { XCTAssertEqual(error, .failed) }
+                    XCTFail("Expected the controlled Apple outcome storage failure")
+                } catch let error as AppAttestationOperationError { XCTAssertEqual(error, .retry) }
             }
             XCTAssertEqual(simulatedAppAttestationServices.pending?.phase, .requestingAppleAttestationObject)
             let saved = try JSONEncoder().encode(XCTUnwrap(simulatedAppAttestationServices.pending))
@@ -3296,9 +3315,11 @@ extension AppAttestationCoordinatorTests {
                 try await AppAttestation.$appAttestationCoordinatorOverride.withValue(simulatedAppAttestationServices.makeAppAttestationCoordinator()) {
                     try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
                 }
-                XCTFail("Restoring the journal must not forget the unknown provider outcome")
-            } catch let error as AppAttestationOperationError { XCTAssertEqual(error, .failed) }
-            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+                XCTFail("Expected another controlled outcome storage failure")
+            } catch let error as AppAttestationOperationError { XCTAssertEqual(error, .retry) }
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 3)
+            XCTAssertEqual(Set(simulatedAppAttestationServices.appleAttestationInputs.map { $0.0 }).count, 3)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 3)
             XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
         }
     }
@@ -3537,20 +3558,21 @@ extension AppAttestationCoordinatorTests {
     }
 
     @MainActor
-    func test_givenAppleOutcomeWriteNotDurable_whenPublicSalesforceKeyRegistrationMethodRepeats_thenPreservesUnknownOutcome() async throws {
+    func test_givenAppleOutcomeWriteNotDurable_whenLaterCallRegisters_thenRetiresTheUncertainKey() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
         simulatedAppAttestationServices.unavailableCount = 1
         simulatedAppAttestationServices.droppedPendingPhase = .appleAttestationServerUnavailable
         try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
-            for _ in 0..<2 {
-                do {
-                    try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
-                    XCTFail("A transient provider label is insufficient without durable restoration")
-                } catch let error as AppAttestationOperationError { XCTAssertEqual(error, .failed) }
-            }
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Expected the controlled Apple outcome storage failure")
+            } catch let error as AppAttestationOperationError { XCTAssertEqual(error, .retry) }
             XCTAssertEqual(simulatedAppAttestationServices.pending?.phase, .requestingAppleAttestationObject)
-            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
-            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 2)
+            XCTAssertEqual(Set(simulatedAppAttestationServices.appleAttestationInputs.map { $0.0 }).count, 2)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+            XCTAssertNil(simulatedAppAttestationServices.pending)
         }
     }
 
@@ -3872,10 +3894,10 @@ extension AppAttestationCoordinatorTests {
         }
     }
 
-    /// Checks temporary storage recovery cannot permit another Apple attestKey
-    /// call when its original result could not be saved.
+    /// Checks temporary storage recovery retires the uncertain Apple key
+    /// before registering a fresh key in the same coordinator.
     @MainActor
-    func test_givenUnverifiedAppleAttestationAfterStorageFailure_whenSameCoordinatorRetries_thenPreservesUnknownAppleOutcome() async throws {
+    func test_givenUnverifiedAppleAttestationAfterStorageFailure_whenSameCoordinatorRetries_thenRetiresTheKeyAndRegistersFreshKey() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
         simulatedAppAttestationServices.afterApple = {
             simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = true
@@ -3887,24 +3909,111 @@ extension AppAttestationCoordinatorTests {
                 try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
                 XCTFail("Expected the Apple result storage failure")
             } catch let error as AppAttestationOperationError {
-                XCTAssertEqual(error, .failed)
+                XCTAssertEqual(error, .retry)
             }
             let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
             XCTAssertEqual(original.phase, .requestingAppleAttestationObject)
             simulatedAppAttestationServices.afterApple = nil
             simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = false
             simulatedAppAttestationServices.failPendingRegistrationReadAfterWriteFailure = false
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+            XCTAssertNil(simulatedAppAttestationServices.pending)
+            XCTAssertNotEqual(simulatedAppAttestationServices.registered?.keyId, original.keyId)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 2)
+            XCTAssertEqual(Set(simulatedAppAttestationServices.appleAttestationInputs.map { $0.0 }).count, 2)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+        }
+    }
+
+    /// Checks repeated unknown Apple attestation errors never repeat the old
+    /// key and create at most one fresh key per eligible call.
+    @MainActor
+    func test_givenRepeatedUnknownAppleAttestationErrors_whenLaterCallsRegister_thenUsesOneFreshKeyPerCall() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.appleError = DCError(.unknownSystemFailure)
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            for expectedCalls in 1...2 {
+                do {
+                    try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                    XCTFail("Expected the controlled unknown Apple attestation error")
+                } catch let error as AppAttestationOperationError {
+                    XCTAssertEqual(error, .retry)
+                }
+                XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, expectedCalls)
+                XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, expectedCalls)
+                XCTAssertEqual(simulatedAppAttestationServices.pending?.phase, .requestingAppleAttestationObject)
+                XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
+            }
+            simulatedAppAttestationServices.appleError = nil
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+            let parameter = try await AppAttestation.generateSalesforceAttestationParameter(for: credentials)
+            XCTAssertFalse(parameter.isEmpty)
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 3)
+        XCTAssertEqual(Set(simulatedAppAttestationServices.appleAttestationInputs.map { $0.0 }).count, 3)
+        XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+    }
+
+    /// Checks an unverified Apple request cannot retire changed saved data
+    /// even after its storage access recovers.
+    @MainActor
+    func test_givenUnverifiedAppleAttestationAndChangedSavedData_whenStorageRecovers_thenPreservesItWithoutReplacement() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.afterApple = {
+            simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = true
+            simulatedAppAttestationServices.failPendingRegistrationReadAfterWriteFailure = true
+        }
+        defer { simulatedAppAttestationServices.afterApple = nil }
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
             do {
                 try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
-                XCTFail("Storage recovery cannot authorize another unknown Apple call")
+                XCTFail("Expected the controlled Apple result storage failure")
+            } catch {}
+            simulatedAppAttestationServices.afterApple = nil
+            simulatedAppAttestationServices.pendingKeyRegistrationWriteFails = false
+            simulatedAppAttestationServices.failPendingRegistrationReadAfterWriteFailure = false
+            simulatedAppAttestationServices.pending?.keyId = "changed-synthetic-key"
+            let changed = simulatedAppAttestationServices.pending
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Changed saved data cannot authorize key replacement")
             } catch let error as AppAttestationOperationError {
                 XCTAssertEqual(error, .failed)
             }
-            XCTAssertEqual(simulatedAppAttestationServices.pending, original)
-            XCTAssertNil(simulatedAppAttestationServices.registered)
+            XCTAssertEqual(simulatedAppAttestationServices.pending, changed)
             XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
             XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
             XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
+        }
+    }
+
+    /// Checks verified Apple serverUnavailable inputs survive temporary
+    /// verification-read failures without replacement or a different hash.
+    @MainActor
+    func test_givenSavedAppleServerUnavailableWithTemporaryReadFailure_whenSameCoordinatorRetries_thenReusesExactKeyAndHash() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.unavailableCount = 1
+        simulatedAppAttestationServices.pendingRegistrationReadFailuresAfterSavingStep =
+            .appleAttestationServerUnavailable
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Expected temporary verification failure after Apple unavailability")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .retry)
+            }
+            let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            XCTAssertEqual(original.phase, .appleAttestationServerUnavailable)
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+            XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 2)
+            for input in simulatedAppAttestationServices.appleAttestationInputs {
+                XCTAssertEqual(input.0, original.keyId)
+                XCTAssertEqual(input.1, original.clientDataHash)
+            }
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 1)
+            XCTAssertNil(simulatedAppAttestationServices.pending)
         }
     }
 

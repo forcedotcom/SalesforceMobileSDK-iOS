@@ -234,9 +234,9 @@ extension AppAttestationCoordinator {
             }
 
             // Restore the indication that an Apple or Salesforce request may
-            // have started, preserving the inputs and unknown result. Apple
-            // attestation remains blocked; Salesforce registration may resend
-            // the saved payload. Use a newer revision than either observed.
+            // have started, preserving the inputs and unknown result. A
+            // later call may retire an uncertain Apple key or resend the
+            // saved Salesforce payload. Use a newer observed revision.
             var unknown = intent
             unknown.revision = max(stored.revision, intent.revision)
             try unknown.advance(to: intent.phase)
@@ -251,8 +251,8 @@ extension AppAttestationCoordinator {
             }
         } catch {
             // Retain the exact started request when restoration cannot be
-            // verified. Only an unchanged Salesforce registration payload may
-            // be revalidated for resend; unknown Apple calls stay blocked.
+            // verified. Revalidate unchanged data before retiring an uncertain
+            // Apple key or resending the saved Salesforce registration payload.
             unverifiedStartedAppAttestationRequest = intent
         }
     }

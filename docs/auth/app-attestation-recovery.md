@@ -73,14 +73,14 @@ that no accepted key exists and replaces the unfinished attempt with a fresh
 key-generation attempt. It makes at most one new Apple key-generation call; a
 failure leaves progress for another eligible invocation.
 
-An interruption while requesting an Apple attestation object can leave the
-Apple outcome unknown. These methods preserve
-the saved progress and return `failed` when no supported continuation exists.
-They expose no general reset operation. This differs from Apple's
-confirmed `serverUnavailable` result: a later eligible call with matching device,
-Salesforce host and OAuth client ID can reuse its exact saved key identifier and
-challenge hash. Confirmed Salesforce acceptance can be completed locally without
-another registration request.
+When an Apple attestation request has no saved outcome, a later eligible call
+can retire that unfinished key and start one fresh key-registration attempt.
+It never repeats the uncertain Apple request using the old key. This requires
+verified, compatible saved data proving Salesforce registration had not started.
+Confirmed, readable Apple `serverUnavailable` progress instead reuses the exact
+saved key identifier and challenge hash, including after temporary verification
+read failures. Confirmed Salesforce acceptance finishes locally without another
+registration request. No general reset operation is exposed.
 
 ## Registering an App Attest key with Salesforce and generating assertions
 
