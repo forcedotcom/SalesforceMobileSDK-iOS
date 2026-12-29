@@ -198,7 +198,7 @@ public class AppAttestation: NSObject {
         // login attempt.
         let credentialIdentifiersAndValidity = await MainActor.run {
             () -> AppAttestationCredentialIdentifiersAndValidity? in
-            try? credentialIdentifiersAndValidity(for: credentials)
+            try? Self.credentialIdentifiersAndValidity(for: credentials)
         }
         guard let credentialIdentifiersAndValidity else {
             return nil
