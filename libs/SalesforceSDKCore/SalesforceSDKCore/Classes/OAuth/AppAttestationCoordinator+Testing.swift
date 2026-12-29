@@ -117,6 +117,11 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
                     throw InternalAppAttestationRecoveryError
                         .noSavedAppAttestKeyIdentifierForAssertion
                 }
+                guard registered.unusable != true else {
+                    throw InternalAppAttestationRecoveryError.unsupportedAppAttestationRecovery(
+                        .appleAppAttestKeyIsUnusable
+                    )
+                }
                 let salesforceAttestationParameter = try await freshSalesforceAttestationParameter(
                     for: requestIdentifiers,
                     key: registered.keyId,
@@ -131,7 +136,8 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
                         .noSavedAttemptToRegisterAppAttestKeyWithSalesforce
                 }
                 guard pending.phase == .appleAttestationServerUnavailable,
-                    savedKeyAndRegistrationData.registered == nil
+                    (savedKeyAndRegistrationData.registered == nil
+                    || savedKeyAndRegistrationData.registered == pending.retiredAcceptedKey)
                 else {
                     throw unsupportedSavedKeyActionError(pending)
                 }
@@ -148,6 +154,7 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
             case .finishSavingSalesforceAppAttestKeyAcceptance:
                 guard var pending = savedKeyAndRegistrationData.pending else {
                     if let registered = savedKeyAndRegistrationData.registered,
+                        registered.unusable != true,
                         registered.registrationOperation != nil,
                         registered.registrationRequestIdentifiers == requestIdentifiers
                     {
@@ -162,7 +169,9 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
                 else {
                     throw unsupportedSavedKeyActionError(pending)
                 }
-                let already = savedKeyAndRegistrationData.registered != nil
+                let already = savedKeyAndRegistrationData.registered.map {
+                    acceptedAppAttestKeyMatchesSavedAttempt($0, matches: pending)
+                } == true
                 try versionSavedKeyAttemptForRequestValidity(
                     &pending,
                     credentialIdentifiersAndValidity: credentialIdentifiersAndValidity
@@ -271,12 +280,15 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
         -> Set<SavedAppAttestationAction>
     {
         var operations: Set<SavedAppAttestationAction> = []
-        if savedKeyAndRegistrationData.registered != nil {
+        if let registered = savedKeyAndRegistrationData.registered,
+            registered.unusable != true
+        {
             operations.insert(.generateSalesforceAttestationParameter)
         }
         if let pending = savedKeyAndRegistrationData.pending {
             if pending.phase == .appleAttestationServerUnavailable,
-                savedKeyAndRegistrationData.registered == nil
+                (savedKeyAndRegistrationData.registered == nil
+                    || savedKeyAndRegistrationData.registered == pending.retiredAcceptedKey)
             {
                 operations.insert(.retryAppleAttestationAndRegisterKeyWithSalesforce)
             }
@@ -286,6 +298,7 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
                 operations.insert(.finishSavingSalesforceAppAttestKeyAcceptance)
             }
         } else if let registered = savedKeyAndRegistrationData.registered,
+            registered.unusable != true,
             registered.registrationOperation != nil,
             registered.registrationRequestIdentifiers == requestIdentifiers
         {

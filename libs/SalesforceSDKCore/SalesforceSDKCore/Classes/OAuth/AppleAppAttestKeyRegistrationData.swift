@@ -249,11 +249,17 @@ extension AppAttestation {
         /// or Mobile SDK JSON wrapper.
         var attestation: Data?
 
+        /// Previous Salesforce-accepted key retired after Apple invalidKey.
+        /// Retains the exact record this replacement may supersede; nil for
+        /// registration without a retired accepted key.
+        var retiredAcceptedKey: AttestationKeychainItem? = nil
+
         // Keep the JSON field names used by saved attempts to register a key.
         /// JSON keys for a saved attempt to register an Apple App Attest key
         /// with Salesforce.
         private enum CodingKeys: String, CodingKey {
             case schemaVersion, revision, attemptId, keyId, clientDataHash, phase, attestation
+            case retiredAcceptedKey
             case requestIdentifiers = "context"
         }
 
@@ -284,6 +290,19 @@ extension AppAttestation {
         var hasValidShape: Bool {
             guard [1, 2].contains(schemaVersion), revision >= 0 else {
                 return false
+            }
+
+            // Replacement authority must identify this device's retired key,
+            // independently of any newly generated replacement key.
+            if let retiredAcceptedKey {
+                guard schemaVersion == 2,
+                    retiredAcceptedKey.unusable == true,
+                    !retiredAcceptedKey.keyId.isEmpty,
+                    retiredAcceptedKey.attestationId == requestIdentifiers.attestationId,
+                    retiredAcceptedKey.keyId != keyId
+                else {
+                    return false
+                }
             }
 
             // Key generation may be saved before Apple returns a key

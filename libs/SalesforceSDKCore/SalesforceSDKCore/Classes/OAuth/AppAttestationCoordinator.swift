@@ -191,7 +191,8 @@ actor AppAttestationCoordinator {
                 requestValidity: credentialIdentifiersAndValidity.requestValidity
             )
             if savedKeyAndRegistrationData.pending == nil,
-                savedKeyAndRegistrationData.registered != nil
+                let registered = savedKeyAndRegistrationData.registered,
+                registered.unusable != true
             {
                 return
             }
@@ -245,9 +246,11 @@ actor AppAttestationCoordinator {
             try AppAttestation.preserveCancellation(error)
             throw AppAttestationOperationError.failed
         }
-        guard let key = initial.registered?.keyId else {
+        guard let registered = initial.registered, registered.unusable != true else {
             throw AppAttestationOperationError.failed
         }
+
+        let key = registered.keyId
 
         // Generate the parameter and classify failure only after rechecking
         // the original request.

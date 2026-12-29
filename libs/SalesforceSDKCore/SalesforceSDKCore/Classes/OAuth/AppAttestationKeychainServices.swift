@@ -35,8 +35,9 @@ import Security
 struct AppAttestationKeychainServices {
     // MARK: - Accepted App Attest Key Storage
 
-    /// Returns the saved App Attest key identifier Salesforce accepted for the
-    /// supplied Mobile SDK device identifier, or nil if none matches.
+    /// Returns the usable App Attest key identifier Salesforce accepted for
+    /// the supplied Mobile SDK device identifier. Returns nil when absent or
+    /// marked unusable, preserving a retired record for replacement checks.
     /// Removes a saved association for a different Mobile SDK device
     /// identifier and throws if Keychain access or removal fails. Does not
     /// delete Apple's App Attest private key.
@@ -45,8 +46,8 @@ struct AppAttestationKeychainServices {
     /// to match against the saved App Attest key.
     ///
     /// - Returns: The Apple App Attest key identifier Salesforce accepted for
-    /// the supplied Mobile SDK device identifier, or `nil` if no matching
-    /// saved identifier exists.
+    /// the supplied Mobile SDK device identifier, or `nil` if absent or
+    /// marked unusable.
     var readSalesforceAcceptedAppAttestKeyIdentifier: (String) throws -> String? = {
         sdkDeviceIdentifier in
         try Self.readSalesforceAcceptedAppAttestKeyIdentifier(
@@ -184,7 +185,8 @@ struct AppAttestationKeychainServices {
     /// association for a different Mobile SDK device identifier.
     ///
     /// - Returns: The matching Apple App Attest key identifier, or nil when
-    /// absent or after stale-association removal succeeds.
+    /// absent, retired after Apple invalidKey, or after stale-association
+    /// removal succeeds.
     ///
     /// Intended for use by AppAttestationKeychainServices only. Supplying a
     /// replacement removal function is intended for testing purposes only.
@@ -208,7 +210,7 @@ struct AppAttestationKeychainServices {
             from: data
         )
         if item.attestationId == sdkDeviceIdentifier {
-            return item.keyId
+            return item.unusable == true ? nil : item.keyId
         }
         // The saved Mobile SDK device identifier differs from the current one.
         // Remove its saved App Attest key identifier; stop if Keychain removal

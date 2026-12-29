@@ -85,11 +85,6 @@ extension AppAttestationCoordinator {
                 throw InternalAppAttestationRecoveryError
                     .appleResultOrSavedAppAttestDataInvalidForRequest
             }
-            guard registered.unusable != true else {
-                throw InternalAppAttestationRecoveryError.unsupportedAppAttestationRecovery(
-                    .appleAppAttestKeyIsUnusable
-                )
-            }
         }
         if let pending {
             guard pending.hasValidShape else {
@@ -108,9 +103,11 @@ extension AppAttestationCoordinator {
                     .appleResultOrSavedAppAttestDataInvalidForRequest
             }
             if let registered {
-                guard pending.phase == .salesforceAppAttestKeyAcceptanceSaved,
-                    acceptedAppAttestKeyMatchesSavedAttempt(registered, matches: pending)
-                else {
+                let isRetiredKeyForReplacement = registered.unusable == true
+                    && pending.retiredAcceptedKey == registered
+                let isConfirmedAcceptedKey = pending.phase == .salesforceAppAttestKeyAcceptanceSaved
+                    && acceptedAppAttestKeyMatchesSavedAttempt(registered, matches: pending)
+                guard isRetiredKeyForReplacement || isConfirmedAcceptedKey else {
                     throw InternalAppAttestationRecoveryError
                         .appleResultOrSavedAppAttestDataInvalidForRequest
                 }
@@ -213,7 +210,8 @@ extension AppAttestationCoordinator {
                 stored.attemptId == intent.attemptId,
                 stored.requestIdentifiers == intent.requestIdentifiers,
                 stored.keyId == intent.keyId,
-                stored.clientDataHash == intent.clientDataHash
+                stored.clientDataHash == intent.clientDataHash,
+                stored.retiredAcceptedKey == intent.retiredAcceptedKey
             else {
                 unverifiedStartedAppAttestationRequest = intent
                 return
@@ -279,7 +277,8 @@ extension AppAttestationCoordinator {
             stored.keyId == pending.keyId,
             stored.clientDataHash == pending.clientDataHash,
             stored.phase == pending.phase,
-            stored.attestation == pending.attestation
+            stored.attestation == pending.attestation,
+            stored.retiredAcceptedKey == pending.retiredAcceptedKey
         else {
             throw AppAttestation.InternalAppAttestationError
                 .originalRequestInvalidatedOrSavedAppAttestDataChanged

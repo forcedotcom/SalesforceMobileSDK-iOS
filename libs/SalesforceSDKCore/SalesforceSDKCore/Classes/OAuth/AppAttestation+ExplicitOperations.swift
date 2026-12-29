@@ -33,8 +33,12 @@ extension AppAttestation {
     // MARK: - Apple App Attest Key Registration with Salesforce
 
     /// Registers an Apple App Attest key with Salesforce or completes local
-    /// storage of Salesforce's confirmed key acceptance. Repeating a
-    /// successful call makes no further request to register that key.
+    /// storage of Salesforce's confirmed key acceptance. Can retire a pending
+    /// key after an unknown key-generation or Apple attestation result, or an
+    /// Apple invalidKey rejection. Can retire an accepted key after Apple
+    /// invalidKey during assertion generation. Repeating a successful call
+    /// makes no further request to register that usable key.
+    ///
     /// - Parameter credentials: Exact SDK credential object for the intended
     /// account or active authentication attempt. domain is its Salesforce
     /// authentication host, clientId is the Salesforce OAuth client ID, and
@@ -86,8 +90,9 @@ extension AppAttestation {
     // MARK: - Salesforce Attestation Parameter Generation
 
     /// Returns a Salesforce attestation parameter containing a fresh Apple
-    /// assertion in Mobile SDK's base64 JSON wrapper. Requires an App Attest
-    /// key already accepted by Salesforce and does not register a key.
+    /// assertion in Mobile SDK's base64 JSON wrapper. Requires a usable Apple
+    /// App Attest key already accepted by Salesforce. Does not register or
+    /// replace a key.
     ///
     /// - Parameter credentials: Exact SDK credentials for the intended account
     /// or active authentication attempt, including its Salesforce

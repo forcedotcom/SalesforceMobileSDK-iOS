@@ -88,6 +88,21 @@ one fresh attempt. Repeated rejection returns control to the caller rather than
 starting an internal retry loop. Confirmed `serverUnavailable` remains a same-
 key, same-hash retry.
 
+If Apple returns `invalidKey` while generating an assertion with a Salesforce-
+accepted key, Mobile SDK marks that key unusable and stops selecting it for
+assertions. A later registration or eligible optional-preparation call generates
+a fresh key and requests Salesforce registration. The old registration details
+remain retired while replacement is pending; they are replaced only after a
+successful Salesforce response and verified local storage of the new accepted
+key. Interrupted replacement resumes its saved new key and payload instead of
+creating another replacement merely because the Salesforce response was lost.
+
+The assertion-only `generateSalesforceAttestationParameter(for:)` method never
+registers a replacement. Use the registration method, or normal optional SDK
+preparation, before requesting an assertion from a replacement key. Salesforce
+can reject the fresh registration; Mobile SDK never treats that failure as
+acceptance and never overwrites an unrelated accepted-key record.
+
 ## Registering an App Attest key with Salesforce and generating assertions
 
 `AppAttestation.registerAppAttestKeyWithSalesforce(for:)` registers an Apple App Attest key with
@@ -138,12 +153,12 @@ can use it without clearing the earlier request's pending cleanup.
 - `failed`: this operation has no known supported safe retry or concrete
   prerequisite. This does not mean every later authenticated workflow is unusable.
 
-Cancellation retains its native error and is not an instruction to retry. Unknown
-Apple or Salesforce outcomes, unusable App Attest keys, saved App Attest data
-that conflicts with the intended request, and Keychain reads, writes or removals
-whose results could not be verified cannot be made retryable by erasing
-evidence. There is no
-supported reset, rekey, reinstall or private-key export instruction in this API.
+Cancellation retains its native error and is not an instruction to retry. Key
+retirement is limited to the verified recovery cases described above. Conflicting
+request identifiers, changed saved data and Keychain results that cannot be
+verified remain preserved failures. Apps receive no general key-erasure,
+reinstall or private-key export instruction; Mobile SDK manages supported
+retirement and fresh registration internally.
 
 ```swift
 @MainActor

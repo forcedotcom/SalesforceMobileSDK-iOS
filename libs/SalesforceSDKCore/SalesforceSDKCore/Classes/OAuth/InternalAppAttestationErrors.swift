@@ -120,8 +120,8 @@ enum InternalAppAttestationRecoveryError: Error, Equatable {
 
 // MARK: - Unsupported Saved Actions
 
-/// Internal reason Mobile SDK cannot complete the requested saved step for an
-/// App Attest key; none supplies a reset or replacement-key instruction.
+/// Internal reason the requested App Attestation operation cannot use the
+/// supplied saved key or registration data.
 enum UnsupportedSavedAppAttestationActionReason: Equatable, Sendable {
     /// Apple has reported the local App Attest key cannot be used.
     case appleAppAttestKeyIsUnusable
