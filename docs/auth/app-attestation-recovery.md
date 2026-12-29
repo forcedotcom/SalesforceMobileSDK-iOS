@@ -57,6 +57,13 @@ attestation object is regenerated for this resend, and no OAuth request is
 automatically repeated. Salesforce can still reject the request; no indefinite
 challenge lifetime is assumed.
 
+Salesforce HTTP 4xx responses other than 408, 425 and 429 are reported as `failed`
+by the explicit registration method. Request timeouts (408), too-early responses
+(425) and throttling (429) remain retryable, along with unknown Salesforce
+outcomes and server errors. A failure category does not erase the saved payload
+or permanently prevent a later eligible call from resending it. A retry does not
+guarantee that Salesforce will accept the request.
+
 After a temporary Keychain failure, a later eligible call can resume once the
 original saved Salesforce registration data can be verified. Changed or
 unverifiable saved data remains preserved and cannot authorize a resend.

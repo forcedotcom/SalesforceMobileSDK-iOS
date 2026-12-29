@@ -560,6 +560,21 @@ extension AppAttestationCoordinator {
         case .salesforceAppAttestKeyAcceptanceSaved:
             return AppAttestationOperationError.retry
         case .registeringAppAttestKeyWithSalesforce:
+            // A resend must first save a newer revision of this attempt.
+            guard pending.revision < Int.max else {
+                return AppAttestationOperationError.failed
+            }
+
+            // A confirmed client-error response rejects this payload. Keep
+            // timeout, too-early and throttling responses retryable; preserve
+            // the saved payload even when reporting a definitive rejection.
+            if case .apiFailed(_, _, let response) = error as? RestClientError,
+                let status = (response as? HTTPURLResponse)?.statusCode,
+                (400...499).contains(status),
+                ![408, 425, 429].contains(status)
+            {
+                return AppAttestationOperationError.failed
+            }
             return AppAttestationOperationError.retry
         case .appleAppAttestKeyIdentifierSaved:
             if Self.isTemporarySalesforceChallengeFailure(error)

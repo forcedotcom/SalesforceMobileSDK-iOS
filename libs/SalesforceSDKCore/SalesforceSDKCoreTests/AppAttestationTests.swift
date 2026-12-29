@@ -3928,6 +3928,130 @@ extension AppAttestationCoordinatorTests {
         }
     }
 
+    /// Checks definitive Salesforce client-error responses report failed,
+    /// while waiting responses and server errors keep registration retryable.
+    @MainActor
+    func test_givenSalesforceRegistrationHTTPFailures_whenPublicMethodRuns_thenDistinguishesRejectionFromTemporaryOutcomes() async throws {
+        let cases: [(Int, AppAttestationOperationError)] = [
+            (400, .failed), (401, .failed), (403, .failed), (404, .failed),
+            (409, .failed), (422, .failed), (408, .retry), (425, .retry),
+            (429, .retry), (500, .retry), (503, .retry)
+        ]
+        for (status, expected) in cases {
+            let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration(
+                at: .registeringAppAttestKeyWithSalesforce
+            )
+            let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: URL(string: "https://example.invalid/mobile/attest/registerkey")!,
+                statusCode: status,
+                httpVersion: nil,
+                headerFields: nil
+            ))
+            simulatedAppAttestationServices.salesforceAppAttestKeyOperation = { _, _, _ in
+                throw RestClientError.apiFailed(
+                    response: ["error": "synthetic_registration_failure"],
+                    underlyingError: NSError(domain: "synthetic.salesforce.registration", code: status),
+                    urlResponse: response
+                )
+            }
+            try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+                for _ in 0..<2 {
+                    do {
+                        try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                        XCTFail("Expected the controlled HTTP registration failure")
+                    } catch let error as AppAttestationOperationError {
+                        XCTAssertEqual(error, expected, "HTTP \(status)")
+                    }
+                }
+            }
+            let retained = try XCTUnwrap(simulatedAppAttestationServices.pending)
+            XCTAssertEqual(retained.phase, .registeringAppAttestKeyWithSalesforce)
+            XCTAssertEqual(retained.attemptId, original.attemptId)
+            XCTAssertEqual(retained.requestIdentifiers, original.requestIdentifiers)
+            XCTAssertEqual(retained.keyId, original.keyId)
+            XCTAssertEqual(retained.clientDataHash, original.clientDataHash)
+            XCTAssertEqual(retained.attestation, original.attestation)
+            XCTAssertNil(simulatedAppAttestationServices.registered)
+            XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 2)
+            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+            XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
+            XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
+        }
+    }
+
+    /// Checks reporting a definitive rejection does not permanently prevent a
+    /// later eligible call from resending the original registration payload.
+    @MainActor
+    func test_givenDefinitiveSalesforceRegistrationRejection_whenLaterCallSucceeds_thenUsesOriginalPayloadAndGeneratesParameter() async throws {
+        let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration(
+            at: .registeringAppAttestKeyWithSalesforce
+        )
+        let original = try XCTUnwrap(simulatedAppAttestationServices.pending)
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: URL(string: "https://example.invalid/mobile/attest/registerkey")!,
+            statusCode: 400,
+            httpVersion: nil,
+            headerFields: nil
+        ))
+        simulatedAppAttestationServices.salesforceAppAttestKeyOperation = { _, _, _ in
+            throw RestClientError.apiFailed(
+                response: ["error": "invalid_attestation"],
+                underlyingError: URLError(.networkConnectionLost),
+                urlResponse: response
+            )
+        }
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("Expected the controlled definitive Salesforce rejection")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .failed)
+            }
+            XCTAssertNil(simulatedAppAttestationServices.registered)
+            XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
+            simulatedAppAttestationServices.salesforceAppAttestKeyOperation = nil
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+            let parameter = try await AppAttestation.generateSalesforceAttestationParameter(
+                for: credentials
+            )
+            XCTAssertFalse(parameter.isEmpty)
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 2)
+        for input in simulatedAppAttestationServices.salesforceAppAttestKeyInputs {
+            XCTAssertEqual(input.0, original.requestIdentifiers)
+            XCTAssertEqual(input.1, original.keyId)
+            XCTAssertEqual(input.2, original.attestation?.base64EncodedString())
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+        XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, original.keyId)
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+    }
+
+    /// Checks an exhausted saved revision reports failure instead of promising
+    /// a retry that cannot advance registration or send its payload.
+    @MainActor
+    func test_givenSalesforceRegistrationRevisionLimit_whenPublicMethodRuns_thenFailsWithoutSending() async throws {
+        let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration(
+            at: .registeringAppAttestKeyWithSalesforce
+        )
+        simulatedAppAttestationServices.pending?.revision = Int.max
+        let original = simulatedAppAttestationServices.pending
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            do {
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                XCTFail("The saved revision cannot advance")
+            } catch let error as AppAttestationOperationError {
+                XCTAssertEqual(error, .failed)
+            }
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.pending, original)
+        XCTAssertNil(simulatedAppAttestationServices.registered)
+        XCTAssertEqual(simulatedAppAttestationServices.serviceCallAndKeychainWriteCounts, [0, 0, 0, 0, 0, 0, 0])
+    }
+
     @MainActor
     func test_givenRepeatedSalesforceRegistrationFailures_whenSamePublicMethodRepeats_thenRetainsPayloadWithoutFalseSuccess() async throws {
         let simulatedAppAttestationServices = SimulatedAppAttestationServices()
