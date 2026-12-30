@@ -2969,6 +2969,9 @@ extension AppAttestationCoordinatorTests {
                 AppAttestation.invalidateAppAttestationAccountObject(account)
             }
             let refresher = SFOAuthSessionRefresher(credentials: credentials)
+            // Keep SFOAuthSessionRefresher alive through its test callbacks.
+            // This lifetime control is intended for testing purposes only.
+            defer { withExtendedLifetime(refresher) {} }
             let delivered = expectation(description: "Normal refresh result")
             await AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
                 refresher.refreshSession(completion: { _ in
@@ -6902,6 +6905,9 @@ extension AppAttestationCoordinatorTests {
             try await AppAttestation.$appAttestationCoordinatorOverride.withValue(services.makeAppAttestationCoordinator()) {
                 let original = try AppAttestation.credentialIdentifiersAndValidity(for: credentials)
                 let refresher = SFOAuthSessionRefresher(credentials: credentials)
+                // Keep SFOAuthSessionRefresher alive through its test callbacks.
+                // This lifetime control is intended for testing purposes only.
+                defer { withExtendedLifetime(refresher) {} }
                 let finished = expectation(description: "Controlled refresh response delivered")
                 refresher.refreshSession(completion: { _ in
                     XCTFail("Expected the synthetic OAuth rejection")
