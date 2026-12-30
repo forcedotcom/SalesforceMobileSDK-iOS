@@ -87,19 +87,12 @@
 /// Attestation credentials.
 + (void)trackAppAttestationAccountCredentials:(SFUserAccount *)account;
 
-/// Invalidates App Attestation checks for the supplied Mobile SDK account
-/// without recording a logout.
+/// Permanently invalidates issued App Attestation checks for the supplied
+/// Mobile SDK account.
 ///
 /// - Parameter account: Mobile SDK account whose issued App Attestation
 /// validity checks are invalidated.
 + (void)invalidateAppAttestationAccountObject:(SFUserAccount *)account;
-
-/// Invalidates App Attestation checks and records the supplied Mobile SDK
-/// account as logged out.
-///
-/// - Parameter account: Mobile SDK account being logged out; its credential
-/// identifiers remain marked as logged out.
-+ (void)invalidateAppAttestationAccountAndRememberLogout:(SFUserAccount *)account;
 
 /// Tracks the exact OAuthCredentials object for an active Mobile SDK Native
 /// Login attempt.
@@ -111,8 +104,7 @@
 + (void)trackAppAttestationNativeLoginAttemptCredentials:(NSUUID *)attempt
                                              credentials:(SFOAuthCredentials *)credentials;
 
-/// Invalidates App Attestation checks created for this authentication attempt
-/// without declaring an unrelated account logged out.
+/// Invalidates App Attestation checks created for this authentication attempt.
 ///
 /// - Parameter attempt: SDK authentication-attempt object or native-login
 /// attempt UUID whose App Attestation checks are invalidated.
@@ -837,7 +829,7 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
     // End App Attestation checks before the account enters LoggingOut.
     [_accountsLock lock];
-    [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:user];
+    [SFSDKAppAttestation invalidateAppAttestationAccountObject:user];
     BOOL loggingOutTransitionSucceeded = [user transitionToLoginState:SFUserAccountLoginStateLoggingOut];
     [_accountsLock unlock];
     if (!loggingOutTransitionSucceeded) {
@@ -2125,7 +2117,7 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     // Invalidate App Attestation checks for every cached SDK account before
     // removing the accounts from the account map.
     for (SFUserAccount *account in _userAccountMap.allValues) {
-        [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:account];
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:account];
     }
     _currentUser = nil;
     [_userAccountMap removeAllObjects];
@@ -2166,9 +2158,9 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
         }
 
     } else {
-        [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:userAccount];
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:userAccount];
         if (previousAccount && previousAccount != userAccount) {
-            [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:previousAccount];
+            [SFSDKAppAttestation invalidateAppAttestationAccountObject:previousAccount];
         }
     }
     [_accountsLock unlock];
@@ -2181,10 +2173,10 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
     // End checks for both the requested account and a different cached
     // instance.
-    [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:user];
+    [SFSDKAppAttestation invalidateAppAttestationAccountObject:user];
     SFUserAccount *cachedAccount = self.userAccountMap[user.accountIdentity];
     if (cachedAccount && cachedAccount != user) {
-        [SFSDKAppAttestation invalidateAppAttestationAccountAndRememberLogout:cachedAccount];
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:cachedAccount];
     }
     success = [self.accountPersister deleteAccountForUser:user error:error];
 

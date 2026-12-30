@@ -141,7 +141,7 @@ extension AppAttestation {
     /// Attestation credentials.
     @objc(trackAppAttestationAccountCredentials:)
     static func trackAppAttestationAccountCredentials(_ account: UserAccount) {
-        trackAppAttestationAccountCredentials(account, afterSuccessfulAuthentication: false)
+        trackAppAttestationAccountCredentials(account, authenticationValidity: nil)
     }
 
     /// Tracks a Mobile SDK account after successful authentication, provided
@@ -158,7 +158,6 @@ extension AppAttestation {
     ) {
         trackAppAttestationAccountCredentials(
             account,
-            afterSuccessfulAuthentication: true,
             authenticationValidity: attempt.appAttestationRequestValidity
         )
     }
@@ -220,16 +219,14 @@ extension AppAttestation {
 
     // MARK: - Invalidation
 
-    /// Invalidates App Attestation checks for this authentication attempt
-    /// without marking an unrelated authenticated account as logged out.
+    /// Invalidates App Attestation checks for this authentication attempt.
     ///
     /// - Parameter attempt: SDK authentication-attempt object or native-login
     /// attempt UUID whose App Attestation checks are invalidated.
     @objc(invalidateAppAttestationLoginAttempt:)
     static func invalidateAppAttestationLoginAttempt(_ attempt: NSObject) {
         appAttestationAccountAndLoginAttemptTracker.invalidate(
-            account: attempt,
-            rememberingLogout: false
+            account: attempt
         )
     }
 
@@ -243,46 +240,31 @@ extension AppAttestation {
         appAttestationAccountAndLoginAttemptTracker.invalidate(credentials: credentials)
     }
 
-    /// Invalidates App Attestation checks for the supplied Mobile SDK account
-    /// without recording a logout.
+    /// Permanently invalidates issued App Attestation checks for the supplied
+    /// Mobile SDK account.
     ///
     /// - Parameter account: Mobile SDK user account associated with the App
     /// Attestation credentials.
     @objc(invalidateAppAttestationAccountObject:)
     static func invalidateAppAttestationAccountObject(_ account: UserAccount) {
         appAttestationAccountAndLoginAttemptTracker.invalidate(
-            account: account,
-            rememberingLogout: false
+            account: account
         )
-    }
-
-    /// Invalidates App Attestation checks and records the supplied Mobile SDK
-    /// account as logged out.
-    ///
-    /// - Parameter account: Mobile SDK user account associated with the App
-    /// Attestation credentials.
-    @objc(invalidateAppAttestationAccountAndRememberLogout:)
-    static func invalidateAppAttestationAccountAndRememberLogout(_ account: UserAccount) {
-        appAttestationAccountAndLoginAttemptTracker.invalidate(account: account)
     }
 
     // MARK: - Credential Helpers
 
-    /// Updates App Attestation tracking for a Mobile SDK account,
-    /// distinguishing ordinary account persistence from successful
-    /// authentication.
+    /// Updates App Attestation tracking for an eligible Mobile SDK account,
+    /// subject to any required authentication-attempt validity check.
     ///
     /// - Parameter account: Mobile SDK user account associated with the App
     /// Attestation credentials.
-    /// - Parameter afterSuccessfulAuthentication: Whether these credentials
-    /// have just completed successful Mobile SDK authentication.
     /// - Parameter authenticationValidity: Validity check required while
     /// recording the successfully authenticated Mobile SDK account, or nil
     /// when none is supplied.
     private static func trackAppAttestationAccountCredentials(
         _ account: UserAccount,
-        afterSuccessfulAuthentication: Bool,
-        authenticationValidity: AppAttestationRequestValidity? = nil
+        authenticationValidity: AppAttestationRequestValidity?
     ) {
         let credentials = account.credentials
         objc_sync_enter(credentials)
@@ -296,7 +278,6 @@ extension AppAttestation {
             credentialIdentifiers: credentialIdentifiers,
             eligible: account.loginState == .loggedIn && !account.isUserDeleted
                 && validSalesforceAppAttestationCredentialIdentifiers(credentialIdentifiers),
-            afterSuccessfulAuthentication: afterSuccessfulAuthentication,
             authenticationValidity: authenticationValidity
         )
     }

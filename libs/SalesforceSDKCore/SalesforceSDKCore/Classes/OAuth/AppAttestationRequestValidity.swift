@@ -148,16 +148,16 @@ extension AppAttestation {
     // MARK: - Account and Authentication Attempt Tracking
 
     /// Tracks Mobile SDK accounts and authentication attempts with their exact
-    /// OAuthCredentials objects and App Attestation validity checks. Logged-
-    /// out credential sets remain unavailable until successful authentication.
+    /// OAuthCredentials objects and App Attestation validity checks. Checks
+    /// captured by invalidated operations remain invalid when new eligible
+    /// accounts or authentication attempts are tracked.
     final class AppAttestationAccountAndLoginAttemptTracker: @unchecked Sendable {
 
         // MARK: - Credential Tracking
 
         /// Updates App Attestation tracking for the supplied Mobile SDK
-        /// account and credentials or authentication attempt. Logged-out
-        /// credential sets require successful authentication before tracking
-        /// can be renewed.
+        /// account and credentials or authentication attempt. Replacing an
+        /// invalidated check does not make its original operation valid again.
         ///
         /// - Parameter account: Mobile SDK user account or authentication-
         /// attempt object associated with these credentials.
@@ -168,9 +168,6 @@ extension AppAttestation {
         /// from the credentials.
         /// - Parameter eligible: Whether this Mobile SDK account or
         /// authentication attempt is eligible for Salesforce App Attestation.
-        /// - Parameter afterSuccessfulAuthentication: Whether these
-        /// credentials have just completed successful Mobile SDK
-        /// authentication.
         /// - Parameter isLoginAttempt: Whether these credentials belong to an
         /// active Mobile SDK authentication attempt.
         /// - Parameter parent: Validity check for the authentication attempt
@@ -183,7 +180,6 @@ extension AppAttestation {
             credentials: AnyObject,
             credentialIdentifiers: AppAttestationCredentialIdentifiers,
             eligible: Bool,
-            afterSuccessfulAuthentication: Bool = false,
             isLoginAttempt: Bool = false,
             parent: AppAttestationRequestValidity? = nil,
             authenticationValidity: AppAttestationRequestValidity? = nil
@@ -196,7 +192,6 @@ extension AppAttestation {
             // eligible.
             guard eligible else {
                 if let previous {
-                    loggedOutCredentialIdentifiers.insert(previous.credentialIdentifiers)
                     previous.requestValidity.invalidate()
                 }
                 return
@@ -213,21 +208,12 @@ extension AppAttestation {
                 return
             }
 
-            // Replace the tracked relationship without reviving logged-out
-            // credentials.
+            // A replacement check never reactivates invalidated checks held
+            // by earlier App Attestation calls.
             let publish = {
                 // End the previous account/request check before considering
                 // its replacement.
                 previous?.requestValidity.invalidate()
-                guard
-                    afterSuccessfulAuthentication || isLoginAttempt
-                        || !self.loggedOutCredentialIdentifiers.contains(credentialIdentifiers)
-                else {
-                    return
-                }
-                if afterSuccessfulAuthentication {
-                    self.loggedOutCredentialIdentifiers.remove(credentialIdentifiers)
-                }
                 self.credentials.object(forKey: credentials)?.requestValidity.invalidate()
                 let binding = TrackedCredentials(
                     account: account,
@@ -337,20 +323,15 @@ extension AppAttestation {
         }
 
         /// Invalidates App Attestation checks for the supplied Mobile SDK
-        /// account or authentication attempt. When rememberingLogout is true,
-        /// records its credential identifiers as logged out.
+        /// account or authentication attempt. Checks already issued for that
+        /// account or attempt remain permanently invalid.
         ///
         /// - Parameter account: Mobile SDK user account associated with the
         /// App Attestation credentials.
-        /// - Parameter rememberingLogout: Whether to remember this credential
-        /// set as logged out until successful Mobile SDK authentication.
-        func invalidate(account: AnyObject, rememberingLogout: Bool = true) {
+        func invalidate(account: AnyObject) {
             accountTrackingLock.lock()
             defer { accountTrackingLock.unlock() }
             if let binding = accounts.object(forKey: account) {
-                if rememberingLogout {
-                    loggedOutCredentialIdentifiers.insert(binding.credentialIdentifiers)
-                }
                 binding.requestValidity.invalidate()
             }
         }
@@ -421,12 +402,8 @@ extension AppAttestation {
         // Keychain-write closures must preserve this order.
 
         /// Protects tracked App Attestation accounts, authentication attempts,
-        /// credentials and logged-out credential identifiers against
-        /// concurrent changes.
+        /// credentials against concurrent changes.
         private let accountTrackingLock = NSLock()
-
-        /// Mobile SDK credential sets remembered as logged out.
-        private var loggedOutCredentialIdentifiers: Set<AppAttestationCredentialIdentifiers> = []
 
         /// Tracked credentials indexed by their exact Mobile SDK account or
         /// authentication-attempt object.

@@ -540,6 +540,10 @@ final class AppAttestationCoordinatorTests: XCTestCase {
         /// for testing purposes only.
         var afterAppleAssertion: (() -> Void)?
 
+        /// Replaces the asynchronous Apple assertion response. This is
+        /// intended for testing purposes only.
+        var appleAssertionOperation: (() async throws -> Data)?
+
         /// Injects one failure after saving the initial Apple key-generation
         /// step. This is intended for testing purposes only.
         var failInitialPendingWriteAfterSaving = false
@@ -623,6 +627,10 @@ final class AppAttestationCoordinatorTests: XCTestCase {
                     generateAppleAssertion: { key, hash in
                         self.appleAssertionInputs.append((key, hash))
                         self.afterAppleAssertion?()
+                        // This response override is intended for testing only.
+                        if let operation = self.appleAssertionOperation {
+                            return try await operation()
+                        }
                         if let error = self.appleAssertionError { throw error }
                         return Data([4, 5, 6])
                     },
@@ -1668,7 +1676,7 @@ final class SavedAppAttestationActionsAndRequestValidityTests: XCTestCase {
         let old = try XCTUnwrap(registry.requestValidityForAccountCredentials(account: oldAccount, credentials: oldCredentials, credentialIdentifiers: credentialIdentifiers))
         registry.invalidate(account: oldAccount)
         registry.trackCredentials(account: newAccount, credentials: newCredentials, credentialIdentifiers: credentialIdentifiers,
-                      eligible: true, afterSuccessfulAuthentication: true)
+                      eligible: true)
         let fresh = try XCTUnwrap(registry.requestValidityForAccountCredentials(account: newAccount, credentials: newCredentials, credentialIdentifiers: credentialIdentifiers))
         XCTAssertNotEqual(old.validityIdentifier, fresh.validityIdentifier)
         XCTAssertFalse(old.isOriginalRequestValid)
@@ -1751,20 +1759,50 @@ extension SavedAppAttestationActionsAndRequestValidityTests {
 
 
 extension SavedAppAttestationActionsAndRequestValidityTests {
-    func test_givenRevokedScopeReloadedAsNewObjects_whenBound_thenCannotReviveLogout() throws {
-        let registry = AppAttestation.AppAttestationAccountAndLoginAttemptTracker()
-        let oldAccount = NSObject()
-        let oldCredentials = NSObject()
+    /// Checks that restored eligible SDK objects receive a distinct check
+    /// without reviving the original invalidated operation.
+    func test_givenInvalidatedAccount_whenEligibleObjectsReload_thenOriginalCheckStaysInvalid() throws {
+        let tracker = AppAttestation.AppAttestationAccountAndLoginAttemptTracker()
+        let originalAccount = NSObject()
+        let originalCredentials = NSObject()
         let restoredAccount = NSObject()
         let restoredCredentials = NSObject()
-        let credentialIdentifiers = AppAttestation.AppAttestationCredentialIdentifiers(domain: "recovery.example.com",
-            consumerKey: "synthetic-client", credentialsIdentifier: "synthetic-owner")
-        registry.trackCredentials(account: oldAccount, credentials: oldCredentials, credentialIdentifiers: credentialIdentifiers, eligible: true)
-        let old = try XCTUnwrap(registry.requestValidityForAccountCredentials(account: oldAccount, credentials: oldCredentials, credentialIdentifiers: credentialIdentifiers))
-        registry.invalidate(account: oldAccount)
-        registry.trackCredentials(account: restoredAccount, credentials: restoredCredentials, credentialIdentifiers: credentialIdentifiers, eligible: true)
-        XCTAssertFalse(old.isOriginalRequestValid)
-        XCTAssertNil(registry.requestValidityForAccountCredentials(account: restoredAccount, credentials: restoredCredentials, credentialIdentifiers: credentialIdentifiers))
+        let identifiers = AppAttestation.AppAttestationCredentialIdentifiers(
+            domain: "recovery.example.com",
+            consumerKey: "synthetic-client",
+            credentialsIdentifier: "synthetic-session"
+        )
+        tracker.trackCredentials(
+            account: originalAccount,
+            credentials: originalCredentials,
+            credentialIdentifiers: identifiers,
+            eligible: true
+        )
+        let original = try XCTUnwrap(tracker.requestValidityForAccountCredentials(
+            account: originalAccount,
+            credentials: originalCredentials,
+            credentialIdentifiers: identifiers
+        ))
+        tracker.invalidate(account: originalAccount)
+        tracker.trackCredentials(
+            account: restoredAccount,
+            credentials: restoredCredentials,
+            credentialIdentifiers: identifiers,
+            eligible: true
+        )
+        let restored = try XCTUnwrap(tracker.requestValidityForAccountCredentials(
+            account: restoredAccount,
+            credentials: restoredCredentials,
+            credentialIdentifiers: identifiers
+        ))
+        XCTAssertFalse(original.isOriginalRequestValid)
+        XCTAssertTrue(restored.isOriginalRequestValid)
+        XCTAssertNotEqual(original.validityIdentifier, restored.validityIdentifier)
+        XCTAssertNil(tracker.requestValidityForAccountCredentials(
+            account: restoredAccount,
+            credentials: originalCredentials,
+            credentialIdentifiers: identifiers
+        ))
     }
 }
 
@@ -1780,7 +1818,7 @@ extension SavedAppAttestationActionsAndRequestValidityTests {
             consumerKey: "synthetic-client", credentialsIdentifier: "synthetic-owner")
         registry.trackCredentials(account: oldAccount, credentials: oldCredentials, credentialIdentifiers: credentialIdentifiers, eligible: true)
         let old = try XCTUnwrap(registry.requestValidityForAccountCredentials(account: oldAccount, credentials: oldCredentials, credentialIdentifiers: credentialIdentifiers))
-        registry.invalidate(account: oldAccount, rememberingLogout: false)
+        registry.invalidate(account: oldAccount)
         registry.trackCredentials(account: freshAccount, credentials: freshCredentials, credentialIdentifiers: credentialIdentifiers, eligible: true)
         let fresh = try XCTUnwrap(registry.requestValidityForAccountCredentials(account: freshAccount, credentials: freshCredentials, credentialIdentifiers: credentialIdentifiers))
         XCTAssertFalse(old.isOriginalRequestValid)
@@ -1791,28 +1829,69 @@ extension SavedAppAttestationActionsAndRequestValidityTests {
 
 
 extension SavedAppAttestationActionsAndRequestValidityTests {
-    func test_givenReplacementTargetsRevokedScope_whenBindingRejected_thenOldAuthorityIsRetired() throws {
-        let registry = AppAttestation.AppAttestationAccountAndLoginAttemptTracker()
+    /// Checks that an eligible replacement invalidates the previous account
+    /// check without inheriting another invalidated operation's check.
+    func test_givenPreviouslyInvalidatedCredentials_whenEligibleAccountChangesToThem_thenOldChecksStayInvalid() throws {
+        let tracker = AppAttestation.AppAttestationAccountAndLoginAttemptTracker()
         let account = NSObject()
-        let oldCredentials = NSObject()
-        let replacement = NSObject()
-        let revokedAccount = NSObject()
-        let revokedCredentials = NSObject()
-        let oldScope = AppAttestation.AppAttestationCredentialIdentifiers(domain: "recovery.example.com",
-            consumerKey: "synthetic-client", credentialsIdentifier: "synthetic-owner")
-        let revokedScope = AppAttestation.AppAttestationCredentialIdentifiers(domain: "other.example.com",
-            consumerKey: "synthetic-client", credentialsIdentifier: "revoked-synthetic-owner")
-        registry.trackCredentials(account: account, credentials: oldCredentials, credentialIdentifiers: oldScope, eligible: true)
-        let old = try XCTUnwrap(registry.requestValidityForAccountCredentials(account: account, credentials: oldCredentials, credentialIdentifiers: oldScope))
-        registry.trackCredentials(account: revokedAccount, credentials: revokedCredentials,
-                      credentialIdentifiers: revokedScope, eligible: true)
-        registry.invalidate(account: revokedAccount)
-
-        registry.trackCredentials(account: account, credentials: replacement, credentialIdentifiers: revokedScope, eligible: true)
-
-        XCTAssertFalse(old.isOriginalRequestValid)
-        XCTAssertNil(registry.requestValidityForAccountCredentials(account: account, credentials: oldCredentials, credentialIdentifiers: oldScope))
-        XCTAssertNil(registry.requestValidityForAccountCredentials(account: account, credentials: replacement, credentialIdentifiers: revokedScope))
+        let originalCredentials = NSObject()
+        let replacementCredentials = NSObject()
+        let otherAccount = NSObject()
+        let otherCredentials = NSObject()
+        let originalIdentifiers = AppAttestation.AppAttestationCredentialIdentifiers(
+            domain: "recovery.example.com",
+            consumerKey: "synthetic-client",
+            credentialsIdentifier: "synthetic-original-session"
+        )
+        let otherIdentifiers = AppAttestation.AppAttestationCredentialIdentifiers(
+            domain: "other.example.com",
+            consumerKey: "synthetic-client",
+            credentialsIdentifier: "synthetic-other-session"
+        )
+        tracker.trackCredentials(
+            account: account,
+            credentials: originalCredentials,
+            credentialIdentifiers: originalIdentifiers,
+            eligible: true
+        )
+        let original = try XCTUnwrap(tracker.requestValidityForAccountCredentials(
+            account: account,
+            credentials: originalCredentials,
+            credentialIdentifiers: originalIdentifiers
+        ))
+        tracker.trackCredentials(
+            account: otherAccount,
+            credentials: otherCredentials,
+            credentialIdentifiers: otherIdentifiers,
+            eligible: true
+        )
+        let other = try XCTUnwrap(tracker.requestValidityForAccountCredentials(
+            account: otherAccount,
+            credentials: otherCredentials,
+            credentialIdentifiers: otherIdentifiers
+        ))
+        tracker.invalidate(account: otherAccount)
+        tracker.trackCredentials(
+            account: account,
+            credentials: replacementCredentials,
+            credentialIdentifiers: otherIdentifiers,
+            eligible: true
+        )
+        let replacement = try XCTUnwrap(tracker.requestValidityForAccountCredentials(
+            account: account,
+            credentials: replacementCredentials,
+            credentialIdentifiers: otherIdentifiers
+        ))
+        XCTAssertFalse(original.isOriginalRequestValid)
+        XCTAssertFalse(other.isOriginalRequestValid)
+        XCTAssertTrue(replacement.isOriginalRequestValid)
+        XCTAssertNotEqual(original.validityIdentifier, replacement.validityIdentifier)
+        XCTAssertNotEqual(other.validityIdentifier, replacement.validityIdentifier)
+        XCTAssertNil(tracker.requestValidityForAccountCredentials(
+            account: account,
+            credentials: originalCredentials,
+            credentialIdentifiers: originalIdentifiers
+        ))
     }
 }
 
@@ -2133,7 +2212,7 @@ extension SavedAppAttestationActionsAndRequestValidityTests {
         credentials.refreshToken = "synthetic-in-memory-refresh"
         let account = UserAccount(credentials: credentials)
         AppAttestation.trackAppAttestationAccountCredentials(account)
-        defer { AppAttestation.invalidateAppAttestationAccountAndRememberLogout(account) }
+        defer { AppAttestation.invalidateAppAttestationAccountObject(account) }
         try AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
             let old = try AppAttestation.credentialIdentifiersAndValidity(for: credentials)
             let replacement = try self.inMemoryTestCredentials()
@@ -2150,11 +2229,10 @@ extension SavedAppAttestationActionsAndRequestValidityTests {
         credentials.refreshToken = "synthetic-in-memory-refresh"
         let account = UserAccount(credentials: credentials)
         AppAttestation.trackAppAttestationAccountCredentials(account)
-        defer { AppAttestation.invalidateAppAttestationAccountAndRememberLogout(account) }
+        defer { AppAttestation.invalidateAppAttestationAccountObject(account) }
         try AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
             let old = try AppAttestation.credentialIdentifiersAndValidity(for: credentials)
-            AppAttestation.invalidateAppAttestationAccountAndRememberLogout(account)
-            AppAttestation.trackAppAttestationAccountCredentials(account)
+            AppAttestation.invalidateAppAttestationAccountObject(account)
             XCTAssertThrowsError(try AppAttestation.credentialIdentifiersAndValidity(for: credentials))
             let attempt = AuthAttempt()
             defer { attempt.invalidate() }
@@ -2173,7 +2251,7 @@ extension SavedAppAttestationActionsAndRequestValidityTests {
         credentials.refreshToken = "synthetic-in-memory-refresh"
         let account = UserAccount(credentials: credentials)
         AppAttestation.trackAppAttestationAccountCredentials(account)
-        AppAttestation.invalidateAppAttestationAccountAndRememberLogout(account)
+        AppAttestation.invalidateAppAttestationAccountObject(account)
         let attempt = AuthAttempt()
         attempt.invalidate()
         AppAttestation.trackAppAttestationAccountAfterAuthentication(account, attempt: attempt)
@@ -2888,7 +2966,7 @@ extension AppAttestationCoordinatorTests {
             AppAttestation.trackAppAttestationAccountAfterAuthentication(account, attempt: authentication)
             defer {
                 authentication.invalidate()
-                AppAttestation.invalidateAppAttestationAccountAndRememberLogout(account)
+                AppAttestation.invalidateAppAttestationAccountObject(account)
             }
             let refresher = SFOAuthSessionRefresher(credentials: credentials)
             let delivered = expectation(description: "Normal refresh result")
@@ -4511,7 +4589,7 @@ extension AppAttestationCoordinatorTests {
         let originalAttempt = AuthAttempt()
         defer {
             originalAttempt.invalidate()
-            AppAttestation.invalidateAppAttestationAccountAndRememberLogout(originalAccount)
+            AppAttestation.invalidateAppAttestationAccountObject(originalAccount)
         }
         if afterLogout {
             AppAttestation.trackAppAttestationAccountAfterAuthentication(
@@ -4553,7 +4631,7 @@ extension AppAttestationCoordinatorTests {
             // End the original SDK account or login request without removing
             // its saved Apple App Attest inputs.
             if afterLogout {
-                AppAttestation.invalidateAppAttestationAccountAndRememberLogout(originalAccount)
+                AppAttestation.invalidateAppAttestationAccountObject(originalAccount)
             } else {
                 originalAttempt.invalidate()
             }
@@ -4687,7 +4765,7 @@ extension AppAttestationCoordinatorTests {
             credentials.refreshToken = "synthetic-in-memory-refresh"
             let account = UserAccount(credentials: credentials)
             AppAttestation.trackAppAttestationAccountCredentials(account)
-            defer { AppAttestation.invalidateAppAttestationAccountAndRememberLogout(account) }
+            defer { AppAttestation.invalidateAppAttestationAccountObject(account) }
             let copy = try XCTUnwrap(OAuthCredentials(identifier: credentials.identifier,
                 clientId: credentials.clientId, encrypted: false, storageType: .none))
             copy.domain = credentials.domain
@@ -6408,5 +6486,455 @@ extension AppAttestationCoordinatorTests {
         XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 0)
         XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
         XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
+    }
+}
+
+// MARK: - App Attestation Account Lifecycle
+
+/// Creates a logged-in SDK account with synthetic credentials held only in
+/// memory.
+///
+/// - Parameter credentialsIdentifier: Mobile SDK identifier for this test's
+/// credential set.
+/// - Returns: An account eligible for SDK App Attestation tracking.
+///
+/// This is intended for testing purposes only.
+@MainActor
+private func makeAppAttestationTestAccount(
+    credentialsIdentifier: String = "synthetic-session-\(UUID().uuidString)"
+) throws -> UserAccount {
+    let credentials = try XCTUnwrap(OAuthCredentials(
+        identifier: credentialsIdentifier,
+        clientId: "synthetic-client",
+        encrypted: false,
+        storageType: .none
+    ))
+    credentials.domain = "example.invalid"
+    credentials.userId = "005000000000001AAA"
+    credentials.organizationId = "00D000000000001AAA"
+    credentials.refreshToken = "synthetic-in-memory-refresh"
+    return UserAccount(credentials: credentials)
+}
+
+/// Stores synthetic SDK accounts in memory and injects save/delete failures.
+/// This is intended for testing purposes only.
+private final class SimulatedAppAttestationAccountPersister: NSObject, SFUserAccountPersister {
+    /// Accounts returned on the next SDK load. This is intended for testing
+    /// purposes only.
+    var accounts: [UserAccountIdentity: UserAccount] = [:]
+
+    /// Whether account saving fails. This is intended for testing purposes
+    /// only.
+    var rejectsSave = false
+
+    /// Whether account deletion fails. This is intended for testing purposes
+    /// only.
+    var rejectsDeletion = false
+
+    /// Saves an account or reports the injected failure.
+    ///
+    /// - Parameter userAccount: Synthetic account to save.
+    ///
+    /// This is intended for testing purposes only.
+    func saveAccount(forUser userAccount: UserAccount) throws {
+        if rejectsSave { throw NSError(domain: "SyntheticAccountSave", code: 1) }
+        accounts[userAccount.accountIdentity] = userAccount
+    }
+
+    /// Returns the synthetic saved accounts.
+    ///
+    /// - Parameter error: SDK error output, left unchanged because this
+    /// in-memory account read does not fail.
+    /// - Returns: Accounts supplied for this test's next SDK load.
+    ///
+    /// This is intended for testing purposes only.
+    func fetchAllAccounts(
+        _ error: AutoreleasingUnsafeMutablePointer<NSError>
+    ) -> [UserAccountIdentity: UserAccount] {
+        accounts
+    }
+
+    /// Deletes an account or reports the injected failure.
+    ///
+    /// - Parameter user: Synthetic account to delete.
+    ///
+    /// This is intended for testing purposes only.
+    func deleteAccount(forUser user: UserAccount) throws {
+        if rejectsDeletion { throw NSError(domain: "SyntheticAccountDeletion", code: 1) }
+        accounts.removeValue(forKey: user.accountIdentity)
+    }
+}
+
+extension SavedAppAttestationActionsAndRequestValidityTests {
+    /// Checks that tracking eligible credentials again creates a distinct
+    /// check while the invalidated request stays unable to write or complete.
+    func test_givenInvalidatedCredentials_whenEligibleTrackingResumes_thenOldCheckRemainsInvalid() throws {
+        let tracker = AppAttestation.AppAttestationAccountAndLoginAttemptTracker()
+        let account = NSObject()
+        let credentials = NSObject()
+        let identifiers = AppAttestation.AppAttestationCredentialIdentifiers(
+            domain: "example.invalid",
+            consumerKey: "synthetic-client",
+            credentialsIdentifier: "synthetic-session"
+        )
+        tracker.trackCredentials(
+            account: account,
+            credentials: credentials,
+            credentialIdentifiers: identifiers,
+            eligible: true
+        )
+        let original = try XCTUnwrap(tracker.requestValidityForAccountCredentials(
+            account: account,
+            credentials: credentials,
+            credentialIdentifiers: identifiers
+        ))
+        tracker.invalidate(account: account)
+        tracker.trackCredentials(
+            account: account,
+            credentials: credentials,
+            credentialIdentifiers: identifiers,
+            eligible: true
+        )
+        let current = try XCTUnwrap(tracker.requestValidityForAccountCredentials(
+            account: account,
+            credentials: credentials,
+            credentialIdentifiers: identifiers
+        ))
+        XCTAssertNotEqual(original.validityIdentifier, current.validityIdentifier)
+        XCTAssertTrue(current.isOriginalRequestValid)
+        XCTAssertFalse(original.isOriginalRequestValid)
+        var originalWriteRan = false
+        XCTAssertThrowsError(try original.whileRequestIsValid { originalWriteRan = true })
+        XCTAssertFalse(originalWriteRan)
+    }
+
+    /// Checks that logging-out, logged-out and deleted SDK accounts cannot
+    /// publish a new App Attestation check through ordinary account tracking.
+    @MainActor
+    func test_givenIneligibleSDKAccount_whenTrackingRepeats_thenCannotIssueNewCheck() throws {
+        for state in ["loggingOut", "notLoggedIn", "deleted"] {
+            let account = try makeAppAttestationTestAccount()
+            AppAttestation.trackAppAttestationAccountCredentials(account)
+            defer { AppAttestation.invalidateAppAttestationAccountObject(account) }
+            try AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
+                let original = try AppAttestation.credentialIdentifiersAndValidity(for: account.credentials)
+                AppAttestation.invalidateAppAttestationAccountObject(account)
+                if state == "deleted" {
+                    account.setValue(true, forKey: "userDeleted")
+                } else {
+                    let loginState: UserAccount.LoginState = state == "loggingOut" ? .loggingOut : .notLoggedIn
+                    account.setValue(loginState.rawValue, forKey: "loginState")
+                }
+                AppAttestation.trackAppAttestationAccountCredentials(account)
+                XCTAssertFalse(original.requestValidity.isOriginalRequestValid)
+                XCTAssertThrowsError(try AppAttestation.credentialIdentifiersAndValidity(for: account.credentials))
+            }
+        }
+    }
+}
+
+extension AppAttestationCoordinatorTests {
+    /// Account changes that invalidate issued checks without completing a new
+    /// authentication. This is intended for testing purposes only.
+    private enum AccountPersistenceChange {
+        case failedSave
+        case failedDeletion
+        case clearedCache
+    }
+
+    /// Checks fresh App Attestation preparation after an SDK account save
+    /// fails and the still-saved account is loaded again.
+    @MainActor
+    func test_givenFailedAccountSave_whenAccountReloads_thenFreshAttestationSucceeds() async throws {
+        try await assertFreshAttestationAfterAccountPersistenceChange(.failedSave)
+    }
+
+    /// Checks fresh App Attestation preparation after an SDK account delete
+    /// fails and the still-saved account is loaded again.
+    @MainActor
+    func test_givenFailedAccountDeletion_whenAccountReloads_thenFreshAttestationSucceeds() async throws {
+        try await assertFreshAttestationAfterAccountPersistenceChange(.failedDeletion)
+    }
+
+    /// Checks that clearing and reloading the SDK account cache does not
+    /// require reauthentication merely to prepare App Attestation.
+    @MainActor
+    func test_givenClearedAccountCache_whenAccountReloads_thenFreshAttestationSucceeds() async throws {
+        try await assertFreshAttestationAfterAccountPersistenceChange(.clearedCache)
+    }
+
+    /// Exercises real SDK account persistence methods with in-memory storage,
+    /// then checks rejection of the old result and fresh public App
+    /// Attestation calls.
+    ///
+    /// - Parameter change: Account save, deletion or cache change to exercise.
+    ///
+    /// This is intended for testing purposes only.
+    @MainActor
+    private func assertFreshAttestationAfterAccountPersistenceChange(
+        _ change: AccountPersistenceChange
+    ) async throws {
+        let manager = UserAccountManager()
+        let persister = SimulatedAppAttestationAccountPersister()
+        manager.accountPersister = persister
+        let account = try makeAppAttestationTestAccount()
+        try manager.upsert(account)
+        XCTAssertTrue(manager.userAccount(for: account.credentials) === account)
+        let original = try AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
+            try AppAttestation.credentialIdentifiersAndValidity(for: account.credentials)
+        }
+        defer { AppAttestation.invalidateAppAttestationAccountObject(account) }
+
+        switch change {
+        case .failedSave:
+            persister.rejectsSave = true
+            XCTAssertThrowsError(try manager.upsert(account))
+            persister.rejectsSave = false
+        case .failedDeletion:
+            persister.rejectsDeletion = true
+            XCTAssertThrowsError(try manager.delete(account))
+            persister.rejectsDeletion = false
+        case .clearedCache:
+            manager.clearAllAccountState()
+        }
+        XCTAssertFalse(original.requestValidity.isOriginalRequestValid)
+
+        // A real load may construct different objects with the same saved SDK
+        // credential identifier. This replacement is intended for testing
+        // purposes only.
+        let restored = try makeAppAttestationTestAccount(
+            credentialsIdentifier: account.credentials.identifier
+        )
+        persister.accounts = [restored.accountIdentity: restored]
+        try manager.loadAllUserAccounts()
+        XCTAssertTrue(manager.userAccount(for: restored.credentials) === restored)
+        defer { AppAttestation.invalidateAppAttestationAccountObject(restored) }
+
+        let services = SimulatedAppAttestationServices()
+        try await AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([restored])) {
+            try await AppAttestation.$appAttestationCoordinatorOverride.withValue(services.makeAppAttestationCoordinator()) {
+                let current = try AppAttestation.credentialIdentifiersAndValidity(for: restored.credentials)
+                XCTAssertNotEqual(original.requestValidity.validityIdentifier, current.requestValidity.validityIdentifier)
+                XCTAssertTrue(current.requestValidity.isOriginalRequestValid)
+                do {
+                    _ = try await AppAttestation.attestationIfCurrent(
+                        requestValidity: original.requestValidity,
+                        isOriginalRequestValid: { true }
+                    ) { "synthetic-old-parameter" }
+                    XCTFail("The original request must not deliver after account restoration")
+                } catch let error as InternalAppAttestationRecoveryError {
+                    XCTAssertEqual(error, .originalRequestInvalidatedOrSavedAppAttestDataChanged)
+                }
+                try await AppAttestation.registerAppAttestKeyWithSalesforce(for: restored.credentials)
+                let parameter = try await AppAttestation.generateSalesforceAttestationParameter(for: restored.credentials)
+                XCTAssertFalse(parameter.isEmpty)
+            }
+        }
+        XCTAssertFalse(original.requestValidity.isOriginalRequestValid)
+        XCTAssertEqual(services.generatedAppleAppAttestKeys, 1)
+        XCTAssertEqual(services.salesforceAppAttestKeyRequests, 1)
+        XCTAssertEqual(services.appleAssertionInputs.count, 1)
+    }
+}
+
+extension AppAttestationCoordinatorTests {
+    /// Explicit App Attestation methods whose responses can arrive after an
+    /// account check is invalidated. This is intended for testing purposes
+    /// only.
+    private enum ExplicitAppAttestationMethod {
+        case registerKey
+        case generateParameter
+    }
+
+    /// Checks that a late Apple attestation response cannot complete an old
+    /// registration call using a newly created account check.
+    @MainActor
+    func test_givenRegistrationInFlight_whenSDKAccountIsTrackedAgain_thenOldCallFailsAndNewCallSucceeds() async throws {
+        try await assertReplacementCheckCannotCompleteOldExplicitCall(.registerKey)
+    }
+
+    /// Checks that a late Apple assertion cannot complete an old explicit
+    /// parameter call using a newly created account check.
+    @MainActor
+    func test_givenAssertionInFlight_whenSDKAccountIsTrackedAgain_thenOldCallFailsAndNewCallSucceeds() async throws {
+        try await assertReplacementCheckCannotCompleteOldExplicitCall(.generateParameter)
+    }
+
+    /// Holds an Apple response while the original account check is invalidated
+    /// and ordinary SDK tracking creates a replacement for the same objects.
+    ///
+    /// - Parameter method: Explicit public App Attestation method to exercise.
+    ///
+    /// This is intended for testing purposes only.
+    @MainActor
+    private func assertReplacementCheckCannotCompleteOldExplicitCall(
+        _ method: ExplicitAppAttestationMethod
+    ) async throws {
+        let services = SimulatedAppAttestationServices()
+        let response = ControlledAppleAppAttestResponse()
+        let entered = expectation(description: "Apple App Attest response held")
+        if method == .registerKey {
+            services.appleOperation = {
+                entered.fulfill()
+                await response.wait()
+                return Data([1, 2, 3])
+            }
+        } else {
+            services.registered = .init(attestationId: "synthetic-device", keyId: "synthetic-accepted-key")
+            services.appleAssertionOperation = {
+                entered.fulfill()
+                await response.wait()
+                return Data([4, 5, 6])
+            }
+        }
+        let account = try makeAppAttestationTestAccount()
+        let credentials = account.credentials
+        AppAttestation.trackAppAttestationAccountCredentials(account)
+        defer { AppAttestation.invalidateAppAttestationAccountObject(account) }
+
+        try await AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
+            try await AppAttestation.$appAttestationCoordinatorOverride.withValue(services.makeAppAttestationCoordinator()) {
+                let original = try AppAttestation.credentialIdentifiersAndValidity(for: credentials)
+                let operation: Task<Void, Error> = Task { @MainActor in
+                    switch method {
+                    case .registerKey:
+                        try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                    case .generateParameter:
+                        _ = try await AppAttestation.generateSalesforceAttestationParameter(for: credentials)
+                    }
+                }
+                await fulfillment(of: [entered], timeout: 3)
+                let countsBeforeInvalidation = services.serviceCallAndKeychainWriteCounts
+                let pendingBeforeInvalidation = services.pending
+                AppAttestation.invalidateAppAttestationAccountObject(account)
+                AppAttestation.trackAppAttestationAccountCredentials(account)
+                let current = try? AppAttestation.credentialIdentifiersAndValidity(for: credentials)
+                await response.release()
+
+                do {
+                    try await operation.value
+                    XCTFail("The old App Attestation call must fail after invalidation")
+                } catch let error as AppAttestationOperationError {
+                    XCTAssertEqual(error, .failed)
+                }
+                XCTAssertFalse(original.requestValidity.isOriginalRequestValid)
+                if method == .registerKey {
+                    // Keep the confirmed Apple result for this exact pending
+                    // attempt, but do not register it with Salesforce or save
+                    // an accepted key for the invalidated call.
+                    var expected = try XCTUnwrap(pendingBeforeInvalidation)
+                    expected.attestation = Data([1, 2, 3])
+                    try expected.advance(to: .appleAttestationObjectSaved)
+                    XCTAssertEqual(services.pending, expected)
+                    XCTAssertEqual(services.pendingKeyRegistrationWrites, countsBeforeInvalidation[5] + 1)
+                    XCTAssertEqual(
+                        Array(services.serviceCallAndKeychainWriteCounts.prefix(5)),
+                        Array(countsBeforeInvalidation.prefix(5))
+                    )
+                    XCTAssertNil(services.registered)
+                    XCTAssertEqual(services.acceptedKeyIdentifierWrites, 0)
+                } else {
+                    XCTAssertEqual(services.serviceCallAndKeychainWriteCounts, countsBeforeInvalidation)
+                }
+                let replacement = try XCTUnwrap(current)
+                XCTAssertTrue(replacement.requestValidity.isOriginalRequestValid)
+                XCTAssertNotEqual(original.requestValidity.validityIdentifier, replacement.requestValidity.validityIdentifier)
+
+                // Release response controls before exercising a fresh call.
+                // These overrides are intended for testing purposes only.
+                services.appleOperation = nil
+                services.appleAssertionOperation = nil
+                switch method {
+                case .registerKey:
+                    try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+                    XCTAssertNotNil(services.registered)
+                    XCTAssertNil(services.pending)
+                case .generateParameter:
+                    let parameter = try await AppAttestation.generateSalesforceAttestationParameter(for: credentials)
+                    XCTAssertFalse(parameter.isEmpty)
+                }
+                XCTAssertFalse(original.requestValidity.isOriginalRequestValid)
+            }
+        }
+    }
+
+    /// Checks the production refresh path omits an Apple assertion prepared
+    /// for an invalidated account check even after a replacement is published.
+    /// A fresh optional call can then prepare a new parameter.
+    @available(*, deprecated, message: "Exercises the production SFOAuthSessionRefresher implementation.")
+    @MainActor
+    func test_givenRefreshAssertionInFlight_whenSDKAccountIsTrackedAgain_thenTokenRequestOmitsOldParameter() async throws {
+        let services = SimulatedAppAttestationServices()
+        services.registered = .init(attestationId: "synthetic-device", keyId: "synthetic-accepted-key")
+        let response = ControlledAppleAppAttestResponse()
+        let entered = expectation(description: "Refresh Apple assertion held")
+        services.appleAssertionOperation = {
+            entered.fulfill()
+            await response.wait()
+            return Data([4, 5, 6])
+        }
+        let transport = SimulatedOAuthTokenTransport()
+        transport.statusCode = 400
+        transport.responseProvider = { _ in
+            Data("{\"error\":\"invalid_grant\",\"error_description\":\"synthetic rejection\"}".utf8)
+        }
+        let manager = UserAccountManager.shared
+        let originalFactory = manager.authClient
+        let wasEnabled = manager.appAttestationEnabled
+        let sdk = SalesforceManager.shared
+        let usedDPoP = sdk.usesDPoP
+        manager.authClient = { transport }
+        manager.appAttestationEnabled = true
+        sdk.usesDPoP = false
+        defer {
+            manager.authClient = originalFactory
+            manager.appAttestationEnabled = wasEnabled
+            sdk.usesDPoP = usedDPoP
+        }
+        let account = try makeAppAttestationTestAccount()
+        let credentials = account.credentials
+        credentials.redirectUri = "synthetic://callback"
+        credentials.instanceUrl = URL(string: "https://example.invalid")
+        AppAttestation.trackAppAttestationAccountCredentials(account)
+        defer { AppAttestation.invalidateAppAttestationAccountObject(account) }
+
+        try await AppAttestation.$appAttestationTestAccountsOverride.withValue(.init([account])) {
+            try await AppAttestation.$appAttestationCoordinatorOverride.withValue(services.makeAppAttestationCoordinator()) {
+                let original = try AppAttestation.credentialIdentifiersAndValidity(for: credentials)
+                let refresher = SFOAuthSessionRefresher(credentials: credentials)
+                let finished = expectation(description: "Controlled refresh response delivered")
+                refresher.refreshSession(completion: { _ in
+                    XCTFail("Expected the synthetic OAuth rejection")
+                    finished.fulfill()
+                }, error: { error in
+                    XCTAssertEqual((error as NSError).domain, kSFOAuthErrorDomain)
+                    XCTAssertEqual((error as NSError).code, Int(kSFOAuthErrorInvalidGrant))
+                    finished.fulfill()
+                })
+                await fulfillment(of: [entered], timeout: 3)
+                AppAttestation.invalidateAppAttestationAccountObject(account)
+                AppAttestation.trackAppAttestationAccountCredentials(account)
+                let current = try? AppAttestation.credentialIdentifiersAndValidity(for: credentials)
+                await response.release()
+                await fulfillment(of: [finished], timeout: 3)
+
+                XCTAssertFalse(original.requestValidity.isOriginalRequestValid)
+                let replacement = try XCTUnwrap(current)
+                XCTAssertTrue(replacement.requestValidity.isOriginalRequestValid)
+                XCTAssertNotEqual(original.requestValidity.validityIdentifier, replacement.requestValidity.validityIdentifier)
+                XCTAssertEqual(transport.requests.count, 1)
+                try assertNoAttestationParameter(in: XCTUnwrap(transport.requests.first))
+                XCTAssertEqual(services.acceptedKeyIdentifierWrites, 0)
+                XCTAssertEqual(services.pendingKeyRegistrationWrites, 0)
+                services.appleAssertionOperation = nil
+                let fresh = await AppAttestation.attestationIfEnabled(
+                    for: credentials,
+                    isOriginalRequestValid: { true }
+                )
+                XCTAssertNotNil(fresh)
+                XCTAssertEqual(services.appleAssertionInputs.count, 2)
+                XCTAssertFalse(original.requestValidity.isOriginalRequestValid)
+            }
+        }
     }
 }

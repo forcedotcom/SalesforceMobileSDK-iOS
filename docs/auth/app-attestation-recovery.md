@@ -39,6 +39,14 @@ switching between credential-bound and account-less calls. Mobile SDK checks the
 new request's account or login validity independently; continuing this app's
 registration does not revive the earlier OAuth request or its credentials.
 
+Each call retains its original validity check through preparation and result
+delivery. Once invalidated, that check remains invalid even if Mobile SDK later
+tracks the same credentials again. New calls use the current eligible SDK
+account or active authentication attempt. Loading an eligible saved account
+after a failed account save/delete or a cache clear does not itself require
+reauthentication for App Attestation. Mobile SDK keeps no process-long history
+of logged-out credential identifiers to block those new calls.
+
 Only one App Attestation operation runs at a time. A new call cannot take over a
 running operation. A signed-in account or another login merely being present in
 memory does not reserve the app's Apple App Attest key or pending registration
