@@ -49,11 +49,34 @@ pending attempt whose Mobile SDK device identifier, Salesforce authentication
 host or Salesforce OAuth client ID differs from its current request. Mobile SDK
 rechecks the exact saved data and verifies Keychain removal before proceeding.
 Normal optional preparation and explicit registration can then start a fresh
-attempt using current identifiers; compatible attempts retain their key and hash.
-This policy can abandon an unknown result for the incompatible request. Mobile
+attempt using current identifiers. Retention of a confirmed Apple
+serverUnavailable key/hash applies only while those identifiers remain compatible.
+Cleanup also discards confirmed serverUnavailable progress for an incompatible
+request, not only requests whose outcomes are unknown. Mobile
 SDK does not resend that request under the new identifiers or delete Apple's
 private key. A usable Salesforce-accepted key for the current device is preserved;
 an accepted-key association for a stale device follows the SDK's removal rule.
+
+After completed, verified cleanup, the old pending key identifier and challenge
+hash are not retained as a cache for that Salesforce host or OAuth client ID.
+The Apple private key may remain without a Mobile SDK association because Mobile
+SDK does not delete Apple's private keys. This is the intended tradeoff for
+allowing another eligible Salesforce request to prepare App Attestation.
+
+| Request change | Pending Apple serverUnavailable inputs | Returning to the earlier request |
+|---|---|---|
+| Only the Mobile SDK credential identifier changes | Retain the key and exact challenge hash when device, Salesforce host and OAuth client ID still match. | Continue compatible saved progress using independently valid current SDK credentials. |
+| Salesforce authentication host or OAuth client ID changes | Verify removal of the incompatible pending attempt before preparing the new request. | Use the currently usable Salesforce-accepted app/device key when available; otherwise normal registration can create a fresh key. The discarded attempt is not restored. |
+| Mobile SDK device identifier changes | Remove the old-device pending attempt and any stale accepted-key association, with verification. | Apply normal key selection for the current device; do not revive old-device data. |
+
+For example, request A can leave confirmed serverUnavailable progress, then
+request B can discard it and finish registering a key. A later return to A may
+use B's currently accepted app/device key without generating another key. If B
+instead remains unavailable and no usable accepted key exists, returning to A
+can discard B's pending attempt and register a fresh key. These are Mobile SDK's
+key-selection rules, not a new guarantee of Salesforce service acceptance.
+The interrupted/unverified cleanup handling below remains distinct from this
+completed-cleanup policy.
 
 The assertion-only method also removes incompatible pending progress, but never
 registers a key. If no usable Salesforce-accepted key remains, it returns
@@ -104,8 +127,9 @@ it does not delete Apple's private key.
 It never repeats the uncertain Apple request using the old key. This requires
 verified, compatible saved data proving Salesforce registration had not started.
 Confirmed, readable Apple `serverUnavailable` progress instead reuses the exact
-saved key identifier and challenge hash, including after temporary verification
-read failures. Confirmed Salesforce acceptance finishes locally without another
+saved key identifier and challenge hash for compatible device/host/client
+identifiers, including after temporary verification read failures. Incompatible
+requests follow the completed-cleanup policy above. Confirmed Salesforce acceptance finishes locally without another
 registration request. No general reset operation is exposed.
 
 If Apple returns `invalidKey` while attesting a pending key, a later eligible
