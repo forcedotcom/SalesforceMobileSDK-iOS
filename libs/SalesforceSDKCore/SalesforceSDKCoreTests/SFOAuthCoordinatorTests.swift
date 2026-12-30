@@ -1602,9 +1602,9 @@ final class FrontdoorBridgeLoginTests: XCTestCase, SFOAuthCoordinatorDelegate {
 
     private func withControlledFlowBoundaries(_ work: () throws -> Void) throws {
         let attest = try XCTUnwrap(class_getClassMethod(AppAttestation.self,
-            NSSelectorFromString("attestationIfEnabledFor:consumerKey:completionHandler:")))
+            NSSelectorFromString("attestationIfEnabledForCredentials:isOriginalRequestValid:completionHandler:")))
         let attestStub = try XCTUnwrap(class_getClassMethod(BridgeFlowBoundaryStub.self,
-            NSSelectorFromString("bridgeAttestationFor:consumerKey:completionHandler:")))
+            NSSelectorFromString("bridgeAttestationForCredentials:isOriginalRequestValid:completionHandler:")))
         let browser = try XCTUnwrap(class_getInstanceMethod(SFOAuthCoordinator.self,
             NSSelectorFromString("continueNativeBrowserFlowWithSharedBrowserSessionEnabled:")))
         let browserStub = try XCTUnwrap(class_getInstanceMethod(BridgeFlowBoundaryStub.self,
@@ -1787,8 +1787,22 @@ private final class BridgeFlowBoundaryStub: NSObject {
         BridgeFlowBoundaryStub.stopCalls += 1
     }
 
-    @objc(bridgeAttestationFor:consumerKey:completionHandler:)
-    static func attest(domain: String?, consumerKey: String?, completion: @escaping (String?) -> Void) {
+    /// Returns or holds a synthetic Salesforce attestation parameter.
+    ///
+    /// - Parameter credentials: SDK credentials supplied to the current
+    /// credential-bound App Attestation method.
+    /// - Parameter isOriginalRequestValid: Original-request predicate. The
+    /// stub deliberately permits late callbacks to exercise the OAuth
+    /// coordinator's own authentication-attempt check.
+    /// - Parameter completion: Callback receiving the synthetic parameter.
+    ///
+    /// This is intended for testing purposes only.
+    @objc(bridgeAttestationForCredentials:isOriginalRequestValid:completionHandler:)
+    static func attest(
+        credentials: OAuthCredentials,
+        isOriginalRequestValid: @escaping () -> Bool,
+        completion: @escaping (String?) -> Void
+    ) {
         if holdAttestation { pendingAttestation = completion } else { completion(nil) }
     }
 
