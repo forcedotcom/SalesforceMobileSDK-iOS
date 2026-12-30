@@ -320,7 +320,8 @@ static NSString * const kTestRefreshToken = @"HowRefreshing";
     origCreds.additionalOAuthFields = nil;
     
     XCTAssertNotEqual(origCreds, copiedCreds);
-    XCTAssertEqual(copiedCreds.domain, domainToCheck);
+    // Compare Salesforce authentication host text, not NSString identity.
+    XCTAssertEqualObjects(copiedCreds.domain, domainToCheck);
     XCTAssertNotEqual(origCreds.domain, copiedCreds.domain);
     XCTAssertEqual(copiedCreds.redirectUri, redirectUriToCheck);
     XCTAssertNotEqual(origCreds.redirectUri, copiedCreds.redirectUri);
