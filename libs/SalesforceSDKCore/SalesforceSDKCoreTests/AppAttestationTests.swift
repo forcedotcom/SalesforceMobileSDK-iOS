@@ -6944,3 +6944,435 @@ extension AppAttestationCoordinatorTests {
         }
     }
 }
+
+// MARK: - App Attestation NSError Classification Coverage
+
+extension AppAttestationTests {
+    /// Checks that Objective-C metadata preserves each supported prerequisite
+    /// when the error is reconstructed outside Swift's enum bridge.
+    func test_givenRequiredActionMetadata_whenNSErrorIsReconstructed_thenRetainsSpecificAction() {
+        let actions: [AppAttestationRequiredAction] = [
+            .enableAppAttestation, .useCurrentAccountCredentials,
+            .correctDomain, .correctConsumerKey
+        ]
+
+        for action in actions {
+            let category = AppAttestationOperationError.actionRequired(action)
+            let error = NSError(
+                domain: AppAttestationOperationError.errorDomain,
+                code: category.errorCode,
+                userInfo: category.errorUserInfo
+            )
+            XCTAssertEqual(AppAttestationOperationError(classifying: error), category)
+        }
+    }
+
+    /// Checks that absent, unknown and incorrectly typed prerequisites cannot
+    /// become an actionable App Attestation error.
+    func test_givenMalformedRequiredActionMetadata_whenClassified_thenReturnsNoCategory() {
+        let invalidActions: [Any?] = [nil, 42, "unknownAction"]
+
+        for action in invalidActions {
+            var metadata: [String: Any] = [
+                AppAttestation.operationErrorCategoryKey: "actionRequired"
+            ]
+            metadata[AppAttestation.requiredActionKey] = action
+            let error = NSError(domain: "synthetic.error", code: 2, userInfo: metadata)
+            XCTAssertNil(AppAttestationOperationError(classifying: error))
+        }
+    }
+
+    /// Checks that valid retry/failed metadata is recognized independently of
+    /// Swift bridging and unrelated metadata is left unclassified.
+    func test_givenCategoryMetadata_whenClassified_thenRecognizesOnlySupportedValues() {
+        for category in [AppAttestationOperationError.retry, .failed] {
+            let error = NSError(
+                domain: "synthetic.oauth", code: 19, userInfo: category.errorUserInfo
+            )
+            XCTAssertEqual(AppAttestationOperationError(classifying: error), category)
+        }
+
+        for category: Any in ["unknownCategory", 1] {
+            let error = NSError(domain: "synthetic.error", code: 1, userInfo: [
+                AppAttestation.operationErrorCategoryKey: category
+            ])
+            XCTAssertNil(AppAttestationOperationError(classifying: error))
+        }
+    }
+
+    /// Checks that nested task/URL cancellation takes precedence over retry
+    /// metadata and is rethrown without an App Attestation classification.
+    func test_givenUnderlyingCancellationAndRetryMetadata_whenClassified_thenPreservesCancellation() {
+        for cancellation: Error in [CancellationError(), URLError(.cancelled)] {
+            let wrapper = NSError(domain: "synthetic.wrapper", code: 1, userInfo: [
+                NSUnderlyingErrorKey: cancellation,
+                AppAttestation.operationErrorCategoryKey: "retry"
+            ])
+            XCTAssertNil(AppAttestationOperationError(classifying: wrapper))
+            XCTAssertThrowsError(try AppAttestation.preserveCancellation(wrapper)) { error in
+                XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled)
+            }
+        }
+    }
+
+    /// Checks that Salesforce REST error wrapping retains URL cancellation
+    /// rather than converting it into a recovery category.
+    func test_givenRESTWrappedCancellation_whenPreserved_thenRetainsURLCancellation() {
+        let error = RestClientError.apiFailed(
+            response: nil, underlyingError: URLError(.cancelled), urlResponse: nil
+        )
+        XCTAssertNil(AppAttestationOperationError(classifying: error))
+        XCTAssertThrowsError(try AppAttestation.preserveCancellation(error)) { underlying in
+            XCTAssertEqual((underlying as? URLError)?.code, .cancelled)
+        }
+    }
+
+    /// Checks the bounded cancellation search handles supported nesting and
+    /// stops at its limit without treating unrelated errors as cancellation.
+    func test_givenDeepUnderlyingErrors_whenPreserved_thenBoundsCancellationSearch() {
+        var error: Error = URLError(.cancelled)
+        for _ in 0..<7 {
+            error = NSError(domain: "synthetic.wrapper", code: 1, userInfo: [
+                NSUnderlyingErrorKey: error
+            ])
+        }
+        XCTAssertThrowsError(try AppAttestation.preserveCancellation(error)) { underlying in
+            XCTAssertEqual((underlying as? URLError)?.code, .cancelled)
+        }
+
+        let beyondLimit = NSError(domain: "synthetic.wrapper", code: 1, userInfo: [
+            NSUnderlyingErrorKey: error
+        ])
+        XCTAssertNoThrow(try AppAttestation.preserveCancellation(beyondLimit))
+        XCTAssertNoThrow(try AppAttestation.preserveCancellation(URLError(.timedOut)))
+    }
+
+    /// Checks Salesforce OAuth annotation preserves the wire error while
+    /// replacing stale actionable metadata with the supported failed category.
+    func test_givenOAuthAttestationFailureWithRequiredAction_whenAnnotated_thenRemovesStaleAction() {
+        for wire in ["app_attest_failed", "app_attest_failed_retry"] {
+            let original = NSError(domain: kSFOAuthErrorDomain, code: 17, userInfo: [
+                kSFOAuthError: wire,
+                "syntheticAdditionalField": "preserved",
+                AppAttestation.operationErrorCategoryKey: "actionRequired",
+                AppAttestation.requiredActionKey: "correctDomain"
+            ])
+            let annotated = AppAttestation.oauthErrorWithAppAttestationCategory(original)
+            XCTAssertEqual(annotated.domain, original.domain)
+            XCTAssertEqual(annotated.code, original.code)
+            XCTAssertEqual(annotated.userInfo[kSFOAuthError] as? String, wire)
+            XCTAssertEqual(annotated.userInfo["syntheticAdditionalField"] as? String, "preserved")
+            XCTAssertEqual(AppAttestationOperationError(classifying: annotated), .failed)
+            XCTAssertNil(annotated.userInfo[AppAttestation.requiredActionKey])
+        }
+    }
+}
+
+// MARK: - Production Pending Keychain Adapter Coverage
+
+extension AppAttestationTests {
+    /// Checks the production adapter preserves every saved pending field,
+    /// removes only pending data, and tolerates repeated removal.
+    func test_givenPendingKeyRegistration_whenProductionAdapterSavesAndRemoves_thenPreservesAcceptedKey() throws {
+        try withPreservedPendingAppAttestKeychainData {
+            let services = AppAttestationKeychainServices()
+            let accepted = AppAttestation.AttestationKeychainItem(
+                attestationId: "synthetic-device", keyId: "synthetic-accepted-key"
+            )
+            try services.writeSalesforceAcceptedAppAttestKey(accepted)
+            let pending = AppAttestation.PendingAppleAppAttestKeyRegistration(
+                requestIdentifiers: .init(
+                    attestationId: "synthetic-device", domain: "example.invalid",
+                    consumerKey: "synthetic-client", credentialsIdentifier: "synthetic-session"
+                ),
+                attemptId: UUID(), keyId: "synthetic-pending-key",
+                clientDataHash: Data(repeating: 7, count: 32)
+            )
+
+            try services.writePendingSalesforceKeyRegistration(pending)
+            XCTAssertEqual(try services.readPendingSalesforceKeyRegistration(), pending)
+            try services.writePendingSalesforceKeyRegistration(nil)
+            XCTAssertNil(try services.readPendingSalesforceKeyRegistration())
+            try services.writePendingSalesforceKeyRegistration(nil)
+            XCTAssertEqual(try services.readSalesforceAcceptedAppAttestKey?(), accepted)
+        }
+    }
+
+    /// Checks malformed saved pending bytes fail decoding without being
+    /// silently removed or replaced by the production reader.
+    func test_givenMalformedPendingKeychainData_whenProductionReaderRuns_thenPreservesBytesAndThrows() throws {
+        try withPreservedPendingAppAttestKeychainData {
+            let malformed = Data("not pending-registration JSON".utf8)
+            let write = KeychainHelper.write(
+                service: AppAttestation.pendingKeyName, data: malformed,
+                account: nil, cacheMode: .disabled
+            )
+            XCTAssertTrue(write.success)
+            XCTAssertThrowsError(
+                try AppAttestationKeychainServices().readPendingSalesforceKeyRegistration()
+            ) { XCTAssertTrue($0 is DecodingError) }
+            XCTAssertEqual(KeychainHelper.read(
+                service: AppAttestation.pendingKeyName, account: nil, cacheMode: .disabled
+            ).data, malformed)
+        }
+    }
+
+    /// Preserves this simulator fixture's pending Keychain bytes around a
+    /// synchronous test operation and verifies restoration afterward.
+    ///
+    /// - Parameter operation: Test action using the pending App Attest entry.
+    ///
+    /// This is intended for testing purposes only.
+    private func withPreservedPendingAppAttestKeychainData(
+        _ operation: () throws -> Void
+    ) throws {
+        let original = KeychainHelper.read(
+            service: AppAttestation.pendingKeyName, account: nil, cacheMode: .disabled
+        )
+        guard original.success || original.status == errSecItemNotFound else {
+            return XCTFail("Cannot preserve the simulator's pending Keychain data")
+        }
+        defer {
+            if let data = original.data {
+                XCTAssertTrue(KeychainHelper.write(
+                    service: AppAttestation.pendingKeyName, data: data,
+                    account: nil, cacheMode: .disabled
+                ).success)
+            } else {
+                let removal = KeychainHelper.remove(
+                    service: AppAttestation.pendingKeyName, account: nil, cacheMode: .disabled
+                )
+                XCTAssertTrue(removal.success || removal.status == errSecItemNotFound)
+            }
+            XCTAssertEqual(KeychainHelper.read(
+                service: AppAttestation.pendingKeyName, account: nil, cacheMode: .disabled
+            ).data, original.data)
+        }
+        try operation()
+    }
+}
+
+// MARK: - Saved App Attestation Read Failure Coverage
+
+extension AppAttestationCoordinatorTests {
+    /// Checks unavailable or malformed accepted-key data ends inspection
+    /// before another storage read or any provider/request work can begin.
+    func test_givenUnavailableOrMalformedAcceptedKeyData_whenInspected_thenStopsBeforePendingRead() async {
+        for unavailable in [true, false] {
+            var pendingReads = 0
+            var services = AppAttestationKeychainServices()
+            services.readSalesforceAcceptedAppAttestKey = unavailable ? nil : {
+                throw DecodingError.dataCorrupted(.init(
+                    codingPath: [], debugDescription: "synthetic malformed accepted key"
+                ))
+            }
+            services.readPendingSalesforceKeyRegistration = {
+                pendingReads += 1
+                return nil
+            }
+            let coordinator = AppAttestationCoordinator(keychainServices: services)
+            do {
+                _ = try await coordinator.savedAppAttestationData(for: requestIdentifiers())
+                XCTFail("Expected unavailable or malformed saved-key failure")
+            } catch {
+                let reason: UnsupportedSavedAppAttestationActionReason = unavailable
+                    ? .savedSalesforceAppAttestationDataAccessUnavailable
+                    : .savedAppAttestationDataInvalidOrUnsupported
+                XCTAssertEqual(error as? InternalAppAttestationRecoveryError,
+                               .unsupportedAppAttestationRecovery(reason))
+            }
+            XCTAssertEqual(pendingReads, 0)
+        }
+    }
+
+    /// Checks accepted/pending storage failures retain the failed Keychain
+    /// operation and an available OSStatus without becoming absent data.
+    func test_givenSavedDataReadFailure_whenInspected_thenRetainsOperationAndStatus() async {
+        for pendingRead in [false, true] {
+            for originalError: Error in [
+                NSError(domain: NSOSStatusErrorDomain, code: Int(errSecInteractionNotAllowed)),
+                NSError(domain: "synthetic.storage", code: 7)
+            ] {
+                var services = AppAttestationKeychainServices()
+                services.readSalesforceAcceptedAppAttestKey = {
+                    if !pendingRead { throw originalError }
+                    return nil
+                }
+                services.readPendingSalesforceKeyRegistration = { throw originalError }
+                let coordinator = AppAttestationCoordinator(keychainServices: services)
+                do {
+                    _ = try await coordinator.savedAppAttestationData(for: requestIdentifiers())
+                    XCTFail("Storage failure must not become absent data")
+                } catch {
+                    let operation: AppAttestationKeychainOperation = pendingRead
+                        ? .readPendingAppAttestKeyRegistration : .readAcceptedAppAttestKeyIdentifier
+                    let status: Int32? = (originalError as NSError).domain == NSOSStatusErrorDomain
+                        ? errSecInteractionNotAllowed : nil
+                    XCTAssertEqual(error as? InternalAppAttestationRecoveryError,
+                                   .keychainAccessFailed(operation, status: status))
+                }
+            }
+        }
+    }
+
+    /// Checks malformed pending data remains a saved-data failure instead of
+    /// being interpreted as a missing attempt that could start a new key.
+    func test_givenMalformedPendingData_whenInspected_thenReportsUnsupportedSavedData() async {
+        var services = AppAttestationKeychainServices()
+        services.readSalesforceAcceptedAppAttestKey = { nil }
+        services.readPendingSalesforceKeyRegistration = {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: [], debugDescription: "synthetic malformed pending attempt"
+            ))
+        }
+        let coordinator = AppAttestationCoordinator(keychainServices: services)
+        do {
+            _ = try await coordinator.savedAppAttestationData(for: requestIdentifiers())
+            XCTFail("Expected malformed pending-data failure")
+        } catch {
+            XCTAssertEqual(error as? InternalAppAttestationRecoveryError,
+                           .unsupportedAppAttestationRecovery(.savedAppAttestationDataInvalidOrUnsupported))
+        }
+    }
+}
+
+// MARK: - Production Salesforce App Attestation Request Coverage
+
+extension AppAttestationTests {
+    /// Checks production challenge requests use the Salesforce authentication
+    /// host and query identifiers without requiring OAuth authentication.
+    @MainActor
+    func test_givenChallengeRequest_whenProductionAPIAdapterRuns_thenUsesUnauthenticatedSalesforceEndpoint() async throws {
+        let client = MockRestClient()
+        client.jsonResponse = Data("synthetic challenge + / =".utf8)
+        try await withAppAttestationRESTClient(client) {
+            let identifiers = AppAttestation.AppAttestationRequestIdentifiers(
+                attestationId: "synthetic-device", domain: "example.invalid",
+                consumerKey: "synthetic client+/=", credentialsIdentifier: nil
+            )
+            let challenge = try await AppAttestationAPIServices().requestSalesforceChallenge(identifiers)
+            XCTAssertEqual(challenge, "synthetic challenge + / =")
+            let request = try XCTUnwrap(client.lastRequest)
+            XCTAssertEqual(request.method, .GET)
+            XCTAssertEqual(request.baseURL, "https://example.invalid")
+            XCTAssertEqual(request.path, "/mobile/attest/challenge")
+            XCTAssertEqual(request.endpoint, "")
+            XCTAssertFalse(request.requiresAuthentication)
+            XCTAssertEqual(request.queryParams?["consumerKey"] as? String, identifiers.consumerKey)
+            XCTAssertEqual(request.queryParams?["attestationId"] as? String, identifiers.attestationId)
+            XCTAssertEqual(client.sendCallCount, 1)
+        }
+    }
+
+    /// Checks production registration encodes form values exactly once and
+    /// sends the Apple attestation object to Salesforce without OAuth tokens.
+    @MainActor
+    func test_givenRegistrationFormValues_whenProductionAPIAdapterRuns_thenPreservesEncodedInputs() async throws {
+        let client = MockRestClient()
+        try await withAppAttestationRESTClient(client) {
+            let identifiers = AppAttestation.AppAttestationRequestIdentifiers(
+                attestationId: "synthetic device&=", domain: "example.invalid",
+                consumerKey: "synthetic client+/=", credentialsIdentifier: nil
+            )
+            let keyIdentifier = "synthetic key+/=&"
+            let attestationObject = "synthetic object+/=&"
+            try await AppAttestationAPIServices().registerAppAttestKeyWithSalesforce(
+                identifiers, keyIdentifier, attestationObject
+            )
+            let request = try XCTUnwrap(client.lastRequest)
+            XCTAssertEqual(request.method, .POST)
+            XCTAssertEqual(request.baseURL, "https://example.invalid")
+            XCTAssertEqual(request.path, "/mobile/attest/registerkey")
+            XCTAssertEqual(request.endpoint, "")
+            XCTAssertFalse(request.requiresAuthentication)
+            XCTAssertEqual(client.sendCallCount, 1)
+
+            // Preparing the captured request is local; no transport is invoked.
+            // This selector access is intended for testing purposes only.
+            let prepared = try XCTUnwrap(request.perform(
+                NSSelectorFromString("prepareRequestForSend:"), with: nil
+            )?.takeUnretainedValue() as? URLRequest)
+            XCTAssertEqual(prepared.value(forHTTPHeaderField: "Content-Type"), kHttpPostContentType)
+            let stream = try XCTUnwrap(prepared.httpBodyStream)
+            stream.open()
+            defer { stream.close() }
+            var bytes = [UInt8](repeating: 0, count: 2048)
+            let count = stream.read(&bytes, maxLength: bytes.count)
+            XCTAssertGreaterThan(count, 0)
+            let form = String(decoding: bytes.prefix(max(count, 0)), as: UTF8.self)
+            var decoded: [String: String] = [:]
+            for field in form.split(separator: "&") {
+                let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard pair.count == 2,
+                    let value = String(pair[1]).replacingOccurrences(of: "+", with: " ")
+                        .removingPercentEncoding
+                else {
+                    XCTFail("Expected one well-formed form value per field")
+                    continue
+                }
+                XCTAssertNil(decoded.updateValue(value, forKey: String(pair[0])))
+            }
+            XCTAssertEqual(decoded, [
+                "consumerKey": identifiers.consumerKey,
+                "attestationId": identifiers.attestationId,
+                "keyIdentifier": keyIdentifier,
+                "attestationObject": attestationObject
+            ])
+        }
+    }
+
+    /// Checks production challenge and registration requests deliver REST
+    /// failures once, without turning a transport failure into acceptance.
+    @MainActor
+    func test_givenRESTFailure_whenProductionAPIAdaptersRun_thenPropagatesFailureWithoutRetry() async throws {
+        let client = MockRestClient()
+        client.mockError = URLError(.timedOut)
+        try await withAppAttestationRESTClient(client) {
+            let identifiers = AppAttestation.AppAttestationRequestIdentifiers(
+                attestationId: "synthetic-device", domain: "example.invalid",
+                consumerKey: "synthetic-client", credentialsIdentifier: nil
+            )
+            for registering in [false, true] {
+                do {
+                    if registering {
+                        try await AppAttestationAPIServices().registerAppAttestKeyWithSalesforce(
+                            identifiers, "synthetic-key", "synthetic-object"
+                        )
+                    } else {
+                        _ = try await AppAttestationAPIServices().requestSalesforceChallenge(identifiers)
+                    }
+                    XCTFail("Expected the simulated transport failure")
+                } catch let RestClientError.apiFailed(_, underlying, _) {
+                    XCTAssertEqual((underlying as? URLError)?.code, .timedOut)
+                }
+            }
+            XCTAssertEqual(client.sendCallCount, 2)
+        }
+    }
+
+    /// Replaces the global REST-client accessor for one serial asynchronous
+    /// test, intercepting every send before any network transport is used.
+    /// Restores the exact implementation and releases the block afterward.
+    ///
+    /// - Parameter client: REST client returning synthetic responses only.
+    /// - Parameter operation: Test action using production API adapters.
+    ///
+    /// This is intended for testing purposes only.
+    @MainActor
+    private func withAppAttestationRESTClient(
+        _ client: MockRestClient,
+        operation: () async throws -> Void
+    ) async throws {
+        let accessor = try XCTUnwrap(class_getClassMethod(
+            RestClient.self, NSSelectorFromString("sharedGlobalInstance")
+        ))
+        let replacement: @convention(block) (AnyObject) -> RestClient = { _ in client }
+        let implementation = imp_implementationWithBlock(replacement)
+        let original = method_setImplementation(accessor, implementation)
+        defer {
+            method_setImplementation(accessor, original)
+            imp_removeBlock(implementation)
+        }
+        try await operation()
+    }
+}
