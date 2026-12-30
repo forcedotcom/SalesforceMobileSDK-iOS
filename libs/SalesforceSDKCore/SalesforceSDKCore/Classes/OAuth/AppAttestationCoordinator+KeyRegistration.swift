@@ -56,6 +56,25 @@ extension AppAttestationCoordinator {
     ) async throws -> String {
         // Read the unfinished attempt before considering an accepted key.
         var retained = try keychainServices.readPendingSalesforceKeyRegistration()
+        if retained == nil, unverifiedStartedAppAttestationRequest != nil,
+            let read = keychainServices.readSalesforceAcceptedAppAttestKey,
+            let accepted = try read(),
+            accepted.attestationId == requestIdentifiers.attestationId,
+            !accepted.keyId.isEmpty, accepted.unusable != true
+        {
+            // Verified accepted-key storage supersedes the older in-memory
+            // request. Do not recreate its pending attempt after completion.
+            try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
+            try whileRequestIsValid(requestValidity) {
+                guard try read() == accepted,
+                    try keychainServices.readPendingSalesforceKeyRegistration() == nil
+                else {
+                    throw AppAttestation.InternalAppAttestationError
+                        .originalRequestInvalidatedOrSavedAppAttestDataChanged
+                }
+                unverifiedStartedAppAttestationRequest = nil
+            }
+        }
         if retained == nil,
             let unverifiedStartedAppAttestationRequest,
             unverifiedStartedAppAttestationRequest.hasValidShape,
@@ -76,6 +95,23 @@ extension AppAttestationCoordinator {
             }
             retained = unverifiedStartedAppAttestationRequest
         }
+        if let pending = retained,
+            let started = unverifiedStartedAppAttestationRequest,
+            canRestoreStartedAppleRequest(pending, after: started)
+        {
+            // A failed result write may leave an older serverUnavailable step.
+            // Preserve the newer request's unknown outcome before retiring its
+            // key; never interpret the older step as a new Apple response.
+            try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
+            var unknown = started
+            try unknown.advance(to: .requestingAppleAttestationObject)
+            try whileRequestIsValid(requestValidity) {
+                try validateUnchangedSavedKeyRegistration(pending)
+                try savePendingSalesforceKeyRegistration(unknown)
+            }
+            retained = unknown
+            unverifiedStartedAppAttestationRequest = unknown
+        }
         if let unverifiedStartedAppAttestationRequest,
             (retained == nil
                 || retained?.attemptId == unverifiedStartedAppAttestationRequest.attemptId)
@@ -88,40 +124,7 @@ extension AppAttestationCoordinator {
                 throw AppAttestation.InternalAppAttestationError
                     .appAttestKeyRegistrationWithSalesforceCannotContinue
             }
-            let canResendUnchangedSalesforceRegistration =
-                retained.phase == .registeringAppAttestKeyWithSalesforce
-                && retained == unverifiedStartedAppAttestationRequest
-
-            let canRetireUnknownAppleAttestation =
-                retained.phase == .requestingAppleAttestationObject
-                && retained == unverifiedStartedAppAttestationRequest
-
-            // Match later saved outcomes to the original key and challenge.
-            // Confirmed Apple unavailability preserves that key; Salesforce
-            // acceptance permits completion of its local storage.
-            let hasMatchingLaterSavedAppAttestationInputs =
-                retained.requestIdentifiers == unverifiedStartedAppAttestationRequest.requestIdentifiers
-                && retained.keyId == unverifiedStartedAppAttestationRequest.keyId
-                && retained.clientDataHash == unverifiedStartedAppAttestationRequest.clientDataHash
-                && retained.retiredAppAttestKeyDetails == unverifiedStartedAppAttestationRequest.retiredAppAttestKeyDetails
-                && retained.revision > unverifiedStartedAppAttestationRequest.revision
-            let hasMatchingSavedSalesforceAcceptance =
-                retained.phase == .salesforceAppAttestKeyAcceptanceSaved
-                && hasMatchingLaterSavedAppAttestationInputs
-            let hasMatchingSavedAppleUnavailability =
-                retained.phase == .appleAttestationServerUnavailable
-                && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
-                && hasMatchingLaterSavedAppAttestationInputs
-            let hasMatchingSavedAppleRejection =
-                retained.phase == .appleAppAttestKeyRejected
-                && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
-                && hasMatchingLaterSavedAppAttestationInputs
-            guard canResendUnchangedSalesforceRegistration
-                || canRetireUnknownAppleAttestation
-                || hasMatchingSavedSalesforceAcceptance
-                || hasMatchingSavedAppleUnavailability
-                || hasMatchingSavedAppleRejection
-            else {
+            guard canContinueAfterUnverifiedStartedRequest(retained, after: unverifiedStartedAppAttestationRequest) else {
                 throw AppAttestation.InternalAppAttestationError
                     .appAttestKeyRegistrationWithSalesforceCannotContinue
             }
@@ -291,6 +294,114 @@ extension AppAttestationCoordinator {
             isOriginalRequestValid: isOriginalRequestValid,
             requestValidity: requestValidity
         )
+    }
+
+
+    /// Indicates whether saved progress preserves the exact inputs and a
+    /// supported continuation for an earlier unverified Apple/Salesforce
+    /// request.
+    ///
+    /// - Parameter retained: Current saved attempt to register an Apple App
+    /// Attest key with Salesforce.
+    ///
+    /// - Parameter startedRequest: Earlier Apple/Salesforce request whose
+    /// result has not been verified in saved data, or nil when none remains.
+    ///
+    /// - Returns: True when no matching unverified request remains, or the
+    /// saved step permits the same resend, key retirement or confirmed
+    /// outcome.
+    private func canContinueAfterUnverifiedStartedRequest(
+        _ retained: AppAttestation.PendingAppleAppAttestKeyRegistration,
+        after startedRequest: AppAttestation.PendingAppleAppAttestKeyRegistration?
+    ) -> Bool {
+        guard let unverifiedStartedAppAttestationRequest = startedRequest,
+            retained.attemptId == unverifiedStartedAppAttestationRequest.attemptId
+        else { return true }
+        let canResendUnchangedSalesforceRegistration =
+            unverifiedStartedAppAttestationRequest.phase == .registeringAppAttestKeyWithSalesforce
+            && [.appleAttestationObjectSaved, .registeringAppAttestKeyWithSalesforce].contains(retained.phase)
+            && savedKeyRegistrationInputsMatch(retained, unverifiedStartedAppAttestationRequest)
+            && retained.attestation == unverifiedStartedAppAttestationRequest.attestation
+
+        let canRetireUnknownAppleAttestation =
+            retained.phase == .requestingAppleAttestationObject
+            && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
+            && savedKeyRegistrationInputsMatch(retained, unverifiedStartedAppAttestationRequest)
+            && retained.attestation == nil
+            && retained.revision >= unverifiedStartedAppAttestationRequest.revision
+
+        // Match later saved outcomes to the original key and challenge.
+        // Confirmed Apple unavailability preserves that key; Salesforce
+        // acceptance permits completion of its local storage.
+        let hasMatchingLaterSavedAppAttestationInputs =
+            retained.requestIdentifiers == unverifiedStartedAppAttestationRequest.requestIdentifiers
+            && retained.keyId == unverifiedStartedAppAttestationRequest.keyId
+            && retained.clientDataHash == unverifiedStartedAppAttestationRequest.clientDataHash
+            && retained.retiredAppAttestKeyDetails == unverifiedStartedAppAttestationRequest.retiredAppAttestKeyDetails
+            && retained.revision > unverifiedStartedAppAttestationRequest.revision
+        let hasMatchingSavedSalesforceAcceptance =
+            retained.phase == .salesforceAppAttestKeyAcceptanceSaved
+            && hasMatchingLaterSavedAppAttestationInputs
+        let hasMatchingSavedAppleUnavailability =
+            retained.phase == .appleAttestationServerUnavailable
+            && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
+            && hasMatchingLaterSavedAppAttestationInputs
+        let hasMatchingSavedAppleRejection =
+            retained.phase == .appleAppAttestKeyRejected
+            && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
+            && hasMatchingLaterSavedAppAttestationInputs
+        let hasMatchingSavedAppleObject =
+            retained.phase == .appleAttestationObjectSaved
+            && unverifiedStartedAppAttestationRequest.phase == .requestingAppleAttestationObject
+            && hasMatchingLaterSavedAppAttestationInputs
+        return canResendUnchangedSalesforceRegistration
+            || canRetireUnknownAppleAttestation
+            || hasMatchingSavedAppleObject
+            || canRestoreStartedAppleRequest(retained, after: unverifiedStartedAppAttestationRequest)
+            || hasMatchingSavedSalesforceAcceptance
+            || hasMatchingSavedAppleUnavailability
+            || hasMatchingSavedAppleRejection
+    }
+
+
+    /// Indicates whether saved progress retains a started request's exact
+    /// Apple key, Salesforce challenge hash and request/retired-key
+    /// identifiers.
+    ///
+    /// - Parameter pending: Current saved registration attempt.
+    /// - Parameter started: Previously started Apple/Salesforce request.
+    ///
+    /// - Returns: True when the attempt and all saved request values match.
+    private func savedKeyRegistrationInputsMatch(
+        _ pending: AppAttestation.PendingAppleAppAttestKeyRegistration,
+        _ started: AppAttestation.PendingAppleAppAttestKeyRegistration
+    ) -> Bool {
+        pending.attemptId == started.attemptId
+            && pending.requestIdentifiers == started.requestIdentifiers
+            && pending.keyId == started.keyId
+            && pending.clientDataHash == started.clientDataHash
+            && pending.retiredAppAttestKeyDetails == started.retiredAppAttestKeyDetails
+    }
+
+    /// Indicates whether an older saved step can retain the known start of an
+    /// Apple attestation request before the uncertain key is retired.
+    ///
+    /// - Parameter pending: Current saved registration attempt.
+    /// - Parameter started: Previously started Apple attestation request.
+    ///
+    /// - Returns: True for unchanged request inputs and an earlier key/hash or
+    /// serverUnavailable step whose revision can preserve the started request.
+    private func canRestoreStartedAppleRequest(
+        _ pending: AppAttestation.PendingAppleAppAttestKeyRegistration,
+        after started: AppAttestation.PendingAppleAppAttestKeyRegistration
+    ) -> Bool {
+        started.phase == .requestingAppleAttestationObject
+            && started.revision < Int.max
+            && savedKeyRegistrationInputsMatch(pending, started)
+            && pending.revision <= started.revision
+            && pending.attestation == nil
+            && [.appleAppAttestKeyAndSalesforceChallengeHashSaved,
+                .appleAttestationServerUnavailable].contains(pending.phase)
     }
 
 
@@ -600,9 +711,13 @@ extension AppAttestationCoordinator {
         // After confirmed Salesforce acceptance, one additional local pass
         // may finish saving/verifying the accepted key and removing
         // pending data. It does not repeat Apple or Salesforce requests.
-        if let savedKeyAndRegistrationData = try? savedAppAttestationData(
-            for: requestIdentifiers
-        ),
+        let savedKeyAndRegistrationData: SavedAppAttestationData
+        do { savedKeyAndRegistrationData = try savedAppAttestationData(for: requestIdentifiers) }
+        catch {
+            try AppAttestation.preserveCancellation(error)
+            return false
+        }
+        if
             let pending = savedKeyAndRegistrationData.pending,
             pending.requestIdentifiers.matchesAppAttestKeyRegistrationWithSalesforce(
                 for: requestIdentifiers
@@ -681,6 +796,9 @@ extension AppAttestationCoordinator {
                     )
                 } catch {
                     try AppAttestation.preserveCancellation(error)
+                    if Self.isRetryableKeychainOperationFailure(error) {
+                        throw AppAttestationOperationError.retry
+                    }
                     throw AppAttestationOperationError.failed
                 }
             }
@@ -716,13 +834,39 @@ extension AppAttestationCoordinator {
         savedKeyAndRegistrationData: SavedAppAttestationData,
         requestIdentifiers: AppAttestation.AppAttestationRequestIdentifiers
     ) -> AppAttestationOperationError {
-        guard let pending = savedKeyAndRegistrationData.pending,
-            pending.requestIdentifiers.matchesAppAttestKeyRegistrationWithSalesforce(
-                for: requestIdentifiers
-            ),
-            pending.attemptId == currentCallState?.keyRegistrationAttempt?.identifier
-        else {
+        if Self.isDefinitiveSalesforceRequestFailure(error) {
             return AppAttestationOperationError.failed
+        }
+        if Self.isKeychainOperationFailure(error),
+            !Self.isRetryableKeychainOperationFailure(error)
+        { return AppAttestationOperationError.failed }
+        guard let pending = savedKeyAndRegistrationData.pending else {
+            return Self.isRetryableKeychainOperationFailure(error)
+                || Self.isSavedAppAttestationDataChange(error)
+                ? .retry : .failed
+        }
+        guard pending.hasValidShape,
+            pending.requestIdentifiers.matchesAppAttestKeyRegistrationWithSalesforce(for: requestIdentifiers),
+            pending.revision < Int.max,
+            pending.phase != .appAttestKeyRequestToSalesforceInvalid
+        else { return AppAttestationOperationError.failed }
+        if unverifiedStartedAppAttestationRequest == nil,
+            let started = currentCallState?.savedAppAttestationRequestStarted,
+            savedKeyRegistrationInputsMatch(pending, started)
+        {
+            unverifiedStartedAppAttestationRequest = started
+        }
+        guard canContinueAfterUnverifiedStartedRequest(
+            pending,
+            after: unverifiedStartedAppAttestationRequest
+        ) else { return AppAttestationOperationError.failed }
+        if Self.isSavedAppAttestationDataChange(error) {
+            return AppAttestationOperationError.retry
+        }
+        if pending.attemptId != currentCallState?.keyRegistrationAttempt?.identifier {
+            return Self.isRetryableKeychainOperationFailure(error)
+                || Self.isSavedAppAttestationDataChange(error)
+                ? .retry : .failed
         }
         switch pending.phase {
         case .salesforceAppAttestKeyAcceptanceSaved:
@@ -747,26 +891,20 @@ extension AppAttestationCoordinator {
             return AppAttestationOperationError.retry
         case .appleAppAttestKeyIdentifierSaved:
             if Self.isTemporarySalesforceChallengeFailure(error)
-                || Self.isKeychainOperationFailure(error)
+                || Self.isRetryableKeychainOperationFailure(error)
             {
                 return AppAttestationOperationError.retry
             }
         case .appleAppAttestKeyAndSalesforceChallengeHashSaved:
-            if Self.isKeychainOperationFailure(error),
-                currentCallState?.requestStep != .requestingAppleAttestationObject,
-                currentCallState?.requestStep != .requestingSalesforceAppAttestKeyAcceptance
-            {
+            if Self.isRetryableKeychainOperationFailure(error) {
                 return AppAttestationOperationError.retry
             }
         case .appleAttestationObjectSaved:
-            if Self.isKeychainOperationFailure(error),
-                currentCallState?.requestStep != .requestingSalesforceAppAttestKeyAcceptance
-            {
+            if Self.isRetryableKeychainOperationFailure(error) {
                 return AppAttestationOperationError.retry
             }
         case .appleAttestationServerUnavailable:
-            if (Self.isKeychainOperationFailure(error)
-                && currentCallState?.requestStep != .requestingAppleAttestationObject)
+            if Self.isRetryableKeychainOperationFailure(error)
                 || currentCallState?.appleAttestationServerUnavailableConfirmed == true
             {
                 return AppAttestationOperationError.retry

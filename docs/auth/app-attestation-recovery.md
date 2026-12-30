@@ -189,6 +189,30 @@ preserved failures. Apps receive no general key-erasure, reinstall or
 private-key export instruction; Mobile SDK manages supported retirement and
 fresh registration internally.
 
+The result describes the supported next call, not a guarantee that a service or
+Keychain will have recovered. Mobile SDK validates the original SDK request
+before classifying a failure and never delivers data prepared for replaced saved
+key details. The app controls whether and when to make another call.
+
+| Internal reason | Public result | Supported next call |
+|---|---|---|
+| Temporary Keychain access failure; no invalid saved data is known | `retry` | Read and validate saved data again after access recovers. Known nonrecoverable Keychain statuses remain `failed`. |
+| Saved data could not be verified after a write, but a compatible continuation is verified | `retry` | Continue the verified saved step; preserve partial writes and known Apple/Salesforce outcomes. Conflicting or malformed data remains `failed`. |
+| Unknown Apple attestation result with matching saved request values | `retry` from registration | Preserve the started request if an older step was left in storage, then retire its uncertain key and register one fresh key. Never repeat the uncertain Apple call. |
+| Unknown Salesforce key-registration result with the identical saved request values | `retry` from registration | Resend those values optimistically. An increased revision alone does not change the request. Changed key/hash/attestation values are preserved failures. |
+| Confirmed Apple `serverUnavailable` for compatible request identifiers | `retry` | Reuse the exact saved key identifier and challenge hash. An older response does not describe a newer started request. |
+| Valid saved registration progress advanced while the SDK request remains current | `retry` | Start a new method invocation using verified saved progress; discard this call's stale result. |
+| Accepted-key details changed to a usable key during assertion-only preparation | `retry` | Obtain a fresh Salesforce challenge and Apple assertion using the newly read accepted key. Never register a key in the assertion-only method. |
+| Temporary Salesforce challenge connection failure, HTTP 408/425/429 or HTTP 5xx | `retry` | Request a challenge again; registration retains its known Apple key. A definitive HTTP rejection takes precedence; successful headers do not hide a temporary body-read failure. |
+| Locally invalid Salesforce request, other definitive HTTP 4xx, exhausted revision, invalid/unsupported data | `failed` | No supported repetition of this failed step is promised; no guessed required action is added. |
+| Assertion-only preparation with a known absent/unusable accepted key | `failed` | This method cannot register or replace a key. |
+| Cancellation or invalidated/replaced original SDK request | Native cancellation or existing stale-request failure | Do not convert the old request into a retry or deliver its result. |
+
+If a later verified read already establishes successful Salesforce key
+registration and completed local storage, registration can return success after
+an earlier storage error. A failure to read storage is not proof that the stored
+key is absent, unusable or corrupt.
+
 ```swift
 @MainActor
 func registerRequiredAppAttestKeyWithSalesforce(for credentials: OAuthCredentials) async throws {

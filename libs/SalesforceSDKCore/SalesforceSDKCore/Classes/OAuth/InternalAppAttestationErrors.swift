@@ -98,9 +98,13 @@ enum InternalAppAttestationRecoveryError: Error, Equatable {
     /// supported completion.
     case unsupportedAppAttestationRecovery(UnsupportedSavedAppAttestationActionReason)
 
-    /// The associated value identifies the failed Keychain read, write,
-    /// verification or cleanup step.
-    case keychainAccessOrVerificationFailed(AppAttestationKeychainOperation)
+    /// A Keychain operation failed before saved values could be verified.
+    /// Retains its operation and OSStatus when supplied by Keychain.
+    case keychainAccessFailed(AppAttestationKeychainOperation, status: Int32?)
+
+    /// Saved Keychain values did not match the expected data after a write,
+    /// read or removal that reported success.
+    case keychainSavedDataVerificationFailed(AppAttestationKeychainOperation)
 
     /// Apple App Attest or underlying operation failure, identified by its
     /// numeric error code.
@@ -176,4 +180,7 @@ enum AppAttestationKeychainOperation: Equatable, Sendable {
     /// Removing or verifying removal of the completed Salesforce App Attest
     /// key-attempt data failed.
     case removeAndVerifyPendingAppAttestKeyRegistration
+
+    /// Removing or verifying a stale-device accepted-key association failed.
+    case removeAndVerifyStaleAcceptedAppAttestKeyAssociation
 }

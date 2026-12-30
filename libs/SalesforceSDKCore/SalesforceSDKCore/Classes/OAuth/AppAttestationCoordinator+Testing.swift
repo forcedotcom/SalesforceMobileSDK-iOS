@@ -202,7 +202,7 @@ extension AppAttestationCoordinator: SavedAppAttestationActionHandling {
             case .anotherAppAttestationCallInProgress:
                 throw InternalAppAttestationRecoveryError.anotherAppAttestationCallInProgress
             case .keychainAccessOrVerificationFailed:
-                throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
+                throw InternalAppAttestationRecoveryError.keychainSavedDataVerificationFailed(
                     .verifyAcceptedAppAttestKeyIdentifierWrite
                 )
             case .appAttestKeyRegistrationWithSalesforceCannotContinue:

@@ -62,9 +62,8 @@ extension AppAttestationCoordinator {
         } catch let error as InternalAppAttestationRecoveryError {
             throw error
         } catch {
-            throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
-                .readAcceptedAppAttestKeyIdentifier
-            )
+            try AppAttestation.preserveCancellation(error)
+            throw Self.keychainAccessFailure(for: error, during: .readAcceptedAppAttestKeyIdentifier)
         }
         let pending: AppAttestation.PendingAppleAppAttestKeyRegistration?
         do {
@@ -74,9 +73,8 @@ extension AppAttestationCoordinator {
                 .savedAppAttestationDataInvalidOrUnsupported
             )
         } catch {
-            throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
-                .readPendingAppAttestKeyRegistration
-            )
+            try AppAttestation.preserveCancellation(error)
+            throw Self.keychainAccessFailure(for: error, during: .readPendingAppAttestKeyRegistration)
         }
         if let registered {
             guard !registered.keyId.isEmpty,
@@ -160,7 +158,7 @@ extension AppAttestationCoordinator {
                     requestIdentifiers.attestationId
                 )
                 guard try read() == nil else {
-                    throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
+                    throw InternalAppAttestationRecoveryError.keychainSavedDataVerificationFailed(
                         .readAcceptedAppAttestKeyIdentifier
                     )
                 }
@@ -251,7 +249,7 @@ extension AppAttestationCoordinator {
         do {
             try keychainServices.writePendingSalesforceKeyRegistration(pending)
             guard try keychainServices.readPendingSalesforceKeyRegistration() == pending else {
-                throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
+                throw InternalAppAttestationRecoveryError.keychainSavedDataVerificationFailed(
                     pending == nil
                         ? .removeAndVerifyPendingAppAttestKeyRegistration
                         : .writeAndVerifyPendingAppAttestKeyRegistration
@@ -264,8 +262,10 @@ extension AppAttestationCoordinator {
             throw CancellationError()
         } catch {
             preserveStartedAppAttestationRequestAfterWriteFailure(pending)
-            throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
-                pending == nil
+            try AppAttestation.preserveCancellation(error)
+            throw Self.keychainAccessFailure(
+                for: error,
+                during: pending == nil
                     ? .removeAndVerifyPendingAppAttestKeyRegistration
                     : .writeAndVerifyPendingAppAttestKeyRegistration
             )
@@ -287,9 +287,8 @@ extension AppAttestationCoordinator {
         do {
             try keychainServices.writeSalesforceAcceptedAppAttestKey(item)
         } catch is CancellationError { throw CancellationError() } catch {
-            throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
-                .writeAcceptedAppAttestKeyIdentifier
-            )
+            try AppAttestation.preserveCancellation(error)
+            throw Self.keychainAccessFailure(for: error, during: .writeAcceptedAppAttestKeyIdentifier)
         }
     }
 

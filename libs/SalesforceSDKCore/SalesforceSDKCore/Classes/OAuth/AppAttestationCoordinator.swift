@@ -28,6 +28,7 @@
 import CryptoKit
 import DeviceCheck
 import Foundation
+import Security
 
 /// Coordinates registering Apple App Attest keys with Salesforce and preparing
 /// Salesforce attestation parameters.
@@ -186,13 +187,36 @@ actor AppAttestationCoordinator {
             }
             try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
 
+            if Self.isKnownInvalidSavedAppAttestationData(error) {
+                throw AppAttestationOperationError.failed
+            }
+            if Self.isKeychainOperationFailure(error),
+                !Self.isRetryableKeychainOperationFailure(error)
+            {
+                throw AppAttestationOperationError.failed
+            }
+            if case .keychainAccessFailed(
+                let operation, _
+            ) = error as? InternalAppAttestationRecoveryError,
+                [.removeAndVerifyStaleAcceptedAppAttestKeyAssociation,
+                 .removeAndVerifyPendingAppAttestKeyRegistration].contains(operation),
+                Self.isTemporaryKeychainAccessFailure(error)
+            {
+                throw AppAttestationOperationError.retry
+            }
+
             // Classify only the saved outcome of this same key-registration
             // attempt.
-            guard
-                var savedKeyAndRegistrationData = try? savedAppAttestationData(
-                    for: requestIdentifiers
-                )
-            else {
+            var savedKeyAndRegistrationData: SavedAppAttestationData
+            do {
+                savedKeyAndRegistrationData = try savedAppAttestationData(for: requestIdentifiers)
+            } catch let readError {
+                try AppAttestation.preserveCancellation(readError)
+                if Self.isTemporaryKeychainAccessFailure(readError),
+                    !Self.isDefinitiveSalesforceRequestFailure(error)
+                {
+                    throw AppAttestationOperationError.retry
+                }
                 throw AppAttestationOperationError.failed
             }
             try removeAppAttestKeyRegistrationAttemptBeforeRequestsIfNeeded(
@@ -260,6 +284,10 @@ actor AppAttestationCoordinator {
             initial = try savedAppAttestationData(for: requestIdentifiers)
         } catch {
             try AppAttestation.preserveCancellation(error)
+            try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
+            if Self.isTemporaryKeychainAccessFailure(error) {
+                throw AppAttestationOperationError.retry
+            }
             throw AppAttestationOperationError.failed
         }
         guard let registered = initial.registered, registered.unusable != true else {
@@ -283,10 +311,52 @@ actor AppAttestationCoordinator {
         } catch {
             try AppAttestation.preserveCancellation(error)
             try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
-            guard let current = try? savedAppAttestationData(for: requestIdentifiers),
-                current == initial
-            else {
+            // Writing accepted-key details during assertion generation only
+            // marks Apple's invalidKey result; assertion-only retry cannot
+            // replace that key.
+            if case .keychainAccessFailed(.writeAcceptedAppAttestKeyIdentifier, _) =
+                error as? InternalAppAttestationRecoveryError,
+                currentCallState?.requestStep == .generatingAppleAssertion
+            {
                 throw AppAttestationOperationError.failed
+            }
+            if Self.isKnownInvalidSavedAppAttestationData(error) {
+                throw AppAttestationOperationError.failed
+            }
+            if Self.isKeychainOperationFailure(error),
+                !Self.isRetryableKeychainOperationFailure(error)
+            {
+                throw AppAttestationOperationError.failed
+            }
+            let current: SavedAppAttestationData
+            do {
+                current = try savedAppAttestationData(for: requestIdentifiers)
+            } catch let readError {
+                try AppAttestation.preserveCancellation(readError)
+                if Self.isTemporaryKeychainAccessFailure(readError),
+                    !Self.isDefinitiveSalesforceRequestFailure(error),
+                    (error as? DCError)?.code != .invalidKey
+                {
+                    throw AppAttestationOperationError.retry
+                }
+                throw AppAttestationOperationError.failed
+            }
+            guard let accepted = current.registered, accepted.unusable != true else {
+                throw AppAttestationOperationError.failed
+            }
+            if Self.isDefinitiveSalesforceRequestFailure(error)
+                || (Self.isKeychainOperationFailure(error)
+                    && !Self.isRetryableKeychainOperationFailure(error))
+            {
+                throw AppAttestationOperationError.failed
+            }
+            if current != initial {
+                // Discard this call's result. A new call must obtain its own
+                // Salesforce challenge and Apple assertion for the saved key.
+                throw AppAttestationOperationError.retry
+            }
+            if Self.isRetryableKeychainOperationFailure(error) {
+                throw AppAttestationOperationError.retry
             }
             if currentCallState?.requestStep == .requestingSalesforceChallenge
                 && Self.isTemporarySalesforceChallengeFailure(error)
@@ -492,11 +562,126 @@ actor AppAttestationCoordinator {
     ///
     /// Intended for use by AppAttestationCoordinator only.
     static func isKeychainOperationFailure(_ error: Error) -> Bool {
-        if case .keychainAccessOrVerificationFailed = error as? InternalAppAttestationRecoveryError
+        switch error as? InternalAppAttestationRecoveryError {
+        case .keychainAccessFailed, .keychainSavedDataVerificationFailed: return true
+        default: return false
+        }
+    }
+
+    /// Indicates whether a Keychain access failure permits safe re-entry after
+    /// access recovers. A nil status retains an access failure that did not
+    /// supply an OSStatus.
+    ///
+    /// - Parameter error: Failure from accessing saved App Attestation data.
+    ///
+    /// - Returns: True for an access failure without a supplied status, or a
+    /// recognized temporary Keychain availability/access status.
+    ///
+    /// Intended for use by AppAttestationCoordinator only.
+    static func isTemporaryKeychainAccessFailure(_ error: Error) -> Bool {
+        guard case .keychainAccessFailed(_, let status) =
+            error as? InternalAppAttestationRecoveryError
+        else { return false }
+        return status == nil || status == errSecNotAvailable
+            || status == errSecInteractionNotAllowed
+    }
+
+    /// Indicates whether a storage failure can be retried after the saved
+    /// data and same-method continuation have been validated.
+    ///
+    /// - Parameter error: Keychain access or saved-data verification failure.
+    ///
+    /// - Returns: True for a temporary access failure or a verification
+    /// failure whose saved-data continuation must be checked separately.
+    ///
+    /// Intended for use by AppAttestationCoordinator only.
+    static func isRetryableKeychainOperationFailure(_ error: Error) -> Bool {
+        if case .keychainSavedDataVerificationFailed =
+            error as? InternalAppAttestationRecoveryError
+        { return true }
+        return isTemporaryKeychainAccessFailure(error)
+    }
+
+    /// Indicates whether the original failure establishes malformed or
+    /// unsupported saved App Attestation data.
+    ///
+    /// - Parameter error: Original saved-data read or validation failure.
+    ///
+    /// - Returns: True when a later access error must not hide the known
+    /// invalid format or unavailable saved-data inspection capability.
+    ///
+    /// Intended for use by AppAttestationCoordinator only.
+    static func isKnownInvalidSavedAppAttestationData(_ error: Error) -> Bool {
+        if error is DecodingError { return true }
+        if case .unsupportedAppAttestationRecovery(let reason) =
+            error as? InternalAppAttestationRecoveryError
         {
-            return true
+            return reason == .savedAppAttestationDataInvalidOrUnsupported
+                || reason == .savedSalesforceAppAttestationDataAccessUnavailable
         }
         return false
+    }
+
+    /// Indicates whether Salesforce rejected this request definitively.
+    ///
+    /// - Parameter error: Local request validation or Salesforce HTTP failure.
+    ///
+    /// - Returns: True for a locally invalid request or an HTTP 4xx response
+    /// other than 408, 425 or 429; otherwise false.
+    ///
+    /// Intended for use by AppAttestationCoordinator only.
+    static func isDefinitiveSalesforceRequestFailure(_ error: Error) -> Bool {
+        if case .invalidRequest = error as? RestClientError { return true }
+        if case .apiFailed(_, _, let response) = error as? RestClientError,
+            let status = (response as? HTTPURLResponse)?.statusCode
+        { return (400...499).contains(status) && ![408, 425, 429].contains(status) }
+        return false
+    }
+
+    /// Indicates whether saved App Attestation data changed during a call.
+    /// The original SDK request must be validated separately.
+    ///
+    /// - Parameter error: Failure from comparing saved request/key details.
+    ///
+    /// - Returns: True for the internal changed-data/request-lifetime reasons.
+    ///
+    /// Intended for use by AppAttestationCoordinator only.
+    static func isSavedAppAttestationDataChange(_ error: Error) -> Bool {
+        if case .originalRequestInvalidatedOrSavedAppAttestDataChanged =
+            error as? AppAttestation.InternalAppAttestationError
+        { return true }
+        if case .originalRequestInvalidatedOrSavedAppAttestDataChanged =
+            error as? InternalAppAttestationRecoveryError
+        { return true }
+        return false
+    }
+
+    /// Preserves a storage failure's internal reason and Keychain status.
+    /// Cancellation must be preserved before using this classification.
+    ///
+    /// - Parameter error: Original storage failure.
+    /// - Parameter operation: Keychain operation that supplied the error.
+    ///
+    /// - Returns: The original internal reason, a malformed-data reason, or a
+    /// Keychain access failure retaining an available OSStatus.
+    ///
+    /// Intended for use by AppAttestationCoordinator only.
+    static func keychainAccessFailure(
+        for error: Error,
+        during operation: AppAttestationKeychainOperation
+    ) -> InternalAppAttestationRecoveryError {
+        if let failure = error as? InternalAppAttestationRecoveryError { return failure }
+        if error is DecodingError {
+            return .unsupportedAppAttestationRecovery(.savedAppAttestationDataInvalidOrUnsupported)
+        }
+        if let failure = error as? AppAttestation.InternalAppAttestationError,
+            failure != .keychainAccessOrVerificationFailed
+        {
+            return .appleResultOrSavedAppAttestDataInvalidForRequest
+        }
+        let nsError = error as NSError
+        let status = nsError.domain == NSOSStatusErrorDomain ? Int32(exactly: nsError.code) : nil
+        return .keychainAccessFailed(operation, status: status)
     }
 
     /// Indicates whether Salesforce challenge retrieval failed with a
@@ -517,10 +702,13 @@ actor AppAttestationCoordinator {
             ].contains(network.code)
         }
         if case .apiFailed(_, let underlying, let response) = error as? RestClientError {
-            if let status = (response as? HTTPURLResponse)?.statusCode,
-                status == 429 || (500...599).contains(status)
-            {
-                return true
+            if let status = (response as? HTTPURLResponse)?.statusCode {
+                if [408, 425, 429].contains(status) || (500...599).contains(status) {
+                    return true
+                }
+                if (400...499).contains(status) {
+                    return false
+                }
             }
             return isTemporarySalesforceChallengeFailure(underlying)
         }

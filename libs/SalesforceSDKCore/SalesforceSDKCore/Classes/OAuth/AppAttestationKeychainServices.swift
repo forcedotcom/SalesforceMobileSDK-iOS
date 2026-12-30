@@ -86,16 +86,16 @@ struct AppAttestationKeychainServices {
     var writeSalesforceAcceptedAppAttestKey:
         (AppAttestation.AttestationKeychainItem) throws -> Void = { item in
             let data = try JSONEncoder().encode(item)
-            guard
-                KeychainHelper.write(
-                    service: AppAttestation.appAttestKeyName,
-                    data: data,
-                    account: nil,
-                    cacheMode: .disabled
-                ).success
-            else {
-                throw AppAttestation.InternalAppAttestationError
-                    .keychainAccessOrVerificationFailed
+            let result = KeychainHelper.write(
+                service: AppAttestation.appAttestKeyName,
+                data: data,
+                account: nil,
+                cacheMode: .disabled
+            )
+            guard result.success else {
+                throw InternalAppAttestationRecoveryError.keychainAccessFailed(
+                    .writeAcceptedAppAttestKeyIdentifier, status: result.status
+                )
             }
         }
 
@@ -117,8 +117,9 @@ struct AppAttestationKeychainServices {
                 return nil
             }
             guard result.success, let data = result.data else {
-                throw AppAttestation.InternalAppAttestationError
-                    .keychainAccessOrVerificationFailed
+                throw InternalAppAttestationRecoveryError.keychainAccessFailed(
+                    .readPendingAppAttestKeyRegistration, status: result.status
+                )
             }
             return try JSONDecoder().decode(
                 AppAttestation.PendingAppleAppAttestKeyRegistration.self,
@@ -135,16 +136,16 @@ struct AppAttestationKeychainServices {
         (AppAttestation.PendingAppleAppAttestKeyRegistration?) throws -> Void = { pending in
             if let pending {
                 let data = try JSONEncoder().encode(pending)
-                guard
-                    KeychainHelper.write(
-                        service: AppAttestation.pendingKeyName,
-                        data: data,
-                        account: nil,
-                        cacheMode: .disabled
-                    ).success
-                else {
-                    throw AppAttestation.InternalAppAttestationError
-                        .keychainAccessOrVerificationFailed
+                let result = KeychainHelper.write(
+                    service: AppAttestation.pendingKeyName,
+                    data: data,
+                    account: nil,
+                    cacheMode: .disabled
+                )
+                guard result.success else {
+                    throw InternalAppAttestationRecoveryError.keychainAccessFailed(
+                        .writeAndVerifyPendingAppAttestKeyRegistration, status: result.status
+                    )
                 }
             } else {
                 let result = KeychainHelper.remove(
@@ -153,8 +154,9 @@ struct AppAttestationKeychainServices {
                     cacheMode: .disabled
                 )
                 guard result.success || result.status == errSecItemNotFound else {
-                    throw AppAttestation.InternalAppAttestationError
-                        .keychainAccessOrVerificationFailed
+                    throw InternalAppAttestationRecoveryError.keychainAccessFailed(
+                        .removeAndVerifyPendingAppAttestKeyRegistration, status: result.status
+                    )
                 }
             }
         }
@@ -189,8 +191,8 @@ struct AppAttestationKeychainServices {
         )
         if result.status == errSecItemNotFound { return nil }
         guard result.success, let data = result.data else {
-            throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
-                .readAcceptedAppAttestKeyIdentifier
+            throw InternalAppAttestationRecoveryError.keychainAccessFailed(
+                .readAcceptedAppAttestKeyIdentifier, status: result.status
             )
         }
         return try JSONDecoder().decode(AppAttestation.AttestationKeychainItem.self, from: data)
@@ -221,10 +223,14 @@ struct AppAttestationKeychainServices {
 
         let removal = removingAssociation()
         guard removal.success || removal.status == errSecItemNotFound else {
-            throw AppAttestation.InternalAppAttestationError.keychainAccessOrVerificationFailed
+            throw InternalAppAttestationRecoveryError.keychainAccessFailed(
+                .removeAndVerifyStaleAcceptedAppAttestKeyAssociation, status: removal.status
+            )
         }
         guard try readSalesforceAcceptedAppAttestKey() == nil else {
-            throw AppAttestation.InternalAppAttestationError.keychainAccessOrVerificationFailed
+            throw InternalAppAttestationRecoveryError.keychainSavedDataVerificationFailed(
+                .removeAndVerifyStaleAcceptedAppAttestKeyAssociation
+            )
         }
     }
 }
