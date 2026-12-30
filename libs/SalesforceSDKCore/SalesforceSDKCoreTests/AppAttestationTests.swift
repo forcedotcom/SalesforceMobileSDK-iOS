@@ -279,6 +279,18 @@ class AppAttestationTests: XCTestCase {
         XCTAssertFalse(result, "Should return false when consumer key is nil")
     }
 
+    /// Checks a stale-device identifier lookup leaves the accepted-key
+    /// association available for explicit cleanup.
+    func test_givenStaleAcceptedKey_whenIdentifierIsRead_thenPreservesAssociation() throws {
+        let keychainServices = AppAttestationKeychainServices()
+        let acceptedAppAttestKeyDetails = AppAttestation.AttestationKeychainItem(
+            attestationId: "old-device", keyId: "synthetic-accepted-key"
+        )
+        try keychainServices.writeSalesforceAcceptedAppAttestKey(acceptedAppAttestKeyDetails)
+        XCTAssertNil(try keychainServices.readSalesforceAcceptedAppAttestKeyIdentifier("current-device"))
+        XCTAssertEqual(try keychainServices.readSalesforceAcceptedAppAttestKey?(), acceptedAppAttestKeyDetails)
+    }
+
     // MARK: - existingKeyId Tests
 
     func test_givenNoKeychainData_whenCallingExistingKeyId_thenReturnsNil() throws {
@@ -345,16 +357,16 @@ class AppAttestationTests: XCTestCase {
         XCTAssertEqual(try appAttestationKeychainServices.readSalesforceAcceptedAppAttestKey?(), retiredAppAttestKeyDetails)
     }
 
-    /// Checks that the production reader removes an accepted App Attest key
-    /// association for a different Mobile SDK device identifier.
-    func test_givenStaleAcceptedKey_whenProductionKeychainReaderRuns_thenRemovesAssociation() throws {
+    /// Checks explicit removal deletes a stale-device accepted-key association
+    /// and succeeds when that same association is already absent.
+    func test_givenStaleAcceptedKey_whenExplicitRemovalRuns_thenRemovesAssociation() throws {
         let services = AppAttestationKeychainServices()
-        try services.writeSalesforceAcceptedAppAttestKey(.init(
-            attestationId: "previous-device",
-            keyId: "synthetic-accepted-key"
-        ))
-
-        XCTAssertNil(try services.readSalesforceAcceptedAppAttestKeyIdentifier("current-device"))
+        let item = AppAttestation.AttestationKeychainItem(
+            attestationId: "previous-device", keyId: "synthetic-accepted-key"
+        )
+        try services.writeSalesforceAcceptedAppAttestKey(item)
+        try services.removeStaleSalesforceAcceptedAppAttestKeyAssociation(item, "current-device")
+        try services.removeStaleSalesforceAcceptedAppAttestKeyAssociation(item, "current-device")
         let result = KeychainHelper.read(
             service: AppAttestation.appAttestKeyName,
             account: nil,
@@ -377,9 +389,10 @@ class AppAttestationTests: XCTestCase {
         // reader still reads and decodes the actual simulator Keychain item.
         var removalAttempts = 0
         XCTAssertThrowsError(
-            try AppAttestationKeychainServices.readSalesforceAcceptedAppAttestKeyIdentifier(
+            try AppAttestationKeychainServices.removeStaleSalesforceAcceptedAppAttestKeyAssociation(
+                item,
                 for: "current-device",
-                removingStaleAssociation: {
+                removingAssociation: {
                     removalAttempts += 1
                     return KeychainResult(
                         error: NSError(
@@ -398,6 +411,42 @@ class AppAttestationTests: XCTestCase {
         }
         XCTAssertEqual(removalAttempts, 1)
         XCTAssertEqual(try services.readSalesforceAcceptedAppAttestKey?(), item)
+    }
+
+    /// Checks explicit stale-association removal preserves a current-device
+    /// association and any association changed since the expected details.
+    func test_givenCurrentOrChangedAcceptedKey_whenExplicitRemovalRuns_thenPreservesAssociation() throws {
+        let services = AppAttestationKeychainServices()
+        let expected = AppAttestation.AttestationKeychainItem(
+            attestationId: "old-device", keyId: "old-key"
+        )
+        for stored in [
+            AppAttestation.AttestationKeychainItem(attestationId: "current-device", keyId: "new-key"),
+            AppAttestation.AttestationKeychainItem(attestationId: "old-device", keyId: "changed-key")
+        ] {
+            try services.writeSalesforceAcceptedAppAttestKey(stored)
+            XCTAssertThrowsError(try services.removeStaleSalesforceAcceptedAppAttestKeyAssociation(expected, "current-device"))
+            XCTAssertEqual(try services.readSalesforceAcceptedAppAttestKey?(), stored)
+        }
+        try services.writeSalesforceAcceptedAppAttestKey(expected)
+        XCTAssertThrowsError(try services.removeStaleSalesforceAcceptedAppAttestKeyAssociation(expected, "old-device"))
+        XCTAssertEqual(try services.readSalesforceAcceptedAppAttestKey?(), expected)
+    }
+
+    /// Checks a reported removal that leaves data present cannot appear to
+    /// have removed the stale accepted-key association.
+    func test_givenStaleAcceptedKey_whenRemovalIsNotSaved_thenVerificationFailsWithoutFurtherDeletion() throws {
+        let services = AppAttestationKeychainServices()
+        let expected = AppAttestation.AttestationKeychainItem(
+            attestationId: "old-device", keyId: "old-key"
+        )
+        try services.writeSalesforceAcceptedAppAttestKey(expected)
+        XCTAssertThrowsError(try AppAttestationKeychainServices.removeStaleSalesforceAcceptedAppAttestKeyAssociation(
+            expected,
+            for: "current-device",
+            removingAssociation: { KeychainHelper.read(service: AppAttestation.appAttestKeyName, account: nil, cacheMode: .disabled) }
+        ))
+        XCTAssertEqual(try services.readSalesforceAcceptedAppAttestKey?(), expected)
     }
 
     func test_givenCorruptedKeychainData_whenCallingExistingKeyId_thenReturnsNil() throws {
@@ -601,15 +650,19 @@ final class AppAttestationCoordinatorTests: XCTestCase {
                 ),
                 keychainServices: .init(
                     readSalesforceAcceptedAppAttestKeyIdentifier: { sdkDeviceIdentifier in
-                        if let accepted = self.registered,
-                            accepted.attestationId != sdkDeviceIdentifier
-                        {
-                            if self.staleAcceptedKeyRemovalFails { throw Failure.storage }
-                            self.registered = nil
+                        self.registered.flatMap {
+                            $0.attestationId == sdkDeviceIdentifier && $0.unusable != true ? $0.keyId : nil
                         }
-                        return self.registered.flatMap {
-                            $0.unusable != true ? $0.keyId : nil
+                    },
+                    removeStaleSalesforceAcceptedAppAttestKeyAssociation: { expected, sdkDeviceIdentifier in
+                        guard expected.attestationId != sdkDeviceIdentifier,
+                            self.registered == expected
+                        else {
+                            throw AppAttestation.InternalAppAttestationError
+                                .originalRequestInvalidatedOrSavedAppAttestDataChanged
                         }
+                        if self.staleAcceptedKeyRemovalFails { throw Failure.storage }
+                        self.registered = nil
                     },
                     writeSalesforceAcceptedAppAttestKey: { item in
                         self.acceptedKeyIdentifierWrites += 1
@@ -3063,6 +3116,65 @@ extension AppAttestationCoordinatorTests {
         }
     }
 
+    /// Checks explicit registration removes a stale-device accepted-key
+    /// association even when no unfinished registration exists.
+    @MainActor
+    func test_givenStaleAcceptedKeyWithoutPendingAttempt_whenRegistrationRuns_thenRegistersForCurrentDevice() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.registered = .init(
+            attestationId: "old-device", keyId: "old-accepted-key"
+        )
+        try await withSDKTrackedAppAttestationCredentials(simulatedAppAttestationServices) { credentials in
+            try await AppAttestation.registerAppAttestKeyWithSalesforce(for: credentials)
+        }
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+        XCTAssertEqual(simulatedAppAttestationServices.registered?.attestationId, "synthetic-device")
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+    }
+
+    /// Checks optional preparation removes only a stale accepted-device
+    /// association and continues compatible saved Apple serverUnavailable
+    /// inputs.
+    @MainActor
+    func test_givenStaleAcceptedKeyAndCompatiblePending_whenOptionalPreparationRuns_thenKeepsPendingKeyAndHash() async throws {
+        let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration()
+        let savedPendingKeyRegistration = try XCTUnwrap(simulatedAppAttestationServices.pending)
+        simulatedAppAttestationServices.registered = .init(attestationId: "old-device", keyId: "old-key")
+        let coordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        _ = try await coordinator.attestationObject(for: requestIdentifiers())
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.first?.0, savedPendingKeyRegistration.keyId)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.first?.1, savedPendingKeyRegistration.clientDataHash)
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+    }
+
+    /// Checks optional preparation removes stale accepted-device details with
+    /// no pending attempt and registers a key for the current SDK device.
+    @MainActor
+    func test_givenStaleAcceptedKeyWithoutPending_whenOptionalPreparationRuns_thenRegistersCurrentDevice() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        simulatedAppAttestationServices.registered = .init(attestationId: "old-device", keyId: "old-key")
+        let coordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        _ = try await coordinator.attestationObject(for: requestIdentifiers())
+        XCTAssertEqual(simulatedAppAttestationServices.registered?.attestationId, "synthetic-device")
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+        XCTAssertNil(simulatedAppAttestationServices.pending)
+    }
+
+    /// Checks an invalid SDK request cannot remove a stale-device association.
+    @MainActor
+    func test_givenStaleAcceptedKey_whenOriginalRequestInvalid_thenPreservesAssociation() async throws {
+        let simulatedAppAttestationServices = SimulatedAppAttestationServices()
+        let expected = AppAttestation.AttestationKeychainItem(attestationId: "old-device", keyId: "old-key")
+        simulatedAppAttestationServices.registered = expected
+        let coordinator = simulatedAppAttestationServices.makeAppAttestationCoordinator()
+        await expectFailure {
+            try await coordinator.attestationObject(for: self.requestIdentifiers(), isOriginalRequestValid: { false })
+        }
+        XCTAssertEqual(simulatedAppAttestationServices.registered, expected)
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+    }
+
     /// Checks explicit registration also replaces each incompatible saved
     /// request without requiring a preceding optional-preparation call.
     @MainActor
@@ -4230,10 +4342,10 @@ extension AppAttestationCoordinatorTests {
             let writesBeforeReadFailure =
                 simulatedAppAttestationServices.pendingKeyRegistrationWrites
 
-            // Fail the accepted-key read inside keyId after inspection.
+            // Fail the keyId lookup after cleanup and saved-data inspection.
             // These service controls are intended for testing purposes only.
             simulatedAppAttestationServices.acceptedAppAttestKeyReads = 0
-            simulatedAppAttestationServices.acceptedAppAttestKeyReadFailureAt = 2
+            simulatedAppAttestationServices.acceptedAppAttestKeyReadFailureAt = 3
             simulatedAppAttestationServices.keyOperation = nil
 
             let verifyLaterCalls: @MainActor () async throws -> Void = {

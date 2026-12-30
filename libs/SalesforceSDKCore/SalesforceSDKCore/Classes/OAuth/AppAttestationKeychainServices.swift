@@ -35,33 +35,48 @@ import Security
 struct AppAttestationKeychainServices {
     // MARK: - Accepted App Attest Key Storage
 
-    /// Returns the usable App Attest key identifier Salesforce accepted for
-    /// the supplied Mobile SDK device identifier. Returns nil when absent or
-    /// marked unusable after Apple invalidKey. Preserves that key's identifier
-    /// and Salesforce acceptance details for replacement checks.
-    /// Removes a saved association for a different Mobile SDK device
-    /// identifier and throws if Keychain access or removal fails. Does not
-    /// delete Apple's App Attest private key.
+    /// Returns the usable Apple App Attest key identifier Salesforce accepted
+    /// for the supplied Mobile SDK device identifier without changing storage.
+    /// Throws if the saved details cannot be read or decoded.
     ///
-    /// - Parameter sdkDeviceIdentifier: Current Mobile SDK device identifier
-    /// to match against the saved App Attest key.
+    /// - Parameter sdkDeviceIdentifier: Current Mobile SDK device identifier.
     ///
-    /// - Returns: The Apple App Attest key identifier Salesforce accepted for
-    /// the supplied Mobile SDK device identifier, or `nil` if absent or
-    /// marked unusable.
+    /// - Returns: The matching Apple App Attest key identifier, or nil when
+    /// absent, associated with another device or marked unusable.
     var readSalesforceAcceptedAppAttestKeyIdentifier: (String) throws -> String? = {
         sdkDeviceIdentifier in
-        try Self.readSalesforceAcceptedAppAttestKeyIdentifier(
-            for: sdkDeviceIdentifier,
-            removingStaleAssociation: {
-                KeychainHelper.remove(
-                    service: AppAttestation.appAttestKeyName,
-                    account: nil,
-                    cacheMode: .disabled
-                )
-            }
-        )
+        guard let item = try Self.readSalesforceAcceptedAppAttestKey(),
+            item.attestationId == sdkDeviceIdentifier, item.unusable != true
+        else {
+            return nil
+        }
+        return item.keyId
     }
+
+    /// Removes the expected Salesforce-accepted Apple App Attest key
+    /// association for a stale Mobile SDK device identifier and verifies its
+    /// absence. Throws if the current device matches, saved details changed,
+    /// or Keychain removal cannot be confirmed. Does not delete Apple's
+    /// private key.
+    ///
+    /// - Parameter expected: Exact saved key identifier and Salesforce
+    /// acceptance details whose stale-device association may be removed.
+    /// - Parameter sdkDeviceIdentifier: Current Mobile SDK device identifier.
+    var removeStaleSalesforceAcceptedAppAttestKeyAssociation:
+        (AppAttestation.AttestationKeychainItem, String) throws -> Void = {
+            expected, sdkDeviceIdentifier in
+            try Self.removeStaleSalesforceAcceptedAppAttestKeyAssociation(
+                expected,
+                for: sdkDeviceIdentifier,
+                removingAssociation: {
+                    KeychainHelper.remove(
+                        service: AppAttestation.appAttestKeyName,
+                        account: nil,
+                        cacheMode: .disabled
+                    )
+                }
+            )
+        }
 
     /// Saves the Apple App Attest key identifier accepted by Salesforce, its
     /// Mobile SDK device identifier and any Salesforce acceptance details.
@@ -155,71 +170,61 @@ struct AppAttestationKeychainServices {
     /// Setting this function to nil is intended for testing purposes only.
     var readSalesforceAcceptedAppAttestKey:
         (() throws -> AppAttestation.AttestationKeychainItem?)? = {
-            let result = KeychainHelper.read(
-                service: AppAttestation.appAttestKeyName,
-                account: nil,
-                cacheMode: .disabled
-            )
-            if result.status == errSecItemNotFound {
-                return nil
-            }
-            guard result.success, let data = result.data else {
-                throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
-                    .readAcceptedAppAttestKeyIdentifier
-                )
-            }
-            return try JSONDecoder().decode(
-                AppAttestation.AttestationKeychainItem.self,
-                from: data
-            )
+            try Self.readSalesforceAcceptedAppAttestKey()
         }
 
-    // MARK: - Accepted App Attest Key Read Helper
+    // MARK: - Accepted App Attest Key Storage Helpers
 
-    /// Returns the accepted Apple App Attest key identifier for the supplied
-    /// Mobile SDK device identifier. Removes a stale saved association and
-    /// throws if Keychain access or removal fails.
+    /// Returns the saved Apple App Attest key identifier and Salesforce
+    /// acceptance details without changing storage.
     ///
-    /// - Parameter sdkDeviceIdentifier: Current Mobile SDK device identifier
-    /// to match against the saved App Attest key.
-    /// - Parameter removingStaleAssociation: Removes the saved App Attest key
-    /// association for a different Mobile SDK device identifier.
-    ///
-    /// - Returns: The matching Apple App Attest key identifier, or nil when
-    /// absent, retired after Apple invalidKey, or after stale-association
-    /// removal succeeds.
-    ///
-    /// Intended for use by AppAttestationKeychainServices only. Supplying a
-    /// replacement removal function is intended for testing purposes only.
-    static func readSalesforceAcceptedAppAttestKeyIdentifier(
-        for sdkDeviceIdentifier: String,
-        removingStaleAssociation: () -> KeychainResult
-    ) throws -> String? {
+    /// - Returns: Saved details, or nil when the Keychain entry is absent.
+    private static func readSalesforceAcceptedAppAttestKey() throws
+        -> AppAttestation.AttestationKeychainItem?
+    {
         let result = KeychainHelper.read(
             service: AppAttestation.appAttestKeyName,
             account: nil,
             cacheMode: .disabled
         )
-        if result.status == errSecItemNotFound {
-            return nil
-        }
+        if result.status == errSecItemNotFound { return nil }
         guard result.success, let data = result.data else {
-            throw AppAttestation.InternalAppAttestationError.keychainAccessOrVerificationFailed
+            throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
+                .readAcceptedAppAttestKeyIdentifier
+            )
         }
-        let item = try JSONDecoder().decode(
-            AppAttestation.AttestationKeychainItem.self,
-            from: data
-        )
-        if item.attestationId == sdkDeviceIdentifier {
-            return item.unusable == true ? nil : item.keyId
+        return try JSONDecoder().decode(AppAttestation.AttestationKeychainItem.self, from: data)
+    }
+
+    /// Removes an unchanged stale-device association and verifies removal.
+    ///
+    /// - Parameter expected: Exact saved Apple App Attest key identifier and
+    /// Salesforce acceptance details expected before removal.
+    /// - Parameter sdkDeviceIdentifier: Current Mobile SDK device identifier.
+    /// - Parameter removingAssociation: Keychain removal operation.
+    ///
+    /// Intended for use by AppAttestationKeychainServices only. Supplying a
+    /// replacement removal function is intended for testing purposes only.
+    static func removeStaleSalesforceAcceptedAppAttestKeyAssociation(
+        _ expected: AppAttestation.AttestationKeychainItem,
+        for sdkDeviceIdentifier: String,
+        removingAssociation: () -> KeychainResult
+    ) throws {
+        guard expected.attestationId != sdkDeviceIdentifier else {
+            throw AppAttestation.InternalAppAttestationError.savedAppAttestDataDoesNotMatchRequest
         }
-        // The saved Mobile SDK device identifier differs from the current one.
-        // Remove its saved App Attest key identifier; stop if Keychain removal
-        // fails.
-        let removal = removingStaleAssociation()
+        guard let stored = try readSalesforceAcceptedAppAttestKey() else { return }
+        guard stored == expected else {
+            throw AppAttestation.InternalAppAttestationError
+                .originalRequestInvalidatedOrSavedAppAttestDataChanged
+        }
+
+        let removal = removingAssociation()
         guard removal.success || removal.status == errSecItemNotFound else {
             throw AppAttestation.InternalAppAttestationError.keychainAccessOrVerificationFailed
         }
-        return nil
+        guard try readSalesforceAcceptedAppAttestKey() == nil else {
+            throw AppAttestation.InternalAppAttestationError.keychainAccessOrVerificationFailed
+        }
     }
 }

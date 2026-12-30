@@ -100,7 +100,7 @@ actor AppAttestationCoordinator {
         currentCallState = .init()
         defer { currentCallState = nil }
 
-        try await removeIncompatiblePendingSalesforceKeyRegistration(
+        try await removeIncompatibleSavedAppAttestationData(
             for: requestIdentifiers,
             isOriginalRequestValid: isOriginalRequestValid,
             requestValidity: requestValidity
@@ -159,7 +159,7 @@ actor AppAttestationCoordinator {
         // Finish supported saved steps without generating an unnecessary
         // replacement key.
         do {
-            try await removeIncompatiblePendingSalesforceKeyRegistration(
+            try await removeIncompatibleSavedAppAttestationData(
                 for: requestIdentifiers,
                 isOriginalRequestValid: isOriginalRequestValid,
                 requestValidity: credentialIdentifiersAndValidity.requestValidity
@@ -252,7 +252,7 @@ actor AppAttestationCoordinator {
         // register one here.
         let initial: SavedAppAttestationData
         do {
-            try await removeIncompatiblePendingSalesforceKeyRegistration(
+            try await removeIncompatibleSavedAppAttestationData(
                 for: requestIdentifiers,
                 isOriginalRequestValid: isOriginalRequestValid,
                 requestValidity: credentialIdentifiersAndValidity.requestValidity

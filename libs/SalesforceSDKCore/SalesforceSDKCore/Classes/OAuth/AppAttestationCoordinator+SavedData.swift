@@ -119,13 +119,13 @@ extension AppAttestationCoordinator {
 
     // MARK: - Incompatible Pending Key Registration Cleanup
 
-    /// Removes an unfinished attempt to register an Apple App Attest key with
-    /// Salesforce when its Mobile SDK device identifier, Salesforce
-    /// authentication host or OAuth client ID differs from this request.
-    /// Preserves compatible attempts and this device's usable Salesforce-
-    /// accepted key details. Retains in-memory request details until removal
-    /// is confirmed. Throws if the original request or saved data changes, or
-    /// Keychain removal cannot be verified.
+    /// Removes a stale-device Salesforce-accepted Apple App Attest key
+    /// association and any pending registration with Salesforce whose device,
+    /// Salesforce authentication host or OAuth client ID differs from this
+    /// request. Preserves compatible attempts and this device's usable
+    /// Salesforce- accepted key details. Retains in-memory request details
+    /// until removal is confirmed. Throws if the original request or saved
+    /// data changes, or Keychain removal cannot be verified.
     ///
     /// - Parameter requestIdentifiers: Current Mobile SDK device identifier,
     /// Salesforce authentication host, OAuth client ID and optional Mobile SDK
@@ -137,11 +137,36 @@ extension AppAttestationCoordinator {
     ///
     /// Intended for use by AppAttestationCoordinator only. Passing nil for
     /// requestValidity is intended for testing purposes only.
-    func removeIncompatiblePendingSalesforceKeyRegistration(
+    func removeIncompatibleSavedAppAttestationData(
         for requestIdentifiers: AppAttestation.AppAttestationRequestIdentifiers,
         isOriginalRequestValid: @MainActor () -> Bool,
         requestValidity: AppAttestation.AppAttestationRequestValidity?
     ) async throws {
+        // Check accepted-key identity even when no pending attempt exists.
+        if let read = keychainServices.readSalesforceAcceptedAppAttestKey,
+            let acceptedAppAttestKeyDetails = try read(),
+            acceptedAppAttestKeyDetails.attestationId != requestIdentifiers.attestationId
+        {
+            try await validateOriginalAppAttestationRequest(isOriginalRequestValid)
+            try whileRequestIsValid(requestValidity) {
+                guard sdkServices.sdkDeviceIdentifier() == requestIdentifiers.attestationId,
+                    try read() == acceptedAppAttestKeyDetails
+                else {
+                    throw AppAttestation.InternalAppAttestationError
+                        .originalRequestInvalidatedOrSavedAppAttestDataChanged
+                }
+                try keychainServices.removeStaleSalesforceAcceptedAppAttestKeyAssociation(
+                    acceptedAppAttestKeyDetails,
+                    requestIdentifiers.attestationId
+                )
+                guard try read() == nil else {
+                    throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
+                        .readAcceptedAppAttestKeyIdentifier
+                    )
+                }
+            }
+        }
+
         let pending = try keychainServices.readPendingSalesforceKeyRegistration()
         guard let incompatibleKeyRegistration = pending ?? unverifiedStartedAppAttestationRequest,
             !incompatibleKeyRegistration.requestIdentifiers.matchesAppAttestKeyRegistrationWithSalesforce(
@@ -177,27 +202,6 @@ extension AppAttestationCoordinator {
                 else {
                     throw AppAttestation.InternalAppAttestationError
                         .originalRequestInvalidatedOrSavedAppAttestDataChanged
-                }
-            }
-
-            // Preserve this device's accepted key, including details retained
-            // during replacement. A device-identifier change follows the SDK's
-            // existing rule for removing the stale accepted-key association.
-            if let read = keychainServices.readSalesforceAcceptedAppAttestKey,
-                let acceptedAppAttestKeyDetails = try read(),
-                acceptedAppAttestKeyDetails.attestationId != requestIdentifiers.attestationId
-            {
-                guard try read() == acceptedAppAttestKeyDetails else {
-                    throw AppAttestation.InternalAppAttestationError
-                        .originalRequestInvalidatedOrSavedAppAttestDataChanged
-                }
-                _ = try keychainServices.readSalesforceAcceptedAppAttestKeyIdentifier(
-                    requestIdentifiers.attestationId
-                )
-                guard try read() == nil else {
-                    throw InternalAppAttestationRecoveryError.keychainAccessOrVerificationFailed(
-                        .readAcceptedAppAttestKeyIdentifier
-                    )
                 }
             }
 
