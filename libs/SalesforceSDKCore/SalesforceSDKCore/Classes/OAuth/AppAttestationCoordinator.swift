@@ -638,6 +638,22 @@ actor AppAttestationCoordinator {
         return false
     }
 
+    /// Indicates whether a key-registration failure retires the pending key.
+    ///
+    /// - Parameter error: Failure from the Salesforce registration request.
+    ///
+    /// - Returns: True for HTTP 400, 409, 410 and 422, where a new key and
+    ///   challenge can plausibly succeed. Other client errors, such as 401,
+    ///   403 and 404, usually indicate access or configuration problems.
+    ///
+    /// Intended for use by AppAttestationCoordinator only.
+    static func isKeyReplacementRejection(_ error: Error) -> Bool {
+        guard case .apiFailed(_, _, let response) = error as? RestClientError,
+            let status = (response as? HTTPURLResponse)?.statusCode
+        else { return false }
+        return [400, 409, 410, 422].contains(status)
+    }
+
     /// Indicates whether saved App Attestation data changed during a call.
     /// The original SDK request must be validated separately.
     ///

@@ -6001,16 +6001,18 @@ extension AppAttestationCoordinatorTests {
         }
     }
 
-    /// Checks definitive Salesforce client-error responses report failed,
-    /// while waiting responses and server errors keep registration retryable.
+    /// Checks Salesforce client-error responses report failed, and only the
+    /// statuses a new key can fix retire the saved key, while waiting
+    /// responses and server errors keep registration retryable.
     @MainActor
     func test_givenSalesforceRegistrationHTTPFailures_whenPublicMethodRuns_thenDistinguishesRejectionFromTemporaryOutcomes() async throws {
-        let cases: [(Int, AppAttestationOperationError)] = [
-            (400, .failed), (401, .failed), (403, .failed), (404, .failed),
-            (409, .failed), (422, .failed), (408, .retry), (425, .retry),
-            (429, .retry), (500, .retry), (503, .retry)
+        let cases: [(Int, AppAttestationOperationError, Bool)] = [
+            (400, .failed, true), (409, .failed, true), (410, .failed, true),
+            (422, .failed, true), (401, .failed, false), (403, .failed, false),
+            (404, .failed, false), (408, .retry, false), (425, .retry, false),
+            (429, .retry, false), (500, .retry, false), (503, .retry, false)
         ]
-        for (status, expected) in cases {
+        for (status, expected, replaced) in cases {
             let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration(
                 at: .registeringAppAttestKeyWithSalesforce
             )
@@ -6041,8 +6043,8 @@ extension AppAttestationCoordinatorTests {
             let retained = try XCTUnwrap(simulatedAppAttestationServices.pending)
             XCTAssertNil(simulatedAppAttestationServices.registered)
             XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 2)
-            if expected == .failed {
-                // A definitive rejection retires the saved key; the second
+            if replaced {
+                // A rejection a new key can fix retires the saved key; the second
                 // call registered a replacement key with its own challenge,
                 // which the same response rejected in turn.
                 XCTAssertNotEqual(retained.attemptId, savedPendingKeyRegistration.attemptId, "HTTP \(status)")

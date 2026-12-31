@@ -111,15 +111,27 @@ indefinite challenge lifetime is assumed.
 Salesforce HTTP 4xx responses other than 408, 425 and 429 are reported as
 `failed` by the explicit registration method. Request timeouts (408), too-early
 responses (425) and throttling (429) remain retryable, along with unknown
-Salesforce outcomes and server errors. A definitive 4xx rejection means
-Salesforce will not accept the saved request values, so resending them cannot
-succeed. Mobile SDK marks that pending key rejected, and the next eligible call
-registers one replacement Apple App Attest key with a new Salesforce challenge.
-An accepted registered key is never replaced this way. These failed results
-carry no requiredAction: an arbitrary 4xx response does not establish a
-supported prerequisite Mobile SDK can name. Failure ends that invocation and
-triggers no automatic retry. A replacement does not guarantee that Salesforce
-will accept the request.
+Salesforce outcomes and server errors. HTTP 400, 409, 410 and 422 mean
+Salesforce will not accept the saved request values, and a new key and
+challenge can plausibly succeed. For these statuses Mobile SDK marks the
+pending key rejected, and the next eligible call registers one replacement
+Apple App Attest key with a new Salesforce challenge. Other 4xx statuses, such
+as 401, 403 and 404, usually point at access or configuration, so a new key
+would not help: the saved key and request values are kept and a later eligible
+call can resend them. An accepted registered key is never replaced this way.
+These failed results carry no requiredAction: an arbitrary 4xx response does
+not establish a supported prerequisite Mobile SDK can name. Failure ends that
+invocation and triggers no automatic retry. A replacement does not guarantee
+that Salesforce will accept the request.
+
+Apple provides no API to delete an App Attest key, so each replacement leaves
+an unused key on the device. A rejection that replacement cannot fix, such as
+an organization setting that rejects every registration, creates one
+replacement per eligible call, never more. Mobile SDK accepts this and does not
+bound consecutive replacements. The same applies after a lost response: if
+Salesforce accepted a registration but the response was lost, the resend can
+meet a consumed challenge and a rejection, and the call then recovers through
+replacement. Salesforce may keep the earlier key registered and unused.
 
 After a temporary Keychain failure, a later eligible call can resume once the
 original saved Salesforce registration data can be verified. Changed or
@@ -238,7 +250,8 @@ key details. The app controls whether and when to make another call.
 | Valid saved registration progress advanced while the SDK request remains current | `retry` | Start a new method invocation using verified saved progress; discard this call's stale result. |
 | Accepted-key details changed to a usable key during assertion-only preparation | `retry` | Obtain a fresh Salesforce challenge and Apple assertion using the newly read accepted key. Never register a key in the assertion-only method. |
 | Temporary Salesforce challenge connection failure, HTTP 408/425/429 or HTTP 5xx | `retry` | Request a challenge again; registration retains its known Apple key. A definitive HTTP rejection takes precedence; successful headers do not hide a temporary body-read failure. |
-| Definitive Salesforce HTTP 4xx (not 408/425/429) on key registration | `failed` | Retire the pending key. A later eligible call registers a replacement key and challenge. No required action is added. |
+| Salesforce HTTP 400, 409, 410 or 422 on key registration | `failed` | Retire the pending key. A later eligible call registers a replacement key and challenge. No required action is added. |
+| Other Salesforce HTTP 4xx (not 408/425/429), such as 401, 403 or 404, on key registration | `failed` | Keep the saved key; a later eligible call can resend it. No required action is added. |
 | Locally invalid Salesforce request, exhausted revision, invalid/unsupported data | `failed` | No supported repetition of this failed step is promised; no guessed required action is added. |
 | Assertion-only preparation with a known absent/unusable accepted key | `failed` | This method cannot register or replace a key. |
 | Cancellation or invalidated/replaced original SDK request | Native cancellation or existing stale-request failure | Do not convert the old request into a retry or deliver its result. |
