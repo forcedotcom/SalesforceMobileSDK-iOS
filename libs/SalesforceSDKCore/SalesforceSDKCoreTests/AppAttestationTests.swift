@@ -6039,25 +6039,35 @@ extension AppAttestationCoordinatorTests {
                 }
             }
             let retained = try XCTUnwrap(simulatedAppAttestationServices.pending)
-            XCTAssertEqual(retained.phase, .registeringAppAttestKeyWithSalesforce)
-            XCTAssertEqual(retained.attemptId, savedPendingKeyRegistration.attemptId)
-            XCTAssertEqual(retained.requestIdentifiers, savedPendingKeyRegistration.requestIdentifiers)
-            XCTAssertEqual(retained.keyId, savedPendingKeyRegistration.keyId)
-            XCTAssertEqual(retained.clientDataHash, savedPendingKeyRegistration.clientDataHash)
-            XCTAssertEqual(retained.attestation, savedPendingKeyRegistration.attestation)
             XCTAssertNil(simulatedAppAttestationServices.registered)
             XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 2)
-            XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
-            XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
+            if expected == .failed {
+                // A definitive rejection retires the saved key; the second
+                // call registered a replacement key with its own challenge,
+                // which the same response rejected in turn.
+                XCTAssertNotEqual(retained.attemptId, savedPendingKeyRegistration.attemptId, "HTTP \(status)")
+                XCTAssertNotEqual(retained.keyId, savedPendingKeyRegistration.keyId, "HTTP \(status)")
+                XCTAssertEqual(retained.phase, .appleAppAttestKeyRejected)
+                XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+                XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
+            } else {
+                XCTAssertEqual(retained.requestIdentifiers, savedPendingKeyRegistration.requestIdentifiers)
+                XCTAssertEqual(retained.phase, .registeringAppAttestKeyWithSalesforce)
+                XCTAssertEqual(retained.attemptId, savedPendingKeyRegistration.attemptId)
+                XCTAssertEqual(retained.keyId, savedPendingKeyRegistration.keyId)
+                XCTAssertEqual(retained.clientDataHash, savedPendingKeyRegistration.clientDataHash)
+                XCTAssertEqual(retained.attestation, savedPendingKeyRegistration.attestation)
+                XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
+                XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
+            }
             XCTAssertTrue(simulatedAppAttestationServices.appleAssertionInputs.isEmpty)
         }
     }
 
     /// Checks reporting a definitive rejection does not permanently prevent a
-    /// later eligible call from resending the saved request to register the
-    /// key with Salesforce.
+    /// later eligible call from registering a replacement key with Salesforce.
     @MainActor
-    func test_givenDefinitiveSalesforceRegistrationRejection_whenLaterCallSucceeds_thenUsesSavedRequestAndGeneratesParameter() async throws {
+    func test_givenDefinitiveSalesforceRegistrationRejection_whenLaterCallSucceeds_thenRegistersReplacementKeyAndGeneratesParameter() async throws {
         let simulatedAppAttestationServices = try servicesWithRestoredPendingKeyRegistration(
             at: .registeringAppAttestKeyWithSalesforce
         )
@@ -6093,15 +6103,14 @@ extension AppAttestationCoordinatorTests {
             XCTAssertFalse(parameter.isEmpty)
         }
         XCTAssertEqual(simulatedAppAttestationServices.salesforceAppAttestKeyRequests, 2)
-        for input in simulatedAppAttestationServices.salesforceAppAttestKeyInputs {
-            XCTAssertEqual(input.requestIdentifiers, savedPendingKeyRegistration.requestIdentifiers)
-            XCTAssertEqual(input.appAttestKeyIdentifier, savedPendingKeyRegistration.keyId)
-            XCTAssertEqual(input.base64AppleAttestationObject, savedPendingKeyRegistration.attestation?.base64EncodedString())
-        }
-        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 0)
-        XCTAssertTrue(simulatedAppAttestationServices.appleAttestationInputs.isEmpty)
+        let inputs = simulatedAppAttestationServices.salesforceAppAttestKeyInputs
+        XCTAssertEqual(inputs.count, 2)
+        XCTAssertEqual(inputs[0].appAttestKeyIdentifier, savedPendingKeyRegistration.keyId)
+        XCTAssertNotEqual(inputs[1].appAttestKeyIdentifier, savedPendingKeyRegistration.keyId)
+        XCTAssertEqual(simulatedAppAttestationServices.generatedAppleAppAttestKeys, 1)
+        XCTAssertEqual(simulatedAppAttestationServices.appleAttestationInputs.count, 1)
         XCTAssertEqual(simulatedAppAttestationServices.appleAssertionInputs.count, 1)
-        XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, savedPendingKeyRegistration.keyId)
+        XCTAssertEqual(simulatedAppAttestationServices.registered?.keyId, inputs[1].appAttestKeyIdentifier)
         XCTAssertNil(simulatedAppAttestationServices.pending)
     }
 

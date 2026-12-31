@@ -610,6 +610,17 @@ extension AppAttestationCoordinator {
                     try pending.advance(to: .appAttestKeyRequestToSalesforceInvalid)
                     try savePendingSalesforceKeyRegistration(pending)
                     currentCallState?.savedAppAttestationRequestStarted = nil
+                } else if case .apiFailed = error as? RestClientError,
+                    Self.isDefinitiveSalesforceRequestFailure(error)
+                {
+                    // Salesforce definitively rejected these values with a
+                    // client-error response. Resending them cannot succeed,
+                    // so mark the key rejected. A later eligible call
+                    // replaces it with a new key and Salesforce challenge.
+                    try validateUnchangedSavedKeyRegistration(pending)
+                    try pending.advance(to: .appleAppAttestKeyRejected)
+                    try savePendingSalesforceKeyRegistration(pending)
+                    currentCallState?.savedAppAttestationRequestStarted = nil
                 }
                 // Keep these Salesforce key-registration request values for a
                 // later eligible call. A failed send does not confirm
