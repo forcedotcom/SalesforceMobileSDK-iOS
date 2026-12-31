@@ -202,8 +202,14 @@ public final class FrontdoorBridgeLoginSnapshot: NSObject {
  Identity and cancellation state for pending coordinator work across all
  login types.
  */
+/// A Mobile SDK authentication attempt with App Attestation checks that become
+/// invalid when the attempt ends.
 @objc(SFSDKAuthAttempt)
 public final class AuthAttempt: NSObject {
+    /// App Attestation validity check for this Mobile SDK authentication
+    /// attempt. Becomes invalid when the attempt is cancelled, replaced or
+    /// released.
+    let appAttestationRequestValidity = AppAttestation.AppAttestationRequestValidity()
     private let stateLock = NSLock()
     private var invalidated = false
 
@@ -213,10 +219,19 @@ public final class AuthAttempt: NSObject {
         return invalidated
     }
 
+    /// Invalidates this Mobile SDK authentication attempt and its associated
+    /// App Attestation checks.
     @objc public func invalidate() {
         stateLock.lock()
+        appAttestationRequestValidity.invalidate()
         invalidated = true
         stateLock.unlock()
+    }
+
+    /// Invalidates App Attestation checks associated with this authentication
+    /// attempt when it is released.
+    deinit {
+        appAttestationRequestValidity.invalidate()
     }
 }
 

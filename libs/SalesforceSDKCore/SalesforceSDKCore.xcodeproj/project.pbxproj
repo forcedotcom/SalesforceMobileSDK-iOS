@@ -181,6 +181,11 @@
 		69848CBD2364063E00893E57 /* SFSDKPushNotificationDataProvider.m in Sources */ = {isa = PBXBuildFile; fileRef = 69848CBC2364063E00893E57 /* SFSDKPushNotificationDataProvider.m */; };
 		6990CBC029F5AF56004A5F8D /* SFSDKIDPAuthCodeLoginRequestCommandTest.m in Sources */ = {isa = PBXBuildFile; fileRef = 6990CBBF29F5AF56004A5F8D /* SFSDKIDPAuthCodeLoginRequestCommandTest.m */; };
 		699205492FFF0B740032ECD7 /* AppAttestation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 699205482FFF0B740032ECD7 /* AppAttestation.swift */; };
+		D3E927C830E20CA50025909A /* AppAttestationRequiredAction.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3E927C730E20CA50025909A /* AppAttestationRequiredAction.swift */; };
+		D3E927CA30E20CA50025909A /* AppAttestationOperationError.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3E927C930E20CA50025909A /* AppAttestationOperationError.swift */; };
+		D3E927CC30E20CA50025909A /* AppAttestation+ExplicitOperations.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3E927CB30E20CA50025909A /* AppAttestation+ExplicitOperations.swift */; };
+		D3E927CE30E20CA50025909A /* AppAttestation+AccountTracking.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3E927CD30E20CA50025909A /* AppAttestation+AccountTracking.swift */; };
+		D3E927D030E20CA50025909A /* AppAttestation+Testing.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3E927CF30E20CA50025909A /* AppAttestation+Testing.swift */; };
 		699202FD2FEF11D70032ECD7 /* SFSDKTokenRefreshCoordinatorTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 699202FC2FEF11D70032ECD7 /* SFSDKTokenRefreshCoordinatorTests.m */; };
 		699203052FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.m in Sources */ = {isa = PBXBuildFile; fileRef = 699203042FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.m */; };
 		699203062FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.h in Headers */ = {isa = PBXBuildFile; fileRef = 699203032FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.h */; };
@@ -481,6 +486,19 @@
 		FDD7D7A1232039D000F5FB2D /* SFUserAccountPhotoTests.m in Sources */ = {isa = PBXBuildFile; fileRef = FDD7D7A0232039D000F5FB2D /* SFUserAccountPhotoTests.m */; };
 		FDED97271CAA16EB009D80F2 /* SFApplicationHelper.h in Headers */ = {isa = PBXBuildFile; fileRef = FDED971D1CAA16EB009D80F2 /* SFApplicationHelper.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		FDED97291CAA16EB009D80F2 /* SFApplicationHelper.m in Sources */ = {isa = PBXBuildFile; fileRef = FDED971E1CAA16EB009D80F2 /* SFApplicationHelper.m */; };
+		2CE12EECCEA21DCD1E9B2F00 /* AppAttestationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46000ECAFCE62A03D8CB03E0 /* AppAttestationCoordinator.swift */; };
+		D3BC562930E1F9FB008565C1 /* AppAttestationCoordinator+KeyRegistration.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3BC562830E1F9FB008565C1 /* AppAttestationCoordinator+KeyRegistration.swift */; };
+		D3BC562B30E1F9FB008565C1 /* AppAttestationCoordinator+AttestationParameter.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3BC562A30E1F9FB008565C1 /* AppAttestationCoordinator+AttestationParameter.swift */; };
+		D3BC562D30E1F9FB008565C1 /* AppAttestationCoordinator+SavedData.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3BC562C30E1F9FB008565C1 /* AppAttestationCoordinator+SavedData.swift */; };
+		D3BC562F30E1F9FB008565C1 /* AppAttestationCoordinator+Testing.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3BC562E30E1F9FB008565C1 /* AppAttestationCoordinator+Testing.swift */; };
+		D3BC561B30E1DBD7008565C1 /* AppleAppAttestServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3BC561A30E1DBD7008565C1 /* AppleAppAttestServices.swift */; };
+		D3BC561D30E1DBD7008565C1 /* AppAttestationAPIServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3BC561C30E1DBD7008565C1 /* AppAttestationAPIServices.swift */; };
+		D3BC561F30E1DBD7008565C1 /* AppAttestationSDKServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3BC561E30E1DBD7008565C1 /* AppAttestationSDKServices.swift */; };
+		38C3D366FCBCFF2A5C3527FF /* AppAttestationKeychainServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 443ABAE347BA68EC9FCC8039 /* AppAttestationKeychainServices.swift */; };
+		B4B771D664C9654B9F532C29 /* AppleAppAttestKeyRegistrationData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36D34E77DA0D6F00173CCB44 /* AppleAppAttestKeyRegistrationData.swift */; };
+		2C35BC35B71CBCE6790D213C /* AppAttestationRequestValidity.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCCDA9178A9BA5B0FB000947 /* AppAttestationRequestValidity.swift */; };
+		AD3E1BA2BE8F98C621065599 /* SavedAppAttestationActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77AA94600214D458CDD52835 /* SavedAppAttestationActions.swift */; };
+		AE509BEEC3A6FF811BCEC6A4 /* InternalAppAttestationErrors.swift in Sources */ = {isa = PBXBuildFile; fileRef = C172EE553A3F1D82E6B83D1A /* InternalAppAttestationErrors.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -820,6 +838,11 @@
 		69848CBC2364063E00893E57 /* SFSDKPushNotificationDataProvider.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = SFSDKPushNotificationDataProvider.m; path = SalesforceSDKCoreTests/SFSDKPushNotificationDataProvider.m; sourceTree = SOURCE_ROOT; };
 		6990CBBF29F5AF56004A5F8D /* SFSDKIDPAuthCodeLoginRequestCommandTest.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = SFSDKIDPAuthCodeLoginRequestCommandTest.m; path = SalesforceSDKCoreTests/SFSDKIDPAuthCodeLoginRequestCommandTest.m; sourceTree = SOURCE_ROOT; };
 		699205482FFF0B740032ECD7 /* AppAttestation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAttestation.swift; sourceTree = "<group>"; };
+		D3E927C730E20CA50025909A /* AppAttestationRequiredAction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestationRequiredAction.swift"; sourceTree = "<group>"; };
+		D3E927C930E20CA50025909A /* AppAttestationOperationError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestationOperationError.swift"; sourceTree = "<group>"; };
+		D3E927CB30E20CA50025909A /* AppAttestation+ExplicitOperations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestation+ExplicitOperations.swift"; sourceTree = "<group>"; };
+		D3E927CD30E20CA50025909A /* AppAttestation+AccountTracking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestation+AccountTracking.swift"; sourceTree = "<group>"; };
+		D3E927CF30E20CA50025909A /* AppAttestation+Testing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestation+Testing.swift"; sourceTree = "<group>"; };
 		699202FC2FEF11D70032ECD7 /* SFSDKTokenRefreshCoordinatorTests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SFSDKTokenRefreshCoordinatorTests.m; sourceTree = "<group>"; };
 		699203032FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SFSDKTokenRefreshCoordinator.h; sourceTree = "<group>"; };
 		699203042FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SFSDKTokenRefreshCoordinator.m; sourceTree = "<group>"; };
@@ -1052,6 +1075,19 @@
 		FDD7D7A0232039D000F5FB2D /* SFUserAccountPhotoTests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = SFUserAccountPhotoTests.m; path = SalesforceSDKCoreTests/SFUserAccountPhotoTests.m; sourceTree = SOURCE_ROOT; };
 		FDED971D1CAA16EB009D80F2 /* SFApplicationHelper.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = SFApplicationHelper.h; sourceTree = "<group>"; };
 		FDED971E1CAA16EB009D80F2 /* SFApplicationHelper.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = SFApplicationHelper.m; sourceTree = "<group>"; };
+		46000ECAFCE62A03D8CB03E0 /* AppAttestationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAttestationCoordinator.swift; sourceTree = "<group>"; };
+		D3BC562830E1F9FB008565C1 /* AppAttestationCoordinator+KeyRegistration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestationCoordinator+KeyRegistration.swift"; sourceTree = "<group>"; };
+		D3BC562A30E1F9FB008565C1 /* AppAttestationCoordinator+AttestationParameter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestationCoordinator+AttestationParameter.swift"; sourceTree = "<group>"; };
+		D3BC562C30E1F9FB008565C1 /* AppAttestationCoordinator+SavedData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestationCoordinator+SavedData.swift"; sourceTree = "<group>"; };
+		D3BC562E30E1F9FB008565C1 /* AppAttestationCoordinator+Testing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppAttestationCoordinator+Testing.swift"; sourceTree = "<group>"; };
+		D3BC561A30E1DBD7008565C1 /* AppleAppAttestServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleAppAttestServices.swift; sourceTree = "<group>"; };
+		D3BC561C30E1DBD7008565C1 /* AppAttestationAPIServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAttestationAPIServices.swift; sourceTree = "<group>"; };
+		D3BC561E30E1DBD7008565C1 /* AppAttestationSDKServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAttestationSDKServices.swift; sourceTree = "<group>"; };
+		443ABAE347BA68EC9FCC8039 /* AppAttestationKeychainServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAttestationKeychainServices.swift; sourceTree = "<group>"; };
+		36D34E77DA0D6F00173CCB44 /* AppleAppAttestKeyRegistrationData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleAppAttestKeyRegistrationData.swift; sourceTree = "<group>"; };
+		CCCDA9178A9BA5B0FB000947 /* AppAttestationRequestValidity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAttestationRequestValidity.swift; sourceTree = "<group>"; };
+		77AA94600214D458CDD52835 /* SavedAppAttestationActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SavedAppAttestationActions.swift; sourceTree = "<group>"; };
+		C172EE553A3F1D82E6B83D1A /* InternalAppAttestationErrors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InternalAppAttestationErrors.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1279,7 +1315,7 @@
 				68FE80552FD0DE4E00947FFF /* DPoP */,
 				699203032FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.h */,
 				699203042FEF146F0032ECD7 /* SFSDKTokenRefreshCoordinator.m */,
-				699205482FFF0B740032ECD7 /* AppAttestation.swift */,
+				0EF5DA435B7E439196A6127C /* AppAttestation */,
 				4F5A494F2E98711600C89DDD /* ScopeParser.swift */,
 				23D96B6E2E145AC20004B06A /* DomainDiscoveryCoordinator.swift */,
 				4F8A3B002CEC202F00ECDC76 /* JwtAccessToken.swift */,
@@ -1880,6 +1916,32 @@
 				4FE006D32EBEBBF300CFD66F /* SFSDKTextFieldTableViewCell.m */,
 			);
 			path = LoginHost;
+			sourceTree = "<group>";
+		};
+		0EF5DA435B7E439196A6127C /* AppAttestation */ = {
+			isa = PBXGroup;
+			children = (
+				699205482FFF0B740032ECD7 /* AppAttestation.swift */,
+				D3E927C730E20CA50025909A /* AppAttestationRequiredAction.swift */,
+				D3E927C930E20CA50025909A /* AppAttestationOperationError.swift */,
+				D3E927CB30E20CA50025909A /* AppAttestation+ExplicitOperations.swift */,
+				D3E927CD30E20CA50025909A /* AppAttestation+AccountTracking.swift */,
+				D3E927CF30E20CA50025909A /* AppAttestation+Testing.swift */,
+				46000ECAFCE62A03D8CB03E0 /* AppAttestationCoordinator.swift */,
+				D3BC562830E1F9FB008565C1 /* AppAttestationCoordinator+KeyRegistration.swift */,
+				D3BC562A30E1F9FB008565C1 /* AppAttestationCoordinator+AttestationParameter.swift */,
+				D3BC562C30E1F9FB008565C1 /* AppAttestationCoordinator+SavedData.swift */,
+				D3BC562E30E1F9FB008565C1 /* AppAttestationCoordinator+Testing.swift */,
+				D3BC561A30E1DBD7008565C1 /* AppleAppAttestServices.swift */,
+				D3BC561C30E1DBD7008565C1 /* AppAttestationAPIServices.swift */,
+				443ABAE347BA68EC9FCC8039 /* AppAttestationKeychainServices.swift */,
+				D3BC561E30E1DBD7008565C1 /* AppAttestationSDKServices.swift */,
+				36D34E77DA0D6F00173CCB44 /* AppleAppAttestKeyRegistrationData.swift */,
+				CCCDA9178A9BA5B0FB000947 /* AppAttestationRequestValidity.swift */,
+				77AA94600214D458CDD52835 /* SavedAppAttestationActions.swift */,
+				C172EE553A3F1D82E6B83D1A /* InternalAppAttestationErrors.swift */,
+			);
+			name = AppAttestation;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -2539,6 +2601,24 @@
 				23CE44212DEE258800ADC770 /* RestClient+WebSocket.swift in Sources */,
 				CE4CE3A61C0E5279009F6029 /* SFDirectoryManager.m in Sources */,
 				699205492FFF0B740032ECD7 /* AppAttestation.swift in Sources */,
+				D3E927C830E20CA50025909A /* AppAttestationRequiredAction.swift in Sources */,
+				D3E927CA30E20CA50025909A /* AppAttestationOperationError.swift in Sources */,
+				D3E927CC30E20CA50025909A /* AppAttestation+ExplicitOperations.swift in Sources */,
+				D3E927CE30E20CA50025909A /* AppAttestation+AccountTracking.swift in Sources */,
+				D3E927D030E20CA50025909A /* AppAttestation+Testing.swift in Sources */,
+				2CE12EECCEA21DCD1E9B2F00 /* AppAttestationCoordinator.swift in Sources */,
+				D3BC562930E1F9FB008565C1 /* AppAttestationCoordinator+KeyRegistration.swift in Sources */,
+				D3BC562B30E1F9FB008565C1 /* AppAttestationCoordinator+AttestationParameter.swift in Sources */,
+				D3BC562D30E1F9FB008565C1 /* AppAttestationCoordinator+SavedData.swift in Sources */,
+				D3BC562F30E1F9FB008565C1 /* AppAttestationCoordinator+Testing.swift in Sources */,
+				D3BC561B30E1DBD7008565C1 /* AppleAppAttestServices.swift in Sources */,
+				D3BC561D30E1DBD7008565C1 /* AppAttestationAPIServices.swift in Sources */,
+				38C3D366FCBCFF2A5C3527FF /* AppAttestationKeychainServices.swift in Sources */,
+				D3BC561F30E1DBD7008565C1 /* AppAttestationSDKServices.swift in Sources */,
+				B4B771D664C9654B9F532C29 /* AppleAppAttestKeyRegistrationData.swift in Sources */,
+				2C35BC35B71CBCE6790D213C /* AppAttestationRequestValidity.swift in Sources */,
+				AD3E1BA2BE8F98C621065599 /* SavedAppAttestationActions.swift in Sources */,
+				AE509BEEC3A6FF811BCEC6A4 /* InternalAppAttestationErrors.swift in Sources */,
 				B72171532353BFD90022510F /* SFSDKAuthSession.m in Sources */,
 				B7C274561F81507100CE539D /* SFSDKSPLoginResponseCommand.m in Sources */,
 				230834842DF7838200C7CBF7 /* URLSessionTask+RetryPolicy.swift in Sources */,

@@ -23,6 +23,17 @@
  */
 
 #import "SFOAuthCredentials+Internal.h"
+#import <SalesforceSDKCore/SalesforceSDKCore-Swift.h>
+
+@interface SFSDKAppAttestation (AppAttestationCredentialChanges)
+/// Invalidates App Attestation checks for the supplied OAuthCredentials
+/// object.
+///
+/// - Parameter credentials: OAuthCredentials object whose issued App
+/// Attestation validity checks are invalidated.
++ (void)invalidateAppAttestationCredentialChecks:(SFOAuthCredentials *)credentials;
+@end
+
 #import "SFSDKOAuth2+Internal.h"
 #import "SFSDKOAuthConstants.h"
 
@@ -286,9 +297,28 @@ NSException * SFOAuthInvalidIdentifierException(void) {
     return self.instanceUrl;
 }
 
+/// Sets the Salesforce authentication host, invalidating App Attestation
+/// checks for these credentials if the host changes.
+///
+/// - Parameter domain: Salesforce authentication host to assign to these OAuth
+/// credentials.
+- (void)setDomain:(NSString *)domain {
+    @synchronized(self) {
+        if (_domain != domain && ![_domain isEqualToString:domain]) {
+            // Invalidate App Attestation before changing the Salesforce
+            // authentication host.
+            [SFSDKAppAttestation invalidateAppAttestationCredentialChecks:self];
+            _domain = [domain copy];
+        }
+    }
+}
+
 - (void)setClientId:(NSString *)theClientId {
     @synchronized(self) {
-        if (![theClientId isEqualToString:_clientId]) {
+        if (theClientId != _clientId && ![theClientId isEqualToString:_clientId]) {
+            // Invalidate App Attestation before changing the Salesforce OAuth
+            // client ID.
+            [SFSDKAppAttestation invalidateAppAttestationCredentialChecks:self];
             _clientId = [theClientId copy];
         }
     }
@@ -302,7 +332,10 @@ NSException * SFOAuthInvalidIdentifierException(void) {
 
 - (void)setIdentifier:(NSString *)theIdentifier {
     @synchronized(self) {
-        if (![theIdentifier isEqualToString:_identifier]) {
+        if (theIdentifier != _identifier && ![theIdentifier isEqualToString:_identifier]) {
+            // Invalidate App Attestation before changing the Mobile SDK
+            // credential identifier.
+            [SFSDKAppAttestation invalidateAppAttestationCredentialChecks:self];
             _identifier = [theIdentifier copy];
         }
     }

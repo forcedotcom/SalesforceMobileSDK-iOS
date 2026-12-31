@@ -31,6 +31,15 @@
 #import "SFOAuthCredentials+Internal.h"
 #import "SFUserAccountIdentity+Internal.h"
 
+@interface SFSDKAppAttestation (AppAttestationAccountCredentialChanges)
+/// Invalidates App Attestation checks for the supplied Mobile SDK account
+/// without recording a logout.
+///
+/// - Parameter account: Mobile SDK account whose issued App Attestation
+/// validity checks are invalidated.
++ (void)invalidateAppAttestationAccountObject:(SFUserAccount *)account;
+@end
+
 static NSString * const kUser_ACCESS_SCOPES       = @"accessScopes";
 static NSString * const kUser_CREDENTIALS         = @"credentials";
 static NSString * const kUser_ID_DATA             = @"idData";
@@ -259,6 +268,9 @@ NSString * const kUserAccountPhotoEncryptionKeyLabel = @"com.salesforce.userAcco
     SFOAuthCredentials *currentCredentials = _credentials;
     SFUserAccountIdentity *accIdentity =  _accountIdentity;
     if (credentials != currentCredentials) {
+        // Invalidate checks tied to the previous credential object before
+        // replacing it.
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:self];
         if (_observingCredentials) {
             [currentCredentials removeObserver:self forKeyPath:kCredentialsUserIdPropName];
             [currentCredentials removeObserver:self forKeyPath:kCredentialsOrgIdPropName];

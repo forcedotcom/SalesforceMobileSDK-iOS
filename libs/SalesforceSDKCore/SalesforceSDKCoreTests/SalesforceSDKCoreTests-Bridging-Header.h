@@ -32,6 +32,12 @@
 - (void)exchangeApprovalCodeWithAttestation:(nullable NSString *)attestation;
 @end
 
+@interface SFOAuthCoordinator (AppAttestationPreparationTesting)
+/// Begins the current OAuth token operation, including App Attestation
+/// preparation. This is intended for testing purposes only.
+- (void)beginTokenEndpointFlow;
+@end
+
 @interface SFLoginViewController (LoginForAdminTesting)
 /// Predicate that controls visibility of the "Login for Admin" entry in the
 /// settings menu. Returns NO during phase 1 of Welcome Discovery (a discovery
@@ -53,4 +59,64 @@
 @interface SFUserAccountManager (DebugNativeLoginTesting)
 - (nonnull SFSDKAuthRequest *)nativeLoginAuthRequest;
 - (nonnull SFSDKAuthRequest *)authRequestAfterLoginOptionsChangeForSession:(nonnull SFSDKAuthSession *)session;
+@end
+
+// Tests supply Salesforce token responses while retaining SDK request/parsing
+// code.
+@interface SFSDKOAuth2 (SalesforceAppAttestationTransportTesting)
+/// Sends a Salesforce OAuth token request through the transport exposed to
+/// Swift tests.
+///
+/// - Parameter request: Mutable HTTP request for the Salesforce OAuth token
+/// endpoint.
+/// - Parameter endpoint: SDK token-endpoint request containing the
+/// corresponding OAuth operation details.
+/// - Parameter retry: Whether the token-request transport may retry an
+/// applicable DPoP nonce challenge.
+/// - Parameter completion: Callback receiving the token-response data, URL
+/// response and any transport error.
+///
+/// This is intended for testing purposes only.
+- (void)sendTokenEndpointRequest:(NSMutableURLRequest * _Nonnull)request
+              forEndpointRequest:(SFSDKOAuthTokenEndpointRequest * _Nonnull)endpoint
+           retryOnNonceChallenge:(BOOL)retry
+               dataResponseBlock:(void (^ _Nonnull)(NSData * _Nonnull, NSURLResponse * _Nonnull, NSError * _Nullable))completion
+    NS_SWIFT_NAME(sendAppAttestationTestTokenRequest(_:endpoint:retry:completion:));
+@end
+
+@interface SFRestAPI (SalesforceAppAttestationTransportTesting)
+/// Creates a REST client for the supplied Mobile SDK user account.
+///
+/// - Parameter user: Mobile SDK user account associated with the REST client.
+///
+/// This is intended for testing purposes only.
+- (nonnull instancetype)initWithUser:(nonnull SFUserAccount *)user NS_SWIFT_NAME(init(appAttestationTestUser:));
+
+/// Returns the SFNetwork instance for the supplied REST request.
+///
+/// - Parameter request: Salesforce REST request whose network transport is
+/// being selected.
+///
+/// - Returns: The SFNetwork transport for the supplied Salesforce REST
+/// request.
+///
+/// This is intended for testing purposes only.
+- (nonnull SFNetwork *)networkForRequest:(nonnull SFRestRequest *)request
+    NS_SWIFT_NAME(appAttestationTestNetwork(for:));
+
+/// Returns the SFNetwork instance for the supplied REST request and network-
+/// session identifier.
+///
+/// - Parameter request: Salesforce REST request whose network transport is
+/// being selected.
+/// - Parameter identifier: Network-session identifier used to select the REST
+/// request transport; this is distinct from a Mobile SDK credential-set
+/// identifier.
+///
+/// - Returns: The SFNetwork transport for the supplied Salesforce REST request
+/// and network-session identifier.
+///
+/// This is intended for testing purposes only.
+- (nonnull SFNetwork *)networkForRequest:(nonnull SFRestRequest *)request identifier:(nonnull NSString *)identifier
+    NS_SWIFT_NAME(appAttestationTestNetwork(for:identifier:));
 @end

@@ -112,6 +112,20 @@ final class SFOAuthCoordinatorAppAttestationTests: XCTestCase, SFOAuthCoordinato
         XCTAssertEqual(lastFailureError?.domain, kSFOAuthErrorDomain)
     }
 
+    func test_givenRetryWireLabel_whenDelegateReceivesFailure_thenNoUnprovenOAuthReplayPromise() throws {
+        try handleTokenResponse(errorCode: appAttestFailedRetry)
+        let error = try XCTUnwrap(lastFailureError)
+        XCTAssertEqual(AppAttestationOperationError(classifying: error), .failed)
+        XCTAssertEqual(error.userInfo[kSFOAuthError] as? String, appAttestFailedRetry)
+        XCTAssertEqual(error.domain, kSFOAuthErrorDomain)
+        XCTAssertEqual(error.localizedDescription, attestationMessage)
+    }
+
+    func test_givenUnrelatedGrantFailure_whenDelegateReceivesFailure_thenNoAttestationClassification() throws {
+        try handleTokenResponse(errorCode: invalidGrant)
+        XCTAssertNil(AppAttestationOperationError(classifying: try XCTUnwrap(lastFailureError)))
+    }
+
     // MARK: - SFOAuthCoordinatorDelegate
 
     func oauthCoordinator(_ coordinator: SFOAuthCoordinator, didFailWithError error: Error, authInfo: AuthInfo?) {

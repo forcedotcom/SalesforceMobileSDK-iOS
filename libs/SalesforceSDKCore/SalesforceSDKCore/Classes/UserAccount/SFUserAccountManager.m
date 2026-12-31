@@ -73,6 +73,53 @@
 #import "SFSDKAuthConfigUtil.h"
 #import <objc/runtime.h>
 
+/*
+ Private Swift methods tracking exact accounts, credentials and native-login
+ attempts while _accountsLock protects account-map changes. Final Keychain
+ completion checks never look accounts up while holding
+ AppAttestationRequestValidity's separate NSLock.
+ */
+@interface SFSDKAppAttestation (AppAttestationAccountAndLoginAttemptTracking)
+/// Tracks a saved or loaded Mobile SDK account without establishing a new
+/// authenticated session.
+///
+/// - Parameter account: Mobile SDK user account associated with the App
+/// Attestation credentials.
++ (void)trackAppAttestationAccountCredentials:(SFUserAccount *)account;
+
+/// Permanently invalidates issued App Attestation checks for the supplied
+/// Mobile SDK account.
+///
+/// - Parameter account: Mobile SDK account whose issued App Attestation
+/// validity checks are invalidated.
++ (void)invalidateAppAttestationAccountObject:(SFUserAccount *)account;
+
+/// Tracks the exact OAuthCredentials object for an active Mobile SDK Native
+/// Login attempt.
+///
+/// - Parameter attempt: UUID object identifying the native login attempt
+/// associated with these credentials.
+/// - Parameter credentials: Exact OAuthCredentials object for the Mobile SDK
+/// account or authentication attempt.
++ (void)trackAppAttestationNativeLoginAttemptCredentials:(NSUUID *)attempt
+                                             credentials:(SFOAuthCredentials *)credentials;
+
+/// Invalidates App Attestation checks created for this authentication attempt.
+///
+/// - Parameter attempt: SDK authentication-attempt object or native-login
+/// attempt UUID whose App Attestation checks are invalidated.
++ (void)invalidateAppAttestationLoginAttempt:(NSObject *)attempt;
+@end
+
+@interface SFOAuthCoordinator (AppAttestationAuthenticatedAccountTracking)
+/// Tracks the authenticated Mobile SDK account when it still has the same
+/// OAuthCredentials object and current AuthAttempt.
+///
+/// - Parameter account: Mobile SDK account established by the current
+/// successful SDK authentication.
+- (void)trackAppAttestationAccountAfterCurrentAuthentication:(SFUserAccount *)account;
+@end
+
 static char kSFNativeAuthenticationAttemptKey;
 
 // Notifications
@@ -786,7 +833,12 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
         [SFSDKCoreLogger i:[self class] format:@"logoutUser: user is nil. No action taken."];
         return;
     }
+
+    // End App Attestation checks before the account enters LoggingOut.
+    [_accountsLock lock];
+    [SFSDKAppAttestation invalidateAppAttestationAccountObject:user];
     BOOL loggingOutTransitionSucceeded = [user transitionToLoginState:SFUserAccountLoginStateLoggingOut];
+    [_accountsLock unlock];
     if (!loggingOutTransitionSucceeded) {
 
         // SFUserAccount already logs the transition failure.
@@ -1774,11 +1826,18 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     if (!session || session.credentials.accessToken.length > 0) { return nil; }
     session.credentials.clientId = session.oauthRequest.oauthClientId;
     session.credentials.redirectUri = session.oauthRequest.oauthCompletionUrl;
-    if (objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey)) {
+
+    // End the previous native login-attempt check before creating the next
+    // one.
+    NSObject *previousAppAttestationLoginAttempt =
+        objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey);
+    if (previousAppAttestationLoginAttempt) {
+        [SFSDKAppAttestation invalidateAppAttestationLoginAttempt:previousAppAttestationLoginAttempt];
         [self cleanupAbandonedNativeSession:session];
     }
     NSUUID *attempt = [NSUUID UUID];
     objc_setAssociatedObject(session, &kSFNativeAuthenticationAttemptKey, attempt, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [SFSDKAppAttestation trackAppAttestationNativeLoginAttemptCredentials:attempt credentials:session.credentials];
     return @{@"session": session, @"attempt": attempt};
 }
 
@@ -1827,6 +1886,11 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     // A superseded attempt must not clean up its successor's key or nonce.
     if (session && objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey) == context[@"attempt"]) {
         [self cleanupAbandonedNativeSession:session];
+        NSObject *appAttestationLoginAttemptToInvalidate =
+            objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey);
+        if (appAttestationLoginAttemptToInvalidate) {
+            [SFSDKAppAttestation invalidateAppAttestationLoginAttempt:appAttestationLoginAttemptToInvalidate];
+        }
         objc_setAssociatedObject(session, &kSFNativeAuthenticationAttemptKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else if (session && !session.isAuthenticating
             && !objc_getAssociatedObject(session, &kSFNativeAuthenticationAttemptKey)) {
@@ -1893,6 +1957,9 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     if (!objc_getAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey)) {
         objc_setAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey, [NSUUID UUID], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    [SFSDKAppAttestation trackAppAttestationNativeLoginAttemptCredentials:
+        objc_getAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey)
+                                                          credentials:authSession.credentials];
     // Dummy request is necessary for flow
     SFSDKOAuthTokenEndpointRequest *request = [[SFSDKOAuthTokenEndpointRequest alloc] init];
     request.additionalOAuthParameterKeys = [NSArray new];
@@ -1969,10 +2036,21 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     NSError *internalError = nil;
     NSDictionary<SFUserAccountIdentity *,SFUserAccount *> *accounts = [self.accountPersister fetchAllAccounts:&internalError];
     
+
+    // Invalidate old account objects before replacing the loaded account map.
+    for (SFUserAccount *account in _userAccountMap.allValues) {
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:account];
+    }
     if (_userAccountMap)
         [_userAccountMap removeAllObjects];
-    
+
     _userAccountMap = [NSMutableDictionary dictionaryWithDictionary:accounts];
+
+    // Track the loaded credential objects without treating a reload as a new
+    // login.
+    for (SFUserAccount *account in _userAccountMap.allValues) {
+        [SFSDKAppAttestation trackAppAttestationAccountCredentials:account];
+    }
 
     if (internalError)
         success = NO;
@@ -2043,6 +2121,12 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 
 - (void)clearAllAccountState {
     [_accountsLock lock];
+
+    // Invalidate App Attestation checks for every cached SDK account before
+    // removing the accounts from the account map.
+    for (SFUserAccount *account in _userAccountMap.allValues) {
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:account];
+    }
     _currentUser = nil;
     [_userAccountMap removeAllObjects];
     _userAccountMap = nil;
@@ -2064,6 +2148,11 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     [_accountsLock lock];
     NSUInteger oldCount = self.userAccountMap.count;
 
+    // End checks for a different account object being replaced in the cache.
+    SFUserAccount *previousAccount = self.userAccountMap[userAccount.accountIdentity];
+    if (previousAccount && previousAccount != userAccount) {
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:previousAccount];
+    }
     //remove from cache
     if ([self.userAccountMap objectForKey:userAccount.accountIdentity]!=nil)
         [self.userAccountMap removeObjectForKey:userAccount.accountIdentity];
@@ -2071,10 +2160,16 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     success = [self.accountPersister saveAccountForUser:userAccount error:error];
     if (success) {
         [self.userAccountMap setObject:userAccount forKey:userAccount.accountIdentity];
+        [SFSDKAppAttestation trackAppAttestationAccountCredentials:userAccount];
         if (self.userAccountMap.count>1 && oldCount<self.userAccountMap.count ) {
             [SFSDKAppFeatureMarkers registerAppFeature:kSFAppFeatureMultiUser];
         }
 
+    } else {
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:userAccount];
+        if (previousAccount && previousAccount != userAccount) {
+            [SFSDKAppAttestation invalidateAppAttestationAccountObject:previousAccount];
+        }
     }
     [_accountsLock unlock];
     return success;
@@ -2083,6 +2178,14 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 - (BOOL)deleteAccountForUser:(SFUserAccount *)user error:(NSError **)error {
     BOOL success = NO;
     [_accountsLock lock];
+
+    // End checks for both the requested account and a different cached
+    // instance.
+    [SFSDKAppAttestation invalidateAppAttestationAccountObject:user];
+    SFUserAccount *cachedAccount = self.userAccountMap[user.accountIdentity];
+    if (cachedAccount && cachedAccount != user) {
+        [SFSDKAppAttestation invalidateAppAttestationAccountObject:cachedAccount];
+    }
     success = [self.accountPersister deleteAccountForUser:user error:error];
 
     if (success) {
@@ -2134,7 +2237,14 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
         if (accountDataChange!=SFUserAccountDataChangeUnknown)
             accountDataChange &= ~SFUserAccountDataChangeUnknown;
 
+        [_accountsLock lock];
+        if (currentAccount.credentials != credentials
+                || [credentials hasPropertyValueChangedForKey:@"domain"]
+                || [credentials hasPropertyValueChangedForKey:@"clientId"]) {
+            [SFSDKAppAttestation invalidateAppAttestationAccountObject:currentAccount];
+        }
         currentAccount.credentials = credentials;
+        [_accountsLock unlock];
     }else {
         currentAccount = [[SFUserAccount alloc] initWithCredentials:credentials];
 
@@ -2611,6 +2721,11 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
 - (void)invalidateNativeIdentityRetrieval:(SFSDKAuthSession *)authSession {
     if (!authSession.oauthCoordinator.useNativeAuth) { return; }
     // Invalidate callbacks before reclaiming the transaction's bound key.
+    NSObject *appAttestationLoginAttempt =
+        objc_getAssociatedObject(authSession, &kSFNativeAuthenticationAttemptKey);
+    if (appAttestationLoginAttempt) {
+        [SFSDKAppAttestation invalidateAppAttestationLoginAttempt:appAttestationLoginAttempt];
+    }
     authSession.isAuthenticating = NO;
     authSession.identityCoordinator.delegate = nil;
     [authSession.identityCoordinator cancelRetrieval];
@@ -2753,6 +2868,19 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
         return;
     }
 
+    // Create a new account check only after successful authentication of this
+    // same session.
+    SFOAuthType completedAuthType = authSession.oauthCoordinator.authInfo.authType;
+    if (completedAuthType != SFOAuthTypeRefresh
+            && completedAuthType != SFOAuthTypeRefreshTokenMigration) {
+        [_accountsLock lock];
+        if (self.authSessions[authSession.sceneId] == authSession && authSession.isAuthenticating
+                && self.userAccountMap[userAccount.accountIdentity] == userAccount) {
+            [authSession.oauthCoordinator trackAppAttestationAccountAfterCurrentAuthentication:userAccount];
+        }
+        [_accountsLock unlock];
+    }
+
     // Notify the session is ready.
     [self initAnalyticsManager];
     [self handleAnalyticsAddUserEvent:authSession account:userAccount];
@@ -2760,7 +2888,6 @@ static NSString * const kSFGenericFailureAuthErrorHandler = @"GenericFailureErro
     // Promote auth-method feature flags to the now-known user account.
     // Write the per-user flag and clear the transient global flag so it does not
     // bleed into other users' User-Agent strings.
-    SFOAuthType completedAuthType = authSession.oauthCoordinator.authInfo.authType;
     if (completedAuthType == SFOAuthTypeAdvancedBrowser) {
         [SFSDKAppFeatureMarkers registerAppFeature:kSFAppFeatureSafariBrowserForLogin forUser:userAccount];
         [SFSDKAppFeatureMarkers unregisterAppFeature:kSFAppFeatureTokenMigration forUser:userAccount];
